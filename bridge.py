@@ -1,0 +1,1266 @@
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+from pathlib import Path
+import sqlite3
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+import re
+import time
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from time import monotonic
+from typing import NamedTuple
+
+from onebot_protocol import FORWARD, ImageGateDeferred, SEND, delivery_plan, response, segments, send_target
+from runtime import DATA, db_root, startup
+from aiohttp import ClientError, ClientSession, WSMsgType
+from dashboard import DashboardState, SNAPSHOT_TTL, serve_dashboard
+from id_map import IdMap
+import wx_desktop
+import wx_media
+from wx_reader import RECALL, Pat, Reader
+from wx_crypto.reader_snapshot import read_keys
+from wx_crypto.sqlcipher_snapshot import PAGE_SIZE, decrypt_page
+from wx_history import group_history, quoted_document
+from wx_voice import find_voice
+from status_exporter import StatusExporter
+from wx_sender import Sender, status_windows
+from onebot_text import redact_links
+
+MAX_MESSAGE_ID = 2_147_483_647
+RECALL_INDEX_TTL = 600
+REPLY_PART_WINDOW = 15.0
+CACHE_LIMIT = 4096
+OWNER_COMMAND = re.compile(r"/wx(批准|通过|忽略|屏蔽|移除|名单)(?=\s|$)")
+WS_MAX_MSG_SIZE = 32 * 1024 * 1024
+
+
+def image_segment(path):
+    if path.name.startswith("emoticon_"):
+        try:
+            with path.open("rb") as image:
+                raw = image.read(wx_media.MAX_EMOTICON_PNG + 1)
+            if not raw or len(raw) > wx_media.MAX_EMOTICON_PNG:
+                raise ValueError("invalid size")
+        except (OSError, ValueError):
+            return dict(type="text", data=dict(text="[动画表情]"))
+        source = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        return dict(type="image", data=dict(file=source, sub_type=1))
+    return dict(type="image", data=dict(file=path.as_uri()))
+
+
+def pack_images(image):
+    paths = image if isinstance(image, (list, tuple)) else ([image] if image is not None else [])
+    return [image_segment(path) for path in paths]
+
+
+def public_message(event):
+    return {key: value for key, value in event.items()
+            if not key.startswith("_")}
+
+
+class RecallSource(NamedTuple):
+    delivered_at: float
+    message_id: int
+    user_id: int
+    group_id: int | None
+    reported: bool = False
+
+
+class QueuedSend(NamedTuple):
+    request: dict
+    arrived: float
+    inbound: float
+    generation: int
+
+
+class Bridge:
+    def __init__(self, config, ids, reader, sender):
+        self.c, self.ids, self.reader, self.sender = config, ids, reader, sender
+        self.ws, self.cache = None, OrderedDict()
+        self.send_lock = sender.lock if isinstance(sender, Sender) else asyncio.Lock()
+        self.inbound, self.reply_parts, self.pending_mentions = {}, {}, {}
+        self.image_notices = OrderedDict()
+        self.health = StatusExporter()
+        dashboard_config = config.get("dashboard")
+        self.dashboard = (DashboardState() if isinstance(dashboard_config, dict)
+                          and dashboard_config.get("enabled") is True else None)
+        self.ws_attempts = self.ws_reconnects = 0
+        self.read_workers = {name: ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+                             for name in ("history", "attachment", "voice")}
+        self.read_tasks, self.voice_jobs = {}, {}
+        self.server_ids = {}
+        self.group_row_ids = {}
+        self.recall_sources = {}
+        self.recall_message_ids = set()
+        self.recalled_ids = set()
+        self.recalled_servers = OrderedDict()
+        self.sends = deque()
+        self.send_limits = tuple((seconds, int(config.get(f"max_sends_per_{name}", default)))
+                                 for name, seconds, default in (("5min", 300, 24), ("hour", 3600, 90), ("day", 86400, 360)))
+        self.reporting_id = None
+        self._reporting_message = None
+        self.system_queue = asyncio.Queue(maxsize=64)
+        self.notifying = set()
+        self.private_generation = {}
+        self.seen = {}
+        # Older readers persisted the changing sort sequence as part of the row key.
+        recent = ids.db.execute("SELECT source_key FROM seen ORDER BY seq DESC LIMIT 2001").fetchall()
+        self.seen_spilled = len(recent) > 2000
+        with ids.db:
+            for (key,) in reversed(recent[:2000]):
+                group = key.partition(":")[0]
+                stable = self.group_source_keys(key, group, None)[0]
+                if stable != key:
+                    ids.db.execute("UPDATE OR IGNORE seen SET source_key=? WHERE source_key=?", (stable, key))
+                self.seen[stable] = None
+
+    def peer(self, kind, ident):
+        return self.ids.to_wxid("group" if kind == "group" else "user", ident)
+
+    def allowed_peer(self, kind, ident):
+        chat = self.peer(kind, ident)
+        if kind == "group":
+            return chat in self.c["allowed_groups"]
+        return bool(chat and chat != self.c["bot_wxid"] and self.private_status(chat) == "approved")
+
+    def private_status(self, user):
+        if user in self.c["owner_wxids"]:
+            return "approved"
+        row = self.ids.db.execute("SELECT status FROM private_acl WHERE wxid=?", (user,)).fetchone()
+        if row and row[0] == "ignored":
+            return "ignored"
+        if user in self.c.get("allowed_private_wxids", ()):
+            return "approved"
+        return row[0] if row else "pending"
+
+    def enqueue_system(self, owner, text, notice=None):
+        if not owner or notice in self.notifying:
+            return
+        try:
+            self.system_queue.put_nowait((owner, text, notice))
+        except asyncio.QueueFull:
+            logging.warning("微信内部通知队列已满")
+        else:
+            if notice is not None:
+                self.notifying.add(notice)
+
+    async def send_system(self, owner, text, notice):
+        try:
+            if notice is not None:
+                with self.ids.db:
+                    claimed = self.ids.db.execute(
+                        "UPDATE private_acl SET notified_at=? WHERE short_id=? AND status='pending' AND notified_at=0",
+                        (int(time.time()), notice),
+                    ).rowcount
+                if not claimed:
+                    return
+            started = monotonic()
+            sent = await self.sender.send(owner, self.group_title(owner), redact_links(text), started + 20)
+            self.record_flow("out", "notice", started, 0 if sent else 1500)
+            self.health.changed.set()
+            if not sent:
+                logging.warning("微信号主内部通知未送达")
+        finally:
+            self.notifying.discard(notice)
+
+    async def system_delivery(self):
+        while True:
+            await self.send_system(*await self.system_queue.get())
+
+    def owner_command(self, text, match):
+        command = match[1]
+        db = self.ids.db
+        tail = text[match.end():].strip()
+        if command == "名单" and not tail:
+            rows = db.execute("""SELECT short_id,status,nickname,remark FROM private_acl
+                                 ORDER BY short_id DESC LIMIT 20""")
+            labels = {"pending": "待审", "approved": "已放行", "ignored": "已忽略"}
+            return "\n".join(f"#{n} {remark or nick} {labels[status]}" for n, status, nick, remark in rows) or "暂无动态私聊名单"
+        if command == "名单" or not re.fullmatch(r"[0-9]{1,18}", tail):
+            return "用法：/wx批准 N、/wx忽略 N、/wx移除 N、/wx名单"
+        short_id = int(tail)
+        status, label = {
+            "批准": ("approved", "已放行"), "通过": ("approved", "已放行"),
+            "忽略": ("ignored", "已忽略"), "屏蔽": ("ignored", "已忽略"),
+            "移除": ("pending", "已移除，下条消息重新待审"),
+        }[command]
+        row = db.execute("SELECT wxid FROM private_acl WHERE short_id=?", (short_id,)).fetchone()
+        if row is None:
+            return f"未找到 #{short_id}"
+        if command == "移除" and row[0] in self.c.get("allowed_private_wxids", ()):
+            return f"#{short_id} 由静态名单放行，请在配置中移除"
+        with db:
+            db.execute("UPDATE private_acl SET status=?,notified_at=0,updated_at=? WHERE short_id=?",
+                       (status, int(time.time()), short_id))
+        self.health.changed.set()
+        if status != "approved":
+            self.private_generation[row[0]] = self.private_generation.get(row[0], 0) + 1
+            key = ("private", self.ids.to_num("user", row[0]))
+            self.inbound.pop(key, None)
+        return f"#{short_id} {label}"
+
+    def handle_local(self, chat, user, text):
+        owners = self.c["owner_wxids"]
+        if user in owners and (chat == user or chat in self.c["allowed_groups"]) and (match := OWNER_COMMAND.match(text)):
+            self.enqueue_system(user, self.owner_command(text, match))
+            return True
+        if chat in self.c["allowed_groups"]:
+            return False
+        if user != chat:
+            return True
+        return self._check_private_acl(user, text)
+
+    def _check_private_acl(self, user, text):
+        owners = self.c["owner_wxids"]
+        status = self.private_status(user)
+        if status != "pending":
+            return status == "ignored"
+        nick = " ".join(self.reader.nicknames.get(user, "").split())[:40] or "未知"
+        remark = " ".join(self.reader.remarks.get(user, "").split())[:40]
+        db = self.ids.db
+        with db:
+            now = int(time.time())
+            row = db.execute("""UPDATE private_acl SET nickname=?,remark=?,updated_at=? WHERE wxid=?
+                                RETURNING short_id,notified_at,status""", (nick, remark, now, user)).fetchone()
+            created = row is None
+            if created:
+                row = db.execute("""INSERT INTO private_acl(wxid,status,nickname,remark,updated_at)
+                                    VALUES (?,'pending',?,?,?) RETURNING short_id,notified_at,status""",
+                                 (user, nick, remark, now)).fetchone()
+            n, notified, status = row
+        if created:
+            self.health.changed.set()
+        if status != "pending":
+            return status == "ignored"
+        if not notified:
+            owner = next(iter(owners), None)
+            preview = " ".join(redact_links(text).split())[:30] or "[媒体消息]"
+            remark_text = f"（备注：{remark}）" if remark else ""
+            self.enqueue_system(owner, f"[微信私聊待审 #{n}] 昵称「{nick}」{remark_text} 发来：「{preview}」\n"
+                                       f"回复 /wx批准 {n} 放行，/wx忽略 {n} 静默屏蔽", n)
+        return True
+
+    def mark_seen(self, *keys):
+        with self.ids.db:
+            self.ids.db.executemany("INSERT OR IGNORE INTO seen(source_key) VALUES (?)", ((key,) for key in keys))
+        self.seen.update(dict.fromkeys(keys))
+        while len(self.seen) > 2000:
+            self.seen_spilled = True
+            del self.seen[next(iter(self.seen))]
+
+    def has_seen(self, key):
+        # An interrupted poll can have more reported rows than fit in memory.
+        return key in self.seen or (self.seen_spilled and self.ids.db.execute(
+            "SELECT 1 FROM seen WHERE source_key=?", (key,)
+        ).fetchone() is not None)
+
+    def group_source_keys(self, key, group, server_id, *, private_message=False):
+        if (group not in self.c["allowed_groups"] and not private_message) or not key.startswith(group + ":"):
+            return (key,)
+        location, pat, index = key.partition(":pat:")
+        fields = location[len(group) + 1:].rsplit(":", 2)
+        if len(fields) != 3 or not fields[1].isdigit():
+            return (key,)
+        shard, local, _ = fields
+        suffix = pat + index
+        row_key = f"{group}:{shard}:{local}{suffix}"
+        if server_id and server_id > 0:
+            return f"{group}:{server_id}{suffix}", row_key
+        return (row_key,)
+
+    def group(self, wxid):
+        count = len(self.reader.members.get(wxid, []))
+        return dict(group_id=self.ids.to_num("group", wxid), group_name=self.reader.names.get(wxid) or wxid,
+                    member_count=count, max_member_count=count)
+
+    def user(self, wxid, chat=None):
+        user_id = (0 if not wxid else self.c["bot_self_id"] if wxid == self.c["bot_wxid"]
+                   else self.ids.to_num("user", wxid))
+        return dict(user_id=user_id, nickname=self.reader.display_name(wxid, chat))
+
+    def member(self, group, wxid):
+        role = "owner" if self.reader.owners.get(group) == wxid else "member"
+        profile = self.user(wxid, group)
+        card = self.reader.cards.get((group, wxid))
+        return dict(profile, role=role, card=card if card == profile["nickname"] else "")
+
+    def query(self, action, p, group):
+        if action == "get_login_info":
+            return self.user(self.c["bot_wxid"])
+        if action == "get_version_info":
+            return dict(app_name="WeChatBridge", app_version="1.5", protocol_version="v11")
+        if action == "get_status":
+            return dict(online=True, good=True)
+        if action == "get_friend_list":
+            return []
+        if action == "get_group_list":
+            return [self.group(g) for g in self.c["allowed_groups"]]
+        if action == "get_group_info" and group:
+            return self.group(group)
+        if action in ("get_group_member_list", "get_group_member_info"):
+            members = [dict(self.member(group, u), group_id=int(p["group_id"]))
+                       for u in self.reader.members.get(group, [])]
+            return members if action.endswith("_list") else next(
+                (u for u in members if u["user_id"] == int(p["user_id"])), None)
+        if action == "get_stranger_info":
+            user = self.ids.to_wxid("user", int(p["user_id"]))
+            return self.user(user, group) if user else None
+        if action == "get_wx_finder":
+            message_id = int(p["message_id"])
+            quoted = p.get("quoted")
+            if quoted is not None and not isinstance(quoted, bool):
+                raise ValueError("invalid quote selector")
+            event = self._reporting_message if message_id == self.reporting_id else self.cache.get(message_id)
+            direct, embedded = (event or {}).get("_finder", (None, None))
+            ref = next((int(s["data"]["id"]) for s in (event or {}).get("message", ())
+                        if s["type"] == "reply"), None)
+            reply = None if ref in self.recalled_ids else (self.cache.get(ref, {}).get("_finder", (None, None))[0] or embedded)
+            return (reply or direct) if quoted is None else (reply if quoted else direct)
+        if action != "get_group_info":
+            raise LookupError
+
+    def message_id(self, seed, *, exclude=None):
+        message_id = seed % MAX_MESSAGE_ID + 1
+        while (message_id in (self.reporting_id, exclude) or message_id in self.cache
+               or message_id in self.server_ids.values() or message_id in self.recall_message_ids
+              ):
+            message_id = message_id % MAX_MESSAGE_ID + 1
+        return message_id
+
+    def message(self, message_id, group, user, created, text, mention=False, post_type="message", reply_svrid="",
+                image=None, quote_meta=None, ref_image=None, wx_video=None, finder_meta=None, *, image_parts=None, ref_image_part=None):
+        me = self.c["bot_self_id"]
+        text = redact_links(text)
+        parts = []
+        if mention is True:
+            mention = (self.c["bot_wxid"],)
+        for wxid in dict.fromkeys(mention or ()):
+            qq = "all" if wxid == "notify@all" else str(self.user(wxid)["user_id"])
+            parts.append(dict(type="at", data=dict(qq=qq)))
+        raw = "".join("[CQ:at,qq=" + part["data"]["qq"] + "]" for part in parts)
+        raw += text.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
+        if text or (not parts and image is None and not reply_svrid):
+            parts.append(dict(type="text", data=dict(text=text)))
+        # A quote may contain copied images and signed metadata from its original.
+        # Serve that material only through the live original message.
+        if not reply_svrid:
+            parts.extend(image_parts if image_parts is not None else pack_images(image))
+        recalled = self.recalled_servers.get((group, str(reply_svrid)))
+        reply_id = recalled or self.server_ids.get((group, str(reply_svrid)))
+        if (reply_svrid and str(reply_svrid).isascii() and str(reply_svrid).isdecimal()
+                and len(str(reply_svrid)) <= 19 and 0 < int(reply_svrid) <= 0x7FFFFFFFFFFFFFFF):
+            if recalled is None and reply_id not in self.cache:
+                reply_id = self.ids.quote_id(group, int(reply_svrid))
+        finder, reply_finder = finder_meta or (None, None)
+        original = self.cache.get(reply_id)
+        if reply_id is not None and recalled is None and reply_id not in self.recalled_ids:
+            if original is None and quote_meta is not None:
+                ref_sender, ref_created, summary, *ref_videos = quote_meta
+                original = self.message(reply_id, group, ref_sender, ref_created,
+                                        "" if ref_image else summary, image=ref_image,
+                                        wx_video=ref_videos[0] if ref_videos else None,
+                                        finder_meta=(reply_finder, None), image_parts=ref_image_part)
+                self.remember(original, group, reply_svrid)
+            elif original is not None and ref_image and not any(s["type"] == "image" for s in original["message"]):
+                original["message"] = [*(ref_image_part or [image_segment(ref_image)]), *original["message"]]
+        quoted_attachment = (original or {}).get("_wx_attachment")
+        reply_video = (original or {}).get("wx_video")
+        if recalled is not None or reply_id in self.recalled_ids:
+            reply_finder = None
+        elif original:
+            reply_finder = original.get("_finder", (None, None))[0] or reply_finder
+        if reply_id is not None:
+            parts.insert(0, dict(type="reply", data=dict(id=str(reply_id))))
+            raw = f"[CQ:reply,id={reply_id}]" + raw
+        group_chat = group in self.c["allowed_groups"]
+        sender = self.member(group, user) if group_chat else self.user(user)
+        event = dict(time=int(created), self_id=me, post_type=post_type,
+                     message_type="group" if group_chat else "private",
+                     sub_type="normal" if group_chat else "friend",
+                     message_id=message_id, user_id=sender["user_id"],
+                     sender=sender, message=parts, font=0, raw_message=raw)
+        if wx_video is not None:
+            event["wx_video"] = wx_video
+            path = next((Path(v) for v in wx_video.get("paths", ()) if Path(v).is_file()), None)
+            if path:
+                parts.append({"type": "video", "data": {"file": path.resolve().as_uri()}})
+        if reply_video:
+            event["wx_reply_video"] = reply_video
+        if recalled is None and reply_id not in self.recalled_ids and reply_id is not None and ((quoted_attachment or {}).get("type") == "document"
+                                    or quote_meta and quote_meta[2].startswith(("[文件:", "[文件]"))):
+            event["wx_reply_document"] = True
+            event["_wx_document_ref"] = (reply_id, int(reply_svrid))
+        if finder or reply_finder:
+            event["_finder"] = finder, reply_finder
+            if finder:
+                event["wx_finder"] = True
+            if reply_finder:
+                event["wx_reply_finder"] = True
+        if group_chat:
+            event["group_id"] = self.ids.to_num("group", group)
+        elif post_type == "message_sent":
+            event["target_id"] = self.user(group)["user_id"]
+        return event
+
+    def remember(self, event, group=None, server_id=None):
+        if server_id:
+            event["_server_key"] = (group, str(server_id))
+        message_id = event["message_id"]
+        self.cache[message_id] = event
+        if server_id:
+            self.server_ids[group, str(server_id)] = message_id
+        if len(self.cache) > CACHE_LIMIT:
+            evicted, _ = self.cache.popitem(last=False)
+            for index in (self.server_ids, self.group_row_ids):
+                for key in [key for key, mid in index.items() if mid == evicted]:
+                    del index[key]
+
+    def purge_recall(self, mid, server_key=None):
+        event = self.cache.get(mid)
+        server_key = server_key or (event or {}).get("_server_key")
+        if server_key is not None:
+            mid = mid or self.recalled_servers.get(server_key) or self.server_ids.get(server_key)
+            if mid is None:
+                mid = self.ids.quote_id(server_key[0], int(server_key[1]))
+            self.recalled_servers[server_key] = mid
+            if len(self.recalled_servers) > CACHE_LIMIT:
+                self.recalled_servers.popitem(last=False)
+        if mid is None:
+            return
+        mids = {mid, *(ident for ident, event in self.cache.items()
+                       if server_key is not None and event.get("_server_key") == server_key)}
+        self.recalled_ids.update(mids)
+        # Quote tombstones are bounded by the server-key index.
+        self.recalled_ids.intersection_update(self.recall_message_ids | set(self.recalled_servers.values()) | mids)
+        for ident in mids:
+            event = self.cache.pop(ident, None)
+            if event:
+                key = self.event_peer(event)
+                if self.pending_mentions.get(key) == ident:
+                    self.pending_mentions.pop(key, None)
+        for index in (self.server_ids, self.group_row_ids):
+            for key in [key for key, value in index.items() if value in mids]:
+                del index[key]
+        for event in self.cache.values():
+            if any(s["type"] == "reply" and int(s["data"]["id"]) in mids for s in event["message"]):
+                event.pop("wx_reply_video", None)
+                event.pop("wx_reply_finder", None)
+                if "_finder" in event:
+                    event["_finder"] = (event["_finder"][0], None)
+            if event.get("_wx_document_ref", (None,))[0] in mids:
+                event.pop("_wx_document_ref", None)
+                event.pop("wx_reply_document", None)
+
+    def pat_notice(self, key, chat, actor, created, pat):
+        bot = self.c["bot_wxid"]
+        group = chat in self.c["allowed_groups"]
+        active = pat.target == bot
+        if actor == bot or not group and (chat.endswith("@chatroom") or chat != actor or not active):
+            return None
+        if not group and self._check_private_acl(actor, pat.text):
+            return None
+        sender = self.member(chat, actor) if group else self.user(actor)
+        peer = self.ids.to_num("group", chat) if group else sender["user_id"]
+        if active and ("group" if group else "private", peer) in self.pending_mentions:
+            return None
+        event = dict(time=created, self_id=self.c["bot_self_id"], post_type="notice",
+                     notice_type="notify", sub_type="poke" if active else "wx_pat_observation",
+                     user_id=sender["user_id"], sender_name=sender.get("card") or sender["nickname"],
+                     wx_pat_text=pat.text, wx_pat_suffix=pat.suffix,
+                     wx_pat_id="wx_pat_" + hashlib.sha256(key.encode()).hexdigest())
+        if active:
+            event["target_id"] = event["self_id"]
+        if group:
+            event["group_id"] = self.ids.to_num("group", chat)
+        return event
+
+    def recall_notice(self, key, chat):
+        source = self.recall_sources.get(key)
+        if source is None or source.reported or (chat not in self.c["allowed_groups"]
+                                          and self.private_status(chat) != "approved"):
+            return None
+        notice = dict(time=int(time.time()), self_id=self.c["bot_self_id"], post_type="notice",
+                      notice_type="friend_recall", user_id=source.user_id, message_id=source.message_id)
+        if source.group_id is not None:
+            notice.update(notice_type="group_recall", group_id=source.group_id, operator_id=source.user_id)
+        return notice
+
+    def document_wake(self, group, created, text, ref, direct):
+        if group not in self.c["allowed_groups"] or direct or not text.strip():
+            return False
+        if ref and ref[2].startswith(("[文件:", "[文件]")):
+            return True
+        group_id = self.ids.to_num("group", group)
+        title_query = text.casefold().strip()
+        return any(
+            cached.get("group_id") == group_id and -2 <= created - cached["time"] <= 600
+            and (cached["_wx_attachment"]["title"].casefold() in title_query or title_query in {"@", "＠"})
+            for cached in reversed(self.cache.values())
+            if (cached.get("_wx_attachment") or {}).get("type") == "document"
+        )
+
+    async def poll(self):
+        next_cleanup = float("-inf")
+        while True:
+            if monotonic() >= next_cleanup:
+                await asyncio.to_thread(wx_media.cleanup_media)
+                next_cleanup = monotonic() + 60
+            ws = self.ws
+            if isinstance(self.reader, Reader):
+                approved = {row[0] for row in self.ids.db.execute(
+                    "SELECT wxid FROM private_acl WHERE status='approved'")}
+                approved.update(self.c["owner_wxids"])
+                approved.update(self.c.get("allowed_private_wxids", ()))
+                self.reader.media_private = {user for user in approved if self.private_status(user) == "approved"}
+            names_before = self.reader.names if isinstance(self.reader, Reader) else None
+            rows, commit = await asyncio.to_thread(self.reader.poll)
+            if names_before is not None and names_before is not self.reader.names:
+                self.health.changed.set()
+            complete, voice_pending = True, False
+            cutoff = monotonic() - RECALL_INDEX_TTL
+            for key, source in tuple(self.recall_sources.items()):
+                if source.delivered_at >= cutoff:
+                    break
+                mid = source.message_id
+                if mid in self.cache:
+                    continue
+                self.recall_message_ids.discard(mid)
+                self.recalled_ids.discard(mid)
+                del self.recall_sources[key]
+            current_keys = {row.key for row in rows if row.text is not RECALL}
+            for key in self.voice_jobs.keys() - current_keys:
+                self.voice_jobs.pop(key).cancel()
+            # Close the outbound guard as soon as this snapshot exposes a recall.
+            for row in rows:
+                if row.text is RECALL:
+                    source = self.recall_sources.get(row.key)
+                    server_key = (row.chat, str(row.server_id)) if row.server_id and row.server_id > 0 else None
+                    if server_key not in self.recalled_servers or source and source.message_id not in self.recalled_ids:
+                        self.purge_recall(source.message_id if source else None, server_key)
+            for row in rows:
+                started = monotonic()
+                key, group, user, created = row.key, row.chat, row.sender, row.created
+                text, mention, server_id, reply_svrid = row.text, row.mentions, row.server_id, row.reply_server_id
+                if text is RECALL:
+                    notice = self.recall_notice(key, group)
+                    if notice is None:
+                        continue
+                    if not complete or ws is None or self.ws is not ws or ws.closed:
+                        complete = False
+                        continue
+                    try:
+                        await ws.send_json(notice)
+                    except (ClientError, OSError):
+                        self.record_flow("in", "recall", started, 1500)
+                        logging.warning("OneBot 撤回上报中断")
+                        complete = False
+                        continue
+                    self.record_flow("in", "recall", started, 0)
+                    self.recall_sources[key] = self.recall_sources[key]._replace(reported=True)
+                    continue
+                is_pat = isinstance(text, Pat)
+                keys = self.group_source_keys(key, group, server_id, private_message=not is_pat)
+                missing = [source for source in keys if not self.has_seen(source)]
+                if len(missing) < len(keys):
+                    # Record the new identity when the same row gains its server ID.
+                    if missing:
+                        self.mark_seen(*missing)
+                    if not is_pat and server_id and len(keys) == 2:
+                        cached_id = self.group_row_ids.get(keys[-1])
+                        if cached_id is not None:
+                            self.server_ids[group, str(server_id)] = cached_id
+                    continue
+                if is_pat:
+                    notice = self.pat_notice(keys[0], group, user, created, text)
+                    handled = notice is None
+                else:
+                    handled = self.handle_local(group, user, text)
+                if handled:
+                    self.mark_seen(*keys)
+                    continue
+                if not complete or ws is None or self.ws is not ws or ws.closed:
+                    complete = False
+                    continue
+                if is_pat:
+                    try:
+                        if notice["sub_type"] == "poke":
+                            peer = notice.get("group_id", notice["user_id"])
+                            kind = "group" if "group_id" in notice else "private"
+                            with self.reply_window((kind, peer)):
+                                await ws.send_json(notice)
+                        else:
+                            await ws.send_json(notice)
+                    except (ClientError, OSError):
+                        self.record_flow("in", "pat", started, 1500)
+                        logging.warning("OneBot 拍一拍上报中断")
+                        complete = False
+                        continue
+                    self.record_flow("in", "pat", started, 0)
+                    self.mark_seen(*keys)
+                    continue
+                wav = None
+                if row.attachment and row.attachment["type"] == "voice":
+                    if key not in self.voice_jobs and len(self.voice_jobs) < 4:
+                        self.voice_jobs[key] = asyncio.create_task(self.decode_voice(group, row.attachment))
+                    job = self.voice_jobs.get(key)
+                    if job is None or not job.done():
+                        voice_pending = True
+                        continue
+                    wav = job.result()
+                seed = int.from_bytes(hashlib.blake2b(keys[0].encode(), digest_size=6).digest(), "big")
+                message_id = self.message_id(seed)
+                attachment = row.attachment
+                ref = row.quote_meta
+                if self.document_wake(group, created, text, ref, attachment):
+                    mention = (*mention, self.c["bot_wxid"])
+                image, ref_image = row.image, row.ref_image
+                prepared, prepared_ref = await asyncio.to_thread(
+                    lambda: (pack_images(image), pack_images(ref_image))
+                ) if image is not None or ref_image is not None else ([], [])
+                event = self.message(message_id, group, user, created, text, mention, reply_svrid=reply_svrid,
+                                     image_parts=prepared, ref_image_part=prepared_ref,
+                                     image=image, quote_meta=ref, ref_image=ref_image,
+                                     wx_video=row.video, finder_meta=row.finder_meta)
+                if attachment:
+                    event["_wx_attachment"] = attachment
+                if wav:
+                    event["message"].append({"type": "record", "data": {"file": Path(wav).resolve().as_uri()}})
+                flow_kind = ("voice" if wav else "image" if image or ref_image else "video" if row.video
+                             else "file" if attachment else "card" if row.finder_meta else "text")
+                self.reporting_id = message_id
+                self._reporting_message = event
+                try:
+                    with self.reporting(event) as public:
+                        await ws.send_json(public)
+                except (ClientError, OSError):
+                    self.record_flow("in", flow_kind, started, 1500)
+                    logging.warning("OneBot 上报中断")
+                    complete = False
+                    continue
+                finally:
+                    self.reporting_id = None
+                    self._reporting_message = None
+                self.record_flow("in", flow_kind, started, 0)
+                self.mark_seen(*keys)
+                self.voice_jobs.pop(key, None)
+                self.remember(event, group, server_id)
+                if event["message_type"] == "group":
+                    peer = ("group", event["group_id"])
+                    if mention is True or self.c["bot_wxid"] in (mention or ()):
+                        self.pending_mentions[peer] = message_id
+                    else:
+                        self.pending_mentions.pop(peer, None)
+                self.recall_sources[keys[-1]] = RecallSource(
+                    monotonic(), message_id, event["user_id"], event.get("group_id"),
+                )
+                self.recall_message_ids.add(message_id)
+                if event["message_type"] == "group":
+                    self.group_row_ids[keys[-1]] = message_id
+            if complete and not voice_pending:
+                commit()
+                if self.seen_spilled:
+                    with self.ids.db:
+                        self.ids.db.execute("DELETE FROM seen WHERE seq < (SELECT seq FROM seen ORDER BY seq DESC LIMIT 1 OFFSET 1999)")
+                    self.seen = dict.fromkeys(row[0] for row in self.ids.db.execute("SELECT source_key FROM seen ORDER BY seq"))
+                    self.seen_spilled = False
+            await asyncio.sleep(self.c["poll_interval_sec"])
+
+    async def respond(self, ws, echo, code, data=None, *, message=None):
+        response = dict(status="failed" if code else "ok", retcode=code, data=data, echo=echo)
+        if message:
+            response["message"] = response["wording"] = message
+        await ws.send_json(response)
+
+    @contextmanager
+    def reporting(self, event):
+        key = (event["message_type"], event.get("group_id", event["user_id"]))
+        if not self.allowed_peer(*key):
+            raise PermissionError("unauthorized event")
+        with self.reply_window(key):
+            yield public_message(event)
+
+    @contextmanager
+    def reply_window(self, key):
+        previous = self.inbound.get(key)
+        stamp = self.inbound[key] = monotonic()
+        try:
+            yield
+        except BaseException:
+            if self.inbound.get(key) == stamp:
+                if previous is None:
+                    self.inbound.pop(key, None)
+                else:
+                    self.inbound[key] = previous
+            raise
+
+    def event(self, mid):
+        return (self._reporting_message if mid == self.reporting_id else self.cache.get(mid))
+
+    def event_peer(self, event):
+        return event["message_type"], event.get("group_id", event.get("target_id", event["user_id"]))
+
+    def query_events(self, action, params):
+        if action == "get_group_msg_history":
+            key = ("group", int(params["group_id"]))
+            if not self.allowed_peer(*key):
+                raise PermissionError
+            count = min(100, max(1, int(params.get("count", 20))))
+            seq = int(params.get("message_seq", 0))
+            history = [event for event in self.cache.values()
+                       if event["post_type"] == "message" and self.event_peer(event) == key]
+            if seq:
+                end = next((i + 1 for i, event in enumerate(history)
+                            if int(event.get("message_seq", event["message_id"])) == seq), None)
+                if end is None:
+                    raise KeyError
+                history = history[:end]
+            return {"messages": [public_message(event) for event in history[-count:]]}
+        mid = int(params["id"] if action == "get_forward_msg" and "id" in params else params["message_id"])
+        event = self.event(mid)
+        if mid in self.recalled_ids:
+            raise PermissionError
+        if event is None:
+            raise KeyError
+        if not self.allowed_peer(*self.event_peer(event)):
+            raise PermissionError
+        if action == "get_wx_finder":
+            return self.query(action, params, None)
+        if action == "get_forward_msg":
+            for item in event["message"]:
+                if item["type"] == "text" and item["data"]["text"].startswith("[合并转发"):
+                    return {"messages": [{"type": "node", "data": {"content": segments(line, True)}}
+                                         for line in item["data"]["text"].splitlines()[1:]]}
+            raise KeyError
+        return public_message(event)
+
+    def scoped_message(self, message_id, group, user_id):
+        if message_id in self.recalled_ids:
+            return None
+        event = self._reporting_message if message_id == self.reporting_id else self.cache.get(message_id)
+        if not event or event.get("post_type") != "message":
+            return None
+        if group:
+            return event if (group in self.c["allowed_groups"]
+                             and event.get("group_id") == self.ids.to_num("group", group)
+                             and (user_id is None or event.get("user_id") == user_id)) else None
+        user = self.ids.to_wxid("user", user_id)
+        if user and self.private_status(user) == "approved" and event.get("message_type") == "private":
+            return event if event.get("user_id") == user_id else None
+        return None
+    
+    async def decode_voice(self, chat, attachment):
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                self.read_workers["voice"], self.read_attachment, chat, attachment)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            return None
+
+    def read_attachment(self, chat, attachment):
+        kind = attachment["type"]
+        if kind == "document":
+            script = "wx_document.py"
+            payload = json.dumps(dict(account=str(self.reader.root.parent), metadata=attachment)).encode()
+        else:
+            script = "wx_voice.py"
+            payload = find_voice(self.reader.root, chat, attachment["server"])
+            if not payload:
+                return None
+        child = subprocess.run(
+            [str(wx_media._media_python()), "-B", str(Path(__file__).with_name(script))],
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=8 if kind == "document" else 3, check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if kind == "document":
+            return child.stdout.decode("utf-8")
+        path = wx_media._cache_dir("inbound_voice") / (uuid4().hex + ".wav")
+        path.write_bytes(child.stdout)
+        return str(path)
+    
+    def read_quoted_document(self, chat, server):
+        attachment = quoted_document(self.reader, chat, server)
+        if attachment:
+            return self.read_attachment(chat, attachment)
+        return None
+
+    async def start_read(self, ws, echo, action, p, group):
+        message_id = int(p["message_id"])
+        user_id = int(p.get("user_id") or 0)
+        if user_id <= 0:
+            await self.respond(ws, echo, 1403)
+            return
+        # An explicitly supplied group must resolve in the bridge allowlist.
+        current = None if p.get("group_id") and not group else self.scoped_message(message_id, group, user_id)
+        if current is None:
+            await self.respond(ws, echo, 1403)
+            return
+        if action == "wx_get_group_history":
+            if group is None:
+                await self.respond(ws, echo, 1403)
+                return
+            lane, work = "history", group_history
+            args = self.reader, group, p.get("hours"), p.get("limit"), p.get("keyword")
+        else:
+            lane = "attachment" if action == "wx_read_attachment" else "voice"
+            source = int(p.get("source_id", message_id))
+            event = self.scoped_message(source, group, None if group else user_id)
+            attachment = (event or {}).get("_wx_attachment")
+            chat = group or self.ids.to_wxid("user", user_id)
+            quoted_id, quoted_server = current.get("_wx_document_ref", (None, None))
+            if source in self.recalled_ids or (lane == "voice" and source != message_id):
+                await self.respond(ws, echo, 1403)
+                return
+            expected = "document" if lane == "attachment" else "voice"
+            if attachment and attachment["type"] == expected:
+                if source != message_id and source != quoted_id and not -2 <= current["time"] - event["time"] <= 600:
+                    await self.respond(ws, echo, 1403)
+                    return
+                work, args = self.read_attachment, (chat, attachment)
+            elif lane == "attachment" and source == quoted_id and quoted_server:
+                work, args = self.read_quoted_document, (chat, quoted_server)
+            else:
+                await self.respond(ws, echo, 0)
+                return
+        if lane in self.read_tasks and not self.read_tasks[lane].done():
+            await self.respond(ws, echo, 1503)
+            return
+    
+        async def respond():
+            try:
+                data = await asyncio.get_running_loop().run_in_executor(self.read_workers[lane], work, *args)
+                if not ws.closed:
+                    if message_id in self.recalled_ids or (lane != "history" and source in self.recalled_ids):
+                        await self.respond(ws, echo, 1403)
+                    else:
+                        await self.respond(ws, echo, 0, data)
+            except (ClientError, OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+                if not ws.closed:
+                    try:
+                        await self.respond(ws, echo, 1500)
+                    except (ClientError, OSError, RuntimeError):
+                        pass
+    
+        self.read_tasks[lane] = asyncio.create_task(respond())
+
+    async def receive(self, ws, queue):
+        async for frame in ws:
+            if frame.type != WSMsgType.TEXT:
+                continue
+            echo = None
+            try:
+                request = frame.json()
+                echo = request.get("echo")
+                action, params = request["action"], request.get("params")
+                if params is None:
+                    params = {}
+                if not isinstance(params, dict):
+                    raise ValueError("invalid params")
+                if action in SEND:
+                    queue.put_nowait(self.queue_send({**request, "params": params}))
+                    continue
+                group = self.peer("group", int(params.get("group_id") or 0))
+                group = group if group in self.c["allowed_groups"] else None
+                if action in {"wx_get_group_history", "wx_read_attachment", "wx_read_voice"}:
+                    await self.start_read(ws, echo, action, params, group)
+                    continue
+                if action in {"get_msg", "get_wx_finder", "get_forward_msg", "get_group_msg_history"}:
+                    data = self.query_events(action, params)
+                else:
+                    data = self.query(action, params, group)
+                if data is None:
+                    raise KeyError
+                await self.respond(ws, echo, 0, data)
+            except PermissionError:
+                await self.respond(ws, echo, 1403)
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+                await self.respond(ws, echo, 1400)
+            except LookupError:
+                await self.respond(ws, echo, 1404)
+            except asyncio.QueueFull:
+                await self.respond(ws, echo, 1503)
+
+    def group_title(self, group):
+        unique = getattr(self.reader, "unique_title", None)
+        return unique(group) if callable(unique) else self.reader.names.get(group)
+
+    async def deliver_images(self, chat, source, until, guard):
+        sender = self.sender
+        if self.images_paused():
+            raise ImageGateDeferred("manual_pause")
+        await sender.pace(chat)
+        title = self.group_title(chat)
+
+        def active():
+            return guard() and not self.images_paused() and self.group_title(chat) == title
+
+        if self.images_paused():
+            raise ImageGateDeferred("manual_pause")
+
+        if not title:
+            raise ImageGateDeferred("window_missing")
+        if not active() or monotonic() >= until:
+            raise RuntimeError("image delivery unavailable")
+        if sender.worker_busy():
+            raise ImageGateDeferred("worker_busy")
+        paths = await asyncio.to_thread(wx_media.materialize_images, [source])
+        if self.images_paused():
+            raise ImageGateDeferred("manual_pause")
+        if not paths or not active() or monotonic() >= until:
+            raise RuntimeError("image unavailable or expired")
+        try:
+            sent, reason = await sender.run_worker(sender.send_images_with_recovery, until,
+                                                   sender.root, chat, title, paths, sender.media_idle_sec,
+                                                   guard=active)
+        finally:
+            sender.last[chat] = monotonic()
+            self.health.changed.set()
+        if not sent and self.images_paused():
+            raise ImageGateDeferred("manual_pause")
+        if not sent and reason in wx_desktop.IMAGE_GATE_REASONS:
+            logging.info("微信图片已延迟 (%s)", reason)
+            raise ImageGateDeferred(reason)
+        if not sender.record_send_result(sent, f"图片投递失败 ({reason})"):
+            raise RuntimeError("desktop image delivery failed")
+        return paths
+
+    def outbound_chain(self, action, params, key):
+        if action not in FORWARD:
+            return segments(params["message"], params.get("auto_escape") in (True, "true", "1"))
+        chain = []
+        for node in params["messages"]:
+            if node["type"] != "node":
+                raise ValueError("invalid forward node")
+            data = node["data"]
+            if "content" in data:
+                content = segments(data["content"])
+            else:
+                mid = int(data["id"])
+                event = self.event(mid)
+                if event is None or self.event_peer(event) != key or mid in self.recalled_ids:
+                    raise PermissionError
+                content = event["message"]
+            if chain:
+                chain.extend(segments("\n\n", True))
+            chain.extend(content)
+        return chain
+
+    def rate_check(self, now):
+        while self.sends and self.sends[0] <= now - self.send_limits[-1][0]:
+            self.sends.popleft()
+        if any(sum(t > now - seconds for t in self.sends) >= limit
+               for seconds, limit in self.send_limits):
+            raise PermissionError
+
+    def queue_send(self, request):
+        key = send_target(request["action"], request["params"])
+        return QueuedSend(request, monotonic(), self.inbound.get(key, float("-inf")),
+                          self.private_generation.get(self.peer(*key), 0))
+
+    async def send_action(self, request):
+        queued = request if isinstance(request, QueuedSend) else None
+        request = queued.request if queued else request
+        echo = request.get("echo")
+        started = queued.arrived if queued else monotonic()
+        try:
+            return await self.send_chain(queued or self.queue_send(request))
+        except PermissionError:
+            result = response(echo, 1403, message="conversation, recall, window or rate policy")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            result = response(echo, 1400, message="invalid parameters or missing message")
+        except Exception as exc:
+            logging.warning("微信投递失败，已跳过 (%s)", type(exc).__name__)
+            result = response(echo, 1500, message="delivery failed")
+        self.record_flow("out", "message", started, result["retcode"])
+        return result
+
+    def record_flow(self, direction, kind, started, result):
+        if self.dashboard is not None:
+            self.dashboard.record(direction, kind, started, result)
+
+    def images_paused(self):
+        return self.dashboard is not None and self.dashboard.pause_remaining() > 0
+
+    async def send_chain(self, queued):
+        request, arrived, inbound, generation = queued
+        action, params, echo = request["action"], request["params"], request.get("echo")
+        key = kind, peer = send_target(action, params)
+        if not self.allowed_peer(*key):
+            raise PermissionError
+        chat = self.peer(*key)
+        chain = self.outbound_chain(action, params, key)
+        forward_ids = tuple(int(node["data"]["id"]) for node in params["messages"]
+                            if "content" not in node["data"]) if action in FORWARD else ()
+        replies = [int(s["data"]["id"]) for s in chain if s["type"] == "reply"]
+        if any(s["type"] not in {"text", "at", "reply", "face", "image"} for s in chain):
+            raise ValueError("unsupported outbound segment")
+        raw_triggers = params.get("wx_trigger_message_ids", [])
+        if not isinstance(raw_triggers, list) or len(raw_triggers) > 32:
+            raise ValueError("invalid trigger message IDs")
+        trigger_ids = (*map(int, raw_triggers), *forward_ids)
+        part = params.get("wx_reply_part")
+        cron = params.get("wx_proactive_source") == "cron"
+        if part is not None:
+            if (action in FORWARD or not isinstance(part, list) or len(part) != 3
+                    or not isinstance(part[0], str) or not re.fullmatch(r"[0-9a-f]{32}", part[0])
+                    or type(part[1]) is not int or type(part[2]) is not int
+                    or not 1 <= part[1] <= part[2] or part[2] < 2):
+                raise ValueError("invalid reply part")
+            batch, index, total = part
+            part_key = key, batch
+        if cron or part is not None:
+            text_types = {"text", "at"} if kind == "group" else {"text"}
+            if part is not None and index == 1 and not cron:
+                text_types.add("reply")
+            if (action != f"send_{kind}_msg" or not chain
+                    or any(s["type"] not in text_types for s in chain)
+                    or (cron and (trigger_ids or kind == "private" and chat not in self.c["owner_wxids"]))):
+                raise PermissionError
+
+        def guard():
+            return (self.private_generation.get(chat, 0) == generation
+                    and self.recalled_ids.isdisjoint(replies)
+                    and self.recalled_ids.isdisjoint(trigger_ids))
+
+        def nickname(qq):
+            user = self.ids.to_wxid("user", int(qq)) if qq.isascii() and qq.isdecimal() else None
+            return self.reader.display_name(user, chat) if user and kind == "group" else None
+
+        window = self.c.get("reply_window_sec", 180)
+        until = (arrived if cron else inbound) + window
+        async with self.send_lock:
+            now = monotonic()
+            for expired in [item for item, value in self.reply_parts.items() if value[3] <= now]:
+                del self.reply_parts[expired]
+            if part is not None and index > 1:
+                pending = self.reply_parts.get(part_key)
+                if pending is None or pending[:3] != (index, total, generation) or cron and not pending[4]:
+                    raise PermissionError
+                until = pending[3]
+                cron = pending[4]
+                trigger_ids = tuple(dict.fromkeys((*pending[5], *trigger_ids)))
+            if (now >= until or not guard() or not self.allowed_peer(*key)
+                    or any((event := self.event(mid)) is None or self.event_peer(event) != key
+                           for mid in (*replies, *trigger_ids))):
+                raise PermissionError
+            if part is not None:
+                self.reply_parts.pop(part_key, None)
+            if kind == "group" and replies and not any(s["type"] == "at" for s in chain):
+                original = self.event(replies[0])
+                name = original["sender"].get("card") or original["sender"]["nickname"]
+                text = "".join(s["data"]["text"] for s in chain if s["type"] == "text")
+                if name and text.strip() and not re.match(rf"^[@＠]{re.escape(name)}(?!\w)", text.lstrip()):
+                    chain = [*segments(f"＠{name} ", True), *chain]
+
+            idle, reason = True, "idle"
+            if (any(s["type"] == "image" for s in chain)
+                    or all(s["type"] in {"face", "reply"} for s in chain)):
+                try:
+                    idle, reason = await asyncio.wait_for(asyncio.to_thread(
+                        wx_desktop.check_send_idle, getattr(self.sender, "media_idle_sec", 30),
+                        self.sender.root, chat, self.group_title(chat)), 5)
+                except TimeoutError:
+                    idle, reason = False, "idle_probe_timeout"
+            pending_mention = self.pending_mentions.get(key)
+            paused = self.images_paused()
+            planned_chain = [item for item in chain if item["type"] != "image"] if paused else chain
+            plan = delivery_plan(planned_chain, idle, reason, nickname=nickname)
+            if part is not None and (len(plan) != 1 or plan[0]["type"] != "text"):
+                raise ValueError("reply part must contain one text bubble")
+            mid, deferred, notice_key = None, None, None
+
+            def defer(item, why):
+                nonlocal deferred, notice_key
+                data = item["data"]
+                if data.get("dsh_requested_image") is True and deferred is None:
+                    turn = data.get("dsh_requested_image_turn")
+                    if not isinstance(turn, str) or not turn or len(turn) > 128:
+                        turn = replies[0] if replies else inbound
+                    deferred, notice_key = why, (key, turn)
+
+            async def send_part(item):
+                if not guard() or monotonic() >= until:
+                    raise PermissionError
+                self.rate_check(monotonic())
+                deadline = min(until, monotonic() + 30)
+                if item["type"] == "image":
+                    data = item["data"]
+                    paths = await self.deliver_images(chat, data.get("file") or data["url"], deadline, guard)
+                    text = ""
+                else:
+                    text, paths = item["data"]["text"], None
+                    real_sender = isinstance(self.sender, Sender)
+                    send = self.sender.send_locked if real_sender else self.sender.send
+                    title = (lambda: self.group_title(chat)) if real_sender else self.group_title(chat)
+                    sent = await send(chat, title, text, deadline, sanitized=True, guard=guard)
+                    self.health.changed.set()
+                    if not sent:
+                        raise RuntimeError("desktop delivery failed")
+                self.sends.append(monotonic())
+                if pending_mention is not None and self.pending_mentions.get(key) == pending_mention:
+                    self.pending_mentions.pop(key, None)
+                message_id = self.message_id(time.time_ns())
+                self.remember(self.message(message_id, chat, self.c["bot_wxid"], int(time.time()),
+                                           text, post_type="message_sent", image=paths))
+                return message_id
+
+            if paused or not idle:
+                for item in chain:
+                    if item["type"] == "image":
+                        defer(item, "manual_pause" if paused else reason)
+            failure = None
+            for item in plan:
+                try:
+                    mid = await send_part(item)
+                except ImageGateDeferred as exc:
+                    defer(item, str(exc))
+                except (PermissionError, RuntimeError, OSError, TimeoutError) as exc:
+                    failure = exc
+                    break
+            if notice_key is not None and notice_key not in self.image_notices:
+                self.image_notices[notice_key] = None
+                if len(self.image_notices) > CACHE_LIMIT:
+                    self.image_notices.popitem(last=False)
+                text = {"screen_locked": "处于锁屏状态，图片暂未发送，解锁后可让我重发",
+                        "manual_pause": "已暂停发图，稍后可让我重发"}.get(
+                            deferred, "当前忙碌，图片暂未发送，稍后可让我重发")
+                try:
+                    mid = await send_part(segments(f"（电脑{text}）", True)[0])
+                except (PermissionError, RuntimeError, OSError, TimeoutError) as exc:
+                    logging.warning("Requested image notice failed reason=%s error=%s", deferred, type(exc).__name__)
+            data = {"message_id": mid} if mid is not None else {}
+            if deferred is not None:
+                data["dsh_requested_image_deferred"] = deferred
+            code = 0
+            if failure is not None or mid is None:
+                code = 1403 if isinstance(failure, PermissionError) else 1500
+            if self.dashboard is not None:
+                flow_kind = ("forward" if action in FORWARD else
+                             "image" if any(segment["type"] == "image" for segment in chain) else "text")
+                self.record_flow("out", flow_kind, arrived, code)
+            if code:
+                return response(echo, code, data, "delivery failed")
+            if part is not None and index < total:
+                deadline = monotonic() + REPLY_PART_WINDOW if index == 1 else until
+                self.reply_parts[part_key] = index + 1, total, generation, deadline, cron, (*trigger_ids, *replies)
+            return response(echo, 0, data)
+
+    async def deliver(self, ws, queue):
+        while True:
+            request = await queue.get()
+            try:
+                response = await self.send_action(request)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                await self.respond(ws, request.get("echo"), 1400)
+            else:
+                await ws.send_json(response)
+            finally:
+                queue.task_done()
+
+    async def connect(self):
+        me = self.c["bot_self_id"]
+        headers = {"Authorization": "Bearer " + self.c["ws_token"], "X-Self-ID": str(me), "X-Client-Role": "Universal"}
+        delay = 1
+        connected_before = False
+        async with ClientSession(headers=headers) as session:
+            while True:
+                self.ws_attempts += 1
+                try:
+                    async with session.ws_connect(self.c["ws_url"], heartbeat=25,
+                                                  max_msg_size=WS_MAX_MSG_SIZE) as ws:
+                        delay = 1
+                        await ws.send_json(dict(time=int(time.time()), self_id=me, post_type="meta_event",
+                                                meta_event_type="lifecycle", sub_type="connect"))
+                        logging.info("已连接 AstrBot OneBot 端点 (%s)", self.c["ws_url"])
+                        self.ws = ws
+                        self.ws_reconnects += connected_before
+                        connected_before = True
+                        self.health.changed.set()
+                        queue = asyncio.Queue(maxsize=64)
+                        self.reply_parts.clear()
+                        receiver = asyncio.create_task(self.receive(ws, queue))
+                        delivery = asyncio.create_task(self.deliver(ws, queue))
+                        try:
+                            done, pending = await asyncio.wait({receiver, delivery}, return_when=asyncio.FIRST_COMPLETED)
+                            for task in pending:
+                                task.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            for task in done:
+                                task.result()
+                        finally:
+                            self.ws = None
+                            self.health.changed.set()
+                            for task in (receiver, delivery):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(receiver, delivery, return_exceptions=True)
+                except (ClientError, OSError, TimeoutError) as exc:
+                    logging.warning("OneBot WebSocket 已断开 (%s)", type(exc).__name__)
+                await asyncio.sleep(delay)
+                delay = min(15, delay * 2)
+
+    def status_probe(self, titles, threshold):
+        if self.dashboard is not None and self.dashboard.watching():
+            alive, windows, pids = status_windows(self.sender.root, titles, include_pids=True)
+            return {"wechat_alive": alive, "account_pids": pids,
+                    **wx_desktop.status_input(threshold, include_gate_reason=True)}, windows
+        wechat_alive, windows = status_windows(self.sender.root, titles)
+        return {"wechat_alive": wechat_alive, **wx_desktop.status_input(threshold)}, windows
+
+    def dashboard_selfcheck(self):
+        snapshot_at = self.health.snapshot_at
+        window = (any(row["state"] == "open" for row in self.health.snapshot.get("windows", ()))
+                  if snapshot_at is not None and monotonic() - snapshot_at <= SNAPSHOT_TTL else None)
+        result = {"database": False, "key": False, "ffmpeg": False,
+                  "ws": self.ws is not None and not self.ws.closed,
+                  "window": window}
+        try:
+            shard = next(iter(self.reader.shards()), None)
+            if shard is not None:
+                with (self.reader.root / shard).open("rb") as stream:
+                    page = stream.read(PAGE_SIZE)
+                result["database"] = len(page) == PAGE_SIZE
+                if result["database"]:
+                    key = self.reader.keys.get(shard) or read_keys()[shard]
+                    decrypt_page(page, bytes.fromhex(key), 1)
+                    result["key"] = True
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        try:
+            if executable := wx_media.ffmpeg_executable():
+                result["ffmpeg"] = subprocess.run(
+                    [executable, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=4,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return result
+
+    async def run(self):
+        wx_desktop.start_input_monitor()
+        try:
+            await asyncio.to_thread(self.reader.poll, contacts_only=True)
+            async with serve_dashboard(self), asyncio.TaskGroup() as tasks:
+                tasks.create_task(self.poll())
+                tasks.create_task(self.system_delivery())
+                tasks.create_task(self.connect())
+                tasks.create_task(self.health.run(self, self.status_probe))
+        finally:
+            wx_desktop.stop_input_monitor()
+            for job in self.voice_jobs.values():
+                job.cancel()
+            for worker in self.read_workers.values():
+                worker.shutdown(wait=False, cancel_futures=True)
+
+
+if __name__ == "__main__":
+    with startup() as config:
+        root = db_root(config["bot_wxid"])
+        ids = IdMap(DATA / "bridge_state.sqlite3", config)
+        asyncio.run(Bridge(config, ids, Reader(root, config, cursor_path=DATA / "reader-cursors.json"), Sender(root, config["min_send_interval_sec"],
+                                                                   media_idle_sec=config.get("media_idle_sec", 120.0))).run())

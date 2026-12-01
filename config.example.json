@@ -1,0 +1,22 @@
+{
+  "bot_wxid": "wxid_example_1",
+  "bot_self_id": 10000001,
+  "owner_wxids": {
+    "wxid_example_4": 10000003
+  },
+  "allowed_groups": [
+    "10000002@chatroom"
+  ],
+  "ws_url": "ws://127.0.0.1:6199/ws",
+  "ws_token": "replace-with-onebot-token",
+  "poll_interval_sec": 2.5,
+  "reply_window_sec": 180.0,
+  "min_send_interval_sec": 3.0,
+  "trigger_prefix": "/wx ",
+  "media_idle_sec": 120.0,
+  "coalesce_window_sec": 10,
+  "dashboard": {
+    "enabled": false,
+    "port": 23200
+  }
+}

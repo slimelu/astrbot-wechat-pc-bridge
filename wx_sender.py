@@ -1,0 +1,604 @@
+import asyncio
+import ctypes as c
+from ctypes import wintypes as w
+import logging
+import random
+import threading
+import time
+
+import runtime  # Set dependency paths before importing UI Automation.
+import uiautomation as auto
+from comtypes import COMError
+from onebot_text import sanitize_outbound as sanitize_outbound
+from wx_windows import dpi_context, window_matches
+
+
+class RestartProcess(c.Structure):
+    _fields_ = [("pid", w.DWORD), ("started", w.FILETIME), ("name", w.WCHAR * 256),
+                ("service", w.WCHAR * 64), ("type", w.DWORD), ("status", w.ULONG),
+                ("session", w.DWORD), ("restartable", w.BOOL)]
+
+
+class _ProcessEntry(c.Structure):
+    _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                ("th32DefaultHeapID", c.c_size_t), ("th32ModuleID", w.DWORD), ("cntThreads", w.DWORD),
+                ("th32ParentProcessID", w.DWORD), ("pcPriClassBase", w.LONG), ("dwFlags", w.DWORD),
+                ("szExeFile", w.WCHAR * 260)]
+
+
+kernel32 = c.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = w.HANDLE
+for process_api in (kernel32.Process32FirstW, kernel32.Process32NextW):
+    process_api.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
+    process_api.restype = w.BOOL
+kernel32.CloseHandle.argtypes = [w.HANDLE]
+kernel32.CloseHandle.restype = w.BOOL
+
+
+class _GuiThreadInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("flags", w.DWORD), ("active", w.HWND), ("focus", w.HWND),
+                ("capture", w.HWND), ("menu_owner", w.HWND), ("move_size", w.HWND),
+                ("caret", w.HWND), ("caret_rect", w.RECT)]
+
+
+user32 = c.WinDLL("user32", use_last_error=True)
+user32.IsIconic.argtypes = user32.IsWindowVisible.argtypes = [w.HWND]
+user32.IsIconic.restype = user32.IsWindowVisible.restype = w.BOOL
+user32.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+user32.GetWindowThreadProcessId.restype = w.DWORD
+user32.GetGUIThreadInfo.argtypes = [w.DWORD, c.POINTER(_GuiThreadInfo)]
+user32.GetGUIThreadInfo.restype = w.BOOL
+user32.GetAsyncKeyState.argtypes = [c.c_int]
+user32.GetAsyncKeyState.restype = w.SHORT
+user32.SetThreadDpiAwarenessContext.argtypes = [c.c_void_p]
+user32.SetThreadDpiAwarenessContext.restype = c.c_void_p
+user32.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
+user32.GetClientRect.restype = w.BOOL
+user32.GetDpiForWindow.argtypes = [w.HWND]
+user32.GetDpiForWindow.restype = w.UINT
+user32.PostMessageW.argtypes = [w.HWND, w.UINT, c.c_size_t, c.c_ssize_t]
+user32.PostMessageW.restype = w.BOOL
+
+MISSING = "请打开目标会话的独立窗口"
+_ACCOUNT_PIDS_TTL = 45.0
+_account_pid_cache = {}
+_account_pid_lock = threading.Lock()
+
+
+class SendFailure(RuntimeError):
+    """A fixed, user-facing send failure reason."""
+
+
+class WindowMissing(SendFailure):
+    pass
+
+
+_ENUM_WINDOW = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+user32.EnumWindows.argtypes = [_ENUM_WINDOW, w.LPARAM]
+user32.ShowWindow.argtypes = [w.HWND, c.c_int]
+user32.GetWindowTextLengthW.argtypes = [w.HWND]
+user32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+user32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+user32.GetForegroundWindow.restype = w.HWND
+user32.SetForegroundWindow.argtypes = [w.HWND]
+
+
+def _weixin_parents():
+    handle = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if handle == c.c_void_p(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        parents = {}
+        row = _ProcessEntry(dwSize=c.sizeof(_ProcessEntry))
+        ok = kernel32.Process32FirstW(handle, c.byref(row))
+        while ok:
+            if row.szExeFile.lower() == "weixin.exe":
+                parents[row.th32ProcessID] = row.th32ParentProcessID
+            ok = kernel32.Process32NextW(handle, c.byref(row))
+        error = c.get_last_error()
+        if error != 18:  # ERROR_NO_MORE_FILES
+            raise c.WinError(error)
+        return parents
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _restart_manager_pids(files):
+    if not files:
+        return set()
+    rm = c.WinDLL("rstrtmgr")
+    session, key = w.DWORD(), c.create_unicode_buffer(33)
+    if error := rm.RmStartSession(c.byref(session), 0, key):
+        raise OSError(error, "RmStartSession")
+    try:
+        paths = (w.LPCWSTR * len(files))(*files)
+        if error := rm.RmRegisterResources(session, len(files), paths, 0, None, 0, None):
+            raise OSError(error, "RmRegisterResources")
+        needed, count, reasons, rows = w.UINT(), w.UINT(), w.DWORD(), None
+        while (error := rm.RmGetList(session, c.byref(needed), c.byref(count), rows, c.byref(reasons))) == 234:
+            count.value = needed.value
+            rows = (RestartProcess * count.value)()
+        if error:
+            raise OSError(error, "RmGetList")
+        return {rows[i].pid for i in range(count.value)}
+    finally:
+        rm.RmEndSession(session)
+
+
+def account_pids(root, *, full_scan=False):
+    with _account_pid_lock:
+        parents = _weixin_parents()
+        tree = frozenset(parents.items())
+        cached = _account_pid_cache.get(root)
+        if not full_scan and cached and cached[0] == tree and time.monotonic() < cached[1]:
+            holders, family = cached[2]
+            return holders.copy(), family.copy()
+        primary = root / "message" / "message_0.db"
+        holders = (_restart_manager_pids([str(primary)]) & parents.keys()
+                   if not full_scan and primary.is_file() else set())
+        if not holders:
+            files = [str(p) for p in root.rglob("*.db*") if p.name.endswith((".db", ".db-wal"))]
+            holders = _restart_manager_pids(files) & parents.keys()
+        family = _account_family(holders, parents)
+        _account_pid_cache[root] = tree, time.monotonic() + _ACCOUNT_PIDS_TTL, (holders, family)
+        return holders.copy(), family.copy()
+
+
+def _invalidate_account_pids(root):
+    with _account_pid_lock:
+        return _account_pid_cache.pop(root, None) is not None
+
+
+def _account_family(holders, parents):
+    family = set(holders)
+    while True:
+        expanded = family | {parent for pid, parent in parents.items() if pid in family and parent in parents}
+        expanded |= {pid for pid, parent in parents.items() if parent in expanded}
+        if expanded == family:
+            return {pid: parents[pid] for pid in family}
+        family = expanded
+
+
+def controls(root):
+    pid = root.ProcessId
+    candidates = [node for node, _ in auto.WalkControl(root) if node.ProcessId == pid]
+    edits = [n for n in candidates if n.ControlTypeName == "EditControl" and n.AutomationId == "chat_input_field"]
+    buttons = [n for n in candidates if n.ControlTypeName == "ButtonControl" and n.Name == "发送"]
+    return edits, buttons
+
+
+def _idle_for_post(hwnd):
+    if user32.GetForegroundWindow() != hwnd:
+        return True
+    import wx_desktop
+
+    if not wx_desktop._keyboard_idle(3.0):
+        return False
+    pid = w.DWORD()
+    tid = user32.GetWindowThreadProcessId(hwnd, c.byref(pid))
+    info = _GuiThreadInfo(size=c.sizeof(_GuiThreadInfo))
+    if not tid or not user32.GetGUIThreadInfo(tid, c.byref(info)) or (info.flags & 0x1C):
+        return False
+    return not any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x01, 0x02, 0x10, 0x11, 0x12, 0x5B, 0x5C))
+
+
+def _db_stamp(root):
+    msg_dir = root / "message"
+    if not msg_dir.exists():
+        return []
+    stamps = []
+    for p in sorted(msg_dir.glob("message_*.db*")):
+        try:
+            stat = p.stat()
+            stamps.append((p.name, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            continue
+    return stamps
+
+
+def _post_click(hwnd, x, y):
+    lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    for msg, wp in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
+        if not user32.PostMessageW(hwnd, msg, wp, lp):
+            raise SendFailure("PostMessageW 点击失败")
+
+
+def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, target_ready=lambda: True):
+    wait_until = time.monotonic() + 1.5
+    while not _idle_for_post(hwnd):
+        if not active() or time.monotonic() >= wait_until:
+            raise SendFailure("键鼠正忙或菜单打开，暂缓后台发送")
+        time.sleep(0.05)
+    with dpi_context(user32):
+        rect = w.RECT()
+        if not user32.GetClientRect(hwnd, c.byref(rect)):
+            raise SendFailure("无法读取群窗口尺寸")
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width < 280 or height < 240:
+            raise SendFailure("群窗口尺寸过小")
+        scale = (user32.GetDpiForWindow(hwnd) or 96) / 96.0
+    clean = "  ".join(line.strip() for line in text.replace("\r\n", "\n").splitlines() if line.strip())
+    if not clean:
+        return False
+    before = _db_stamp(root)
+    x = max(60, min(width - 60, width // 2 + random.randint(-20, 20)))
+    y = max(40, min(height - 35, height - int((68 + random.randint(-5, 5)) * scale)))
+    if not target_ready() or not active() or not target_valid():
+        return False
+    if not _idle_for_post(hwnd):
+        raise SendFailure("键鼠正忙或菜单打开，暂缓后台发送")
+    _post_click(hwnd, x, y)
+    time.sleep(0.10)
+    raw = clean.encode("utf-16-le")
+    delay = min(0.020, 1.6 / len(clean))
+    typing_deadline = time.monotonic() + 1.6
+    typed = 0
+
+    def rollback_typed():
+        for _ in range(typed):
+            if not target_valid() or not _idle_for_post(hwnd):
+                return
+            user32.PostMessageW(hwnd, 0x0100, 0x08, 0x000E0001)
+            user32.PostMessageW(hwnd, 0x0101, 0x08, c.c_int32(0xC00E0001).value)
+
+    for idx in range(0, len(raw), 2):
+        unit = int.from_bytes(raw[idx:idx + 2], "little")
+        if not target_valid() or (not 0xDC00 <= unit <= 0xDFFF and not active()):
+            rollback_typed()
+            logging.warning("后台输入期间发送窗口已过期，已停止输入")
+            return False
+        if not 0xDC00 <= unit <= 0xDFFF and not _idle_for_post(hwnd):
+            raise SendFailure("目标窗口正在使用，已停止后台输入")
+        if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
+            rollback_typed()
+            raise SendFailure("WM_CHAR 投递失败")
+        if not 0xDC00 <= unit <= 0xDFFF:
+            typed += 1
+        if idx + 2 < len(raw) and not 0xD800 <= unit <= 0xDBFF:
+            pause = min(random.uniform(delay * 0.4, delay), typing_deadline - time.monotonic())
+            if pause > 0:
+                time.sleep(pause)
+    time.sleep(random.uniform(0.18, 0.40))
+    if not active() or not target_valid():
+        rollback_typed()
+        logging.warning("后台输入后发送窗口已过期，已跳过回车")
+        return False
+    if not _idle_for_post(hwnd):
+        raise SendFailure("目标窗口正在使用，已跳过后台回车")
+    if not user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001):
+        rollback_typed()
+        raise SendFailure("回车按下投递失败")
+    if not target_valid() or not user32.PostMessageW(hwnd, 0x0101, 0x0D, c.c_int32(0xC01C0001).value):
+        logging.warning("回车抬起投递返回异常")
+    for _ in range(8):
+        time.sleep(0.10)
+        if _db_stamp(root) != before:
+            return True
+    logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
+    return True
+
+
+def find_group_window(root, group, title, *, visible_only=False):
+    holders, family = account_pids(root)
+    if selected := _scan_group_window(holders, family, group, title, visible_only):
+        return selected
+    if _invalidate_account_pids(root):
+        holders, family = account_pids(root, full_scan=True)
+        if selected := _scan_group_window(holders, family, group, title, visible_only):
+            return selected
+    raise WindowMissing(MISSING)
+
+
+def _scan_group_window(holders, family, group, title, visible_only):
+    exact, titled = [], []
+    for window in auto.GetRootControl().GetChildren():
+        try:
+            if window.ProcessId not in family or not (hwnd := window.NativeWindowHandle):
+                continue
+            aid = window.AutomationId
+            if window.ProcessId in holders and aid == "ChatSingleWindow" + group:
+                exact.append((hwnd, window))
+            elif (title and not aid and getattr(window, "ClassName", "") == "Qt51514QWindowIcon"
+                  and window.Name == title):
+                titled.append((hwnd, window))
+        except COMError:
+            continue
+    selected = exact or titled
+    if len(selected) != 1:
+        return None
+    hwnd, window = selected[0]
+    if window.ProcessId not in holders:
+        return None
+    if not exact:
+        matches = _native_chat_windows(family, {title})
+        if len(matches) != 1 or matches[0][:2] != (hwnd, window.ProcessId):
+            return None
+    if exact and title and window.Name != title:
+        return None
+    if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd) or window.IsOffscreen:
+        return None
+    return hwnd, window, bool(exact)
+
+
+def _native_chat_windows(family, titles, *, hidden_only=False, class_name=None):
+    handles = []
+
+    @_ENUM_WINDOW
+    def collect(hwnd, _):
+        pid = w.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, c.byref(pid))
+        if pid.value not in family:
+            return True
+        visible = not user32.IsIconic(hwnd) and bool(user32.IsWindowVisible(hwnd))
+        if hidden_only and visible:
+            return True
+        name = c.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
+        user32.GetWindowTextW(hwnd, name, len(name))
+        if name.value in titles:
+            if class_name:
+                native_class = c.create_unicode_buffer(256)
+                if not user32.GetClassNameW(hwnd, native_class, len(native_class)) or native_class.value != class_name:
+                    return True
+            handles.append((hwnd, pid.value, name.value, visible))
+        return True
+
+    if not user32.EnumWindows(collect, 0):
+        return []
+    return handles
+
+
+def status_windows(root, titles, *, include_pids=False):
+    messages = root / "message"
+    if not any(messages.glob("message_*.db")):
+        return (False, {}, []) if include_pids else (False, {})
+    holders, family = account_pids(root)
+    matches = {}
+    if holders and titles:
+        for _, _, title, visible in _native_chat_windows(family, titles, class_name="Qt51514QWindowIcon"):
+            matches.setdefault(title, []).append(visible)
+    return (bool(holders), matches, sorted(holders)) if include_pids else (bool(holders), matches)
+
+
+def _matching_restorable_windows(holders, family, chat, title):
+    if not title:
+        return []
+    exact, fallback = [], []
+    windows = _native_chat_windows(family, {title})
+    for hwnd, pid, _, visible in windows:
+        if visible or pid not in holders:
+            continue
+        try:
+            window = auto.ControlFromHandle(hwnd)
+            if window.ProcessId != pid or window.Name != title:
+                continue
+            if window.AutomationId == "ChatSingleWindow" + chat:
+                exact.append((hwnd, pid))
+            elif len(windows) == 1 and not window.AutomationId and window.ClassName == "Qt51514QWindowIcon":
+                fallback.append((hwnd, pid))
+        except (COMError, OSError):
+            continue
+    return exact or fallback
+
+
+def reopen_chat(root, chat, title, min_idle_sec, active):
+    # Historical probes confirm restoring an existing child. Creating a new one
+    # requires a verified native/UIA action for the installed client build.
+    import wx_desktop
+
+    with auto.UIAutomationInitializerInThread():
+        holders, family = account_pids(root)
+        matches = _matching_restorable_windows(holders, family, chat, title)
+        if len(matches) != 1:
+            return False
+        hwnd, pid = matches[0]
+        original = user32.GetForegroundWindow()
+        hidden, iconic = not user32.IsWindowVisible(hwnd), user32.IsIconic(hwnd)
+        if (not original or not active() or not wx_desktop.pc_is_truly_idle(min_idle_sec)[0]
+                or _matching_restorable_windows(holders, family, chat, title) != [(hwnd, pid)]
+                or original != user32.GetForegroundWindow() or not active()
+                or not window_matches(user32, hwnd, pid, title)):
+            return False
+        succeeded = False
+        user_took_over = False
+        try:
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+            for _ in range(10):
+                user_took_over = (user32.GetForegroundWindow() not in (original, hwnd)
+                                  or not wx_desktop._keyboard_idle(min_idle_sec))
+                if user_took_over or not active():
+                    break
+                selected = _scan_group_window(holders, family, chat, title, True)
+                if selected and check_restored(selected, (hwnd, pid), title):
+                    succeeded = True
+                    break
+                time.sleep(0.05)
+        finally:
+            try:
+                if original != hwnd and user32.GetForegroundWindow() == hwnd:
+                    if not wx_desktop._keyboard_idle(min_idle_sec):
+                        user_took_over = True
+                        succeeded = False
+                    elif (wx_desktop.restorable_foreground(user32, original)
+                          and (not user32.SetForegroundWindow(original)
+                          or user32.GetForegroundWindow() != original)):
+                        logging.debug("微信窗口恢复后无法还原前台")
+            finally:
+                if not succeeded and not user_took_over and window_matches(user32, hwnd, pid, title):
+                    if hidden:
+                        user32.ShowWindow(hwnd, 0)
+                    elif iconic:
+                        user32.ShowWindow(hwnd, 7)
+        return (hwnd, pid) if succeeded else None
+
+
+def check_restored(selected, restored, title):
+    hwnd, window, exact = selected
+    return (bool(title) and (hwnd, window.ProcessId) == restored and window.Name == title
+            and (exact or (not window.AutomationId and window.ClassName == "Qt51514QWindowIcon")))
+
+
+def send_uia(root, group, title, text, active, *, restored=None):
+    with auto.UIAutomationInitializerInThread():
+        selected = find_group_window(root, group, title)
+        if restored is not None and not check_restored(selected, restored, title):
+            _invalidate_account_pids(root)
+            return False
+        hwnd, window, exact = selected
+        edits, buttons = controls(window)
+        if not exact and not edits and not buttons:
+            pid = window.ProcessId
+
+            def target_ready():
+                current = find_group_window(root, group, title)
+                if not current[2] and check_restored(current, (hwnd, pid), title):
+                    return not any(controls(current[1]))
+                _invalidate_account_pids(root)
+                return False
+
+            def target_valid():
+                if window_matches(user32, hwnd, pid, title):
+                    return True
+                _invalidate_account_pids(root)
+                return False
+
+            return send_postmessage(root, hwnd, text, active,
+                                    target_valid=target_valid, target_ready=target_ready)
+        if len(edits) != 1 or len(buttons) != 1 or not edits[0].IsEnabled or edits[0].IsOffscreen or buttons[0].IsOffscreen:
+            raise SendFailure("微信窗口未暴露唯一可用的输入框和发送按钮")
+        value, invoke = edits[0].GetValuePattern(), buttons[0].GetInvokePattern()
+        if value is None or value.IsReadOnly or invoke is None:
+            raise SendFailure("微信输入框或发送按钮不支持后台发送")
+        if value.Value != "":
+            raise SendFailure("微信输入框已有草稿，已跳过")
+        if not active():
+            return False
+        expected = text.replace("\r\n", "\n")
+        invoked = False
+        try:
+            value.SetValue(text)
+            if buttons[0].IsEnabled and value.Value.replace("\r\n", "\n") == expected and active():
+                invoked = True
+                invoke.Invoke()
+                return True
+            raise SendFailure("微信输入框内容变动或发送按钮不可用，已跳过")
+        finally:
+            if not invoked:
+                try:
+                    if value.Value.replace("\r\n", "\n") == expected:
+                        value.SetValue("")
+                except (COMError, OSError):
+                    logging.warning("微信草稿清理失败")
+
+
+class Sender:
+    def __init__(self, root, interval, worker=send_uia, *, media_idle_sec=120.0):
+        self.root, self.interval, self.worker = root, interval, worker
+        self.lock, self.last, self.pending = asyncio.Lock(), {}, None
+        self.timeout = 15.0
+        self.media_idle_sec, self.reopen_after = media_idle_sec, {}
+        self.last_error, self.consecutive_send_failures = "", 0
+
+    def record_send_result(self, sent, reason="微信发送未完成"):
+        self.last_error = "" if sent else reason
+        self.consecutive_send_failures = 0 if sent else self.consecutive_send_failures + 1
+        if not sent:
+            extra = {"wechat_send_failure_reason": reason}
+            logging.warning("微信发送失败 (%s)", reason, extra=extra)
+            if self.consecutive_send_failures >= 3:
+                logging.error("微信连续发送失败 (%d次): %s", self.consecutive_send_failures, reason, extra=extra)
+        return sent
+
+    async def pace(self, group):
+        if self.interval > 0 and group in self.last:
+            interval = self.interval + random.uniform(0.0, min(1.8, self.interval * 0.6))
+            delay = max(0.0, self.last[group] + interval - time.monotonic())
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+    async def send(self, group, title, text, until, *, sanitized=False, guard=None):
+        async with self.lock:
+            return await self.send_locked(group, title, text, until, sanitized=sanitized, guard=guard)
+
+    async def send_locked(self, group, title, text, until, *, sanitized=False, guard=None):
+        if not sanitized:
+            text = sanitize_outbound(text)
+        text = text.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "\r\n")
+        await self.pace(group)
+        if not text or time.monotonic() >= until or guard and not guard():
+            self.last_error = "消息为空、已过期或授权已变更"
+            return False
+        if self.worker_busy():
+            return self.record_send_result(False, "上次微信调用仍在返回")
+        try:
+            if callable(title):
+                resolve_title, access_guard = title, guard
+                title = resolve_title()
+                guard = lambda: (access_guard is None or access_guard()) and resolve_title() == title
+            sent = await self.run_worker(self.send_with_recovery, until, self.root, group, title, text, guard=guard)
+            return self.record_send_result(sent)
+        except SendFailure as exc:
+            return self.record_send_result(False, str(exc))
+        except TimeoutError:
+            return self.record_send_result(False, "微信发送超时")
+        except Exception as exc:
+            return self.record_send_result(False, f"微信发送异常 ({type(exc).__name__})")
+        finally:
+            self.last[group] = time.monotonic()
+
+    def ensure_window(self, root, chat, title, active):
+        import wx_desktop
+
+        if not title or time.monotonic() < self.reopen_after.get(chat, 0) or not active():
+            return False
+        idle, reason = wx_desktop.pc_is_truly_idle(self.media_idle_sec)
+        if not idle:
+            logging.info("微信独立窗缺失，空闲门禁已跳过 (%s)", reason)
+            return False
+        try:
+            if restored := reopen_chat(root, chat, title, self.media_idle_sec, active):
+                return restored
+        except (COMError, OSError, RuntimeError) as exc:
+            logging.warning("微信独立窗恢复失败 (%s)", type(exc).__name__)
+        self.reopen_after[chat] = time.monotonic() + 60
+        logging.warning("微信独立窗无法恢复，请手动打开目标会话")
+        return False
+
+    def send_with_recovery(self, root, chat, title, text, active):
+        try:
+            return self.worker(root, chat, title, text, active)
+        except WindowMissing:
+            restored = self.ensure_window(root, chat, title, active)
+            if restored and active():
+                import wx_desktop
+                return self.worker(root, chat, title, text,
+                                   lambda: active() and wx_desktop._keyboard_idle(self.media_idle_sec),
+                                   restored=restored)
+            raise
+
+    def send_images_with_recovery(self, root, chat, title, paths, min_idle_sec, active):
+        import wx_desktop
+
+        sent, reason = wx_desktop.send_images(root, chat, title, paths, min_idle_sec, active)
+        if reason == "window_missing":
+            restored = self.ensure_window(root, chat, title, active)
+            if restored and active():
+                return wx_desktop.send_images(root, chat, title, paths, min_idle_sec, active, restored=restored)
+        return sent, reason
+
+    def worker_busy(self):
+        if self.pending and not self.pending.done():
+            logging.warning("上次微信调用仍在返回，已跳过本次发送")
+            return True
+        return False
+
+    async def run_worker(self, worker, until, *args, guard=None):
+        """Run one desktop operation while the caller holds lock."""
+        stopped, deadline = threading.Event(), min(until, time.monotonic() + self.timeout)
+        active = lambda: not stopped.is_set() and time.monotonic() < deadline and (guard is None or guard())
+        self.pending = asyncio.create_task(asyncio.to_thread(worker, *args, active))
+        self.pending.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+        try:
+            return await asyncio.wait_for(asyncio.shield(self.pending), self.timeout)
+        finally:
+            stopped.set()

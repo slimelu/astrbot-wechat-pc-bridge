@@ -1,0 +1,545 @@
+"""Read, decrypt and materialize WeChat media."""
+
+import asyncio
+import base64
+from contextlib import closing
+from datetime import datetime, timedelta
+import hashlib
+from http.client import HTTPException
+from io import BytesIO
+import ipaddress
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import subprocess
+from pathlib import Path
+import socket
+import struct
+from time import monotonic, time
+from uuid import uuid4
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, build_opener, url2pathname
+
+import runtime
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector
+from aiohttp.resolver import ThreadedResolver
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from runtime import DATA, WindowsDPAPI
+from wx_files import atomic_write
+
+MAX_IMAGE = 15 * 1024 * 1024
+MAX_VIDEO_COVER = 1024 * 1024
+MAX_EMOTICON_PNG = 1024 * 1024
+MAX_EMOTICON_CACHE = 256 * 1024 * 1024
+MAX_EMOTICON_FILES = 3000
+EMOTICON_HOSTS = {"mmbiz.qpic.cn", "vweixinf.tc.qq.com", "wxapp.tc.qq.com"}
+MAX_PIXELS = 25_000_000
+WXGF_UNAVAILABLE = object()
+DAT_V1 = b"\x07\x08V1\x08\x07"
+DAT_V2 = b"\x07\x08V2\x08\x07"
+IMAGE_MAGIC = {
+    b"\xff\xd8\xff": "jpg", b"\x89PNG\r\n\x1a\n": "png", b"GIF87a": "gif", b"GIF89a": "gif",
+}
+
+
+def image_ext(raw):
+    for magic, ext in IMAGE_MAGIC.items():
+        if raw.startswith(magic):
+            return ext
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def ffmpeg_executable():
+    if executable := shutil.which("ffmpeg"):
+        return executable
+    binaries = _media_site_packages() / "imageio_ffmpeg/binaries"
+    return next(binaries.glob("ffmpeg-*.exe"), None)
+
+
+def _wxgf_png(raw):
+    if len(raw) > MAX_IMAGE or not (executable := ffmpeg_executable()):
+        return None
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        result = subprocess.run(
+            [str(executable), "-loglevel", "error", "-max_pixels", str(MAX_PIXELS),
+             "-f", "hevc", "-i", "pipe:0", "-frames:v", "1",
+             "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
+            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, **options,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    png = result.stdout
+    if result.returncode or not 24 <= len(png) <= MAX_IMAGE or not png.startswith(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+        return None
+    width, height = struct.unpack_from(">II", png, 16)
+    return png if width and height and width * height <= MAX_PIXELS else None
+
+
+def decrypt_dat(raw: bytes, aes_key: bytes | None, xor_key: int | None) -> tuple[bytes, str] | None:
+    """Decrypt a local attachment and convert WeChat's HEVC stills to PNG."""
+    decoded = _decrypt_dat(raw, aes_key, xor_key)
+    if decoded and decoded[1] == "wxgf":
+        png = _wxgf_png(decoded[0])
+        return (png, "png") if png else None
+    return decoded
+
+
+def _decrypt_dat(raw: bytes, aes_key: bytes | None, xor_key: int | None) -> tuple[bytes, str] | None:
+    if xor_key is not None and not 0 <= xor_key <= 255:
+        return None
+    if raw.startswith((DAT_V1, DAT_V2)):
+        key = b"cfcd208495d565ef" if raw.startswith(DAT_V1) else aes_key
+        if len(raw) < 15 or key is None or len(key) != 16:
+            return None
+        a, x = struct.unpack_from("<II", raw, 6)
+        end = 15 + a + (16 - a % 16)
+        if end + x > len(raw) or (x and xor_key is None):
+            return None
+        cipher = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+        padded = cipher.update(raw[15:end]) + cipher.finalize()
+        pad = end - 15 - a
+        if padded[a:] != bytes([pad]) * pad:
+            return None
+        tail = len(raw) - x
+        plain = padded[:a] + raw[end:tail] + (bytes(b ^ xor_key for b in raw[tail:]) if x else b"")
+    else:
+        if not raw:
+            return None
+        candidates = ([xor_key] if xor_key is not None else []) + [
+            raw[0] ^ byte for byte in (0xFF, 0x89, ord("G"), ord("R"), ord("w"))
+        ]
+        for key in candidates:
+            prefix = bytes(b ^ key for b in raw[:12])
+            if ext := ("wxgf" if prefix.startswith(b"wxgf") else image_ext(prefix)):
+                return bytes(b ^ key for b in raw), ext
+        return None
+    ext = "wxgf" if plain.startswith(b"wxgf") else image_ext(plain)
+    return (plain, ext) if ext else None
+
+
+def media_keys():
+    """Read an optional provisioned key bundle for the current Windows user."""
+    try:
+        raw = (DATA / "media_keys.dpapi").read_bytes()
+        if not raw.startswith(b"dpapi1:"):
+            return {}
+        keys = json.loads(WindowsDPAPI().unprotect(base64.b64decode(raw[7:], validate=True)))
+        return keys if isinstance(keys, dict) else {}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _cache_dir(name):
+    folder = DATA / "tmp" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def cleanup_media():
+    cutoff = time() - 3600
+    for name in ("inbound_media", "outbound_media", "inbound_voice"):
+        folder = DATA / "tmp" / name
+        try:
+            for path in folder.iterdir():
+                try:
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    continue
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logging.warning("临时图片目录清理失败")
+
+    folder = DATA / "tmp/emoticons"
+    files = []
+    try:
+        for path in folder.glob("emoticon_*.png"):
+            try:
+                stat = path.stat()
+                files.append((stat.st_mtime_ns, stat.st_size, path))
+            except FileNotFoundError:
+                continue
+        size = sum(item[1] for item in files)
+        count = len(files)
+        for _, length, path in sorted(files):
+            if count <= MAX_EMOTICON_FILES and size <= MAX_EMOTICON_CACHE:
+                break
+            path.unlink(missing_ok=True)
+            size -= length
+            count -= 1
+    except OSError:
+        logging.warning("表情缓存清理失败")
+
+
+def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = True):
+    try:
+        aes = bytes.fromhex(keys.get("aes_key") or "")
+    except (ValueError, TypeError):
+        aes = None
+    xor = keys.get("xor_key")
+    if not isinstance(xor, int) or not 0 <= xor <= 255:
+        xor = None
+    try:
+        month = datetime.fromtimestamp(created).replace(day=1)
+        months = [d.strftime("%Y-%m") for d in (month, month - timedelta(days=1), month + timedelta(days=32))]
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    wxgf_failed = False
+    for variant, suffix in (("hd", "_h.dat"), ("normal", ".dat"), ("thumb", "_t.dat")):
+        if variant == "thumb" and not allow_thumb and not wxgf_failed:
+            break
+        for date, md5 in ((date, md5) for date in months for md5 in hashes):
+            path = account / "msg/attach" / digest / date / "Img" / (md5 + suffix)
+            try:
+                with path.open("rb") as src:
+                    raw = src.read(MAX_IMAGE + 1)
+                if len(raw) > MAX_IMAGE or not (decoded := _decrypt_dat(raw, aes, xor)):
+                    continue
+                plain, ext = decoded
+                if ext == "wxgf":
+                    if wxgf_failed and variant != "thumb":
+                        continue
+                    if not (plain := _wxgf_png(plain)):
+                        if variant != "thumb":
+                            wxgf_failed = True
+                        continue
+                    ext = "png"
+                folder = _cache_dir("inbound_media")
+                out = folder / (hashlib.sha1(plain).hexdigest() + "." + ext)
+                if not out.exists():
+                    atomic_write(out, plain)
+                os.utime(out)
+                if logging.getLogger().isEnabledFor(logging.INFO):
+                    try:
+                        from PIL import Image
+                        with Image.open(BytesIO(plain)) as image:
+                            dimensions = f"{image.width}x{image.height}"
+                    except Exception:
+                        # Optional diagnostics must not discard the cached image.
+                        dimensions = "unknown"
+                    logging.info("微信图片缓存 variant=%s dimensions=%s bytes=%d", variant, dimensions, len(plain))
+                return out
+            except OSError:
+                continue
+    return WXGF_UNAVAILABLE if wxgf_failed else None
+
+
+def video_files(account, hashes, created):
+    """Locate the local cache by message month without opening the video."""
+    try:
+        month = datetime.fromtimestamp(created).strftime("%Y-%m")
+    except (OSError, ValueError, TypeError, OverflowError):
+        return [], None
+    folder = account / "msg/video" / month
+    paths, cover = [], None
+    for digest in hashes:
+        paths.extend(str(folder / (digest + suffix)) for suffix in (".mp4", "_raw.mp4"))
+        if cover is not None:
+            continue
+        source = folder / (digest + "_thumb.jpg")
+        try:
+            with source.open("rb") as stream:
+                raw = stream.read(MAX_VIDEO_COVER + 1)
+            if len(raw) > MAX_VIDEO_COVER or image_ext(raw) != "jpg":
+                continue
+            target = _cache_dir("inbound_media") / (hashlib.sha256(raw).hexdigest() + "_thumb.jpg")
+            if not target.is_file():
+                atomic_write(target, raw)
+            os.utime(target)
+            cover = str(target)
+        except OSError:
+            continue
+    return paths, cover
+
+
+def emoticon_payloads(raw, aeskey, length, *, require_decryption=False):
+    if image_ext(raw):
+        if not require_decryption:
+            yield raw
+        return
+    try:
+        key = bytes.fromhex(aeskey) if isinstance(aeskey, str) else aeskey
+    except ValueError:
+        return
+    if not isinstance(key, bytes) or len(key) != 16 or not raw or len(raw) % 16:
+        return
+    try:
+        size = int(length or 0)
+    except (TypeError, ValueError):
+        size = 0
+    for mode in (modes.CBC(key), modes.CBC(bytes(16)), modes.ECB()):
+        cipher = Cipher(algorithms.AES(key), mode).decryptor()
+        plain = cipher.update(raw) + cipher.finalize()
+        if not image_ext(plain):
+            continue
+        if 0 < size <= len(plain):
+            yield plain[:size]
+        pad = plain[-1]
+        if 1 <= pad <= 16 and plain.endswith(bytes([pad]) * pad):
+            yield plain[:-pad]
+        yield plain
+
+
+def cached_emoticon_path(digest):
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", digest):
+        return None
+    out = DATA / "tmp/emoticons" / f"emoticon_{digest.lower()}.png"
+    try:
+        if out.is_file() and 0 < out.stat().st_size <= MAX_EMOTICON_PNG:
+            os.utime(out)
+            return out
+    except OSError:
+        pass
+    return None
+
+
+class _EmoticonResolver(ThreadedResolver):
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        results = await super().resolve(host, port, family)
+        public = []
+        for item in results:
+            address = ipaddress.ip_address(item["host"])
+            if address.is_global and not address.is_multicast:
+                public.append(item)
+        if not public:
+            raise OSError("no public CDN address")
+        return public
+
+
+async def download_emoticon(urls, keys, length, digest):
+    """Try known CDN hosts within one shared deadline."""
+    try:
+        async with asyncio.timeout(2.9), ClientSession(
+            connector=TCPConnector(resolver=_EmoticonResolver()), trust_env=False,
+            auto_decompress=False, timeout=ClientTimeout(total=1.15),
+        ) as session:
+            for url in dict.fromkeys(filter(None, urls)):
+                try:
+                    parsed = urlsplit(url)
+                    if (parsed.scheme not in {"http", "https"} or parsed.hostname not in EMOTICON_HOSTS
+                            or parsed.username is not None or parsed.password is not None
+                            or parsed.port not in {None, 80, 443} or len(url) > 4096):
+                        continue
+                    scheme = "http" if parsed.scheme == "http" and parsed.hostname == "vweixinf.tc.qq.com" else "https"
+                    endpoint = urlunsplit((scheme, parsed.hostname, parsed.path, parsed.query, ""))
+                    async with session.get(endpoint, allow_redirects=False) as response:
+                        if response.status != 200 or (response.content_length or 0) > MAX_IMAGE:
+                            continue
+                        raw = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            raw.extend(chunk)
+                            if len(raw) > MAX_IMAGE:
+                                break
+                        if len(raw) > MAX_IMAGE:
+                            continue
+                        require_decryption = scheme == "http" and hashlib.md5(raw).hexdigest() != digest.lower()
+                        if png := emoticon_png(bytes(raw), keys[:1] if require_decryption else keys, length,
+                                               require_decryption=require_decryption):
+                            return png
+                except (ClientError, OSError, ValueError):
+                    continue
+    except TimeoutError:
+        pass
+    return None
+
+
+def emoticon_png(raw, keys, length, *, require_decryption=False):
+    for key in keys:
+        for data in emoticon_payloads(raw, key, length, require_decryption=require_decryption):
+            try:
+                return webp_png(data, white_background=True)
+            except (ImportError, OSError, ValueError, SyntaxError, EOFError):
+                continue
+    return None
+
+
+def cache_emoticon(account, digest, aeskey, length, *, urls=(), load_db=None):
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", digest):
+        return None
+    digest = digest.lower()
+    if out := cached_emoticon_path(digest):
+        return out
+    try:
+        out = _cache_dir("emoticons") / f"emoticon_{digest}.png"
+        suffix = Path(digest[:2]) / digest
+        candidates = (account / "cache").glob(f"*/Emoticon/{suffix.as_posix()}")
+        failed = []
+        png = None
+        for path in (*candidates, account / "business/emoticon" / suffix):
+            try:
+                with path.open("rb") as src:
+                    raw = src.read(MAX_IMAGE + 1)
+            except OSError:
+                continue
+            if len(raw) > MAX_IMAGE:
+                continue
+            if png := emoticon_png(raw, (aeskey,), length):
+                break
+            failed.append(path)
+        if not png:
+            db_key, *db_urls = load_db(digest) if load_db else (None,)
+            if db_key and db_key != aeskey:
+                for path in failed:
+                    try:
+                        with path.open("rb") as src:
+                            raw = src.read(MAX_IMAGE + 1)
+                    except OSError:
+                        continue
+                    if len(raw) <= MAX_IMAGE and (png := emoticon_png(raw, (db_key,), length)):
+                        break
+            if not png and (urls or db_urls):
+                # Closing this worker's event loop does not wait for a stalled OS DNS lookup.
+                with closing(asyncio.new_event_loop()) as loop:
+                    png = loop.run_until_complete(download_emoticon((*urls, *db_urls), (aeskey, db_key), length, digest))
+        if png:
+            atomic_write(out, png)
+            return out
+    except OSError:
+        logging.warning("微信动画表情本地缓存不可用")
+    return None
+
+
+def _check_public_url(url):
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("unsupported url")
+    infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme.lower() == "https" else 80),
+                               proto=socket.IPPROTO_TCP)
+    if not infos:
+        raise ValueError("unresolved host")
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast
+                or addr.is_reserved or addr.is_unspecified):
+            raise ValueError("non-public address blocked")
+
+
+class _SafeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urljoin(req.full_url, newurl)
+        _check_public_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _download(url):
+    _check_public_url(url)
+    end = monotonic() + 5
+    raw = bytearray()
+    opener = build_opener(_SafeRedirect)
+    with opener.open(url, timeout=3) as response:
+        while len(raw) <= MAX_IMAGE:
+            if monotonic() >= end:
+                raise TimeoutError("image download")
+            part = response.read(min(65536, MAX_IMAGE + 1 - len(raw)))
+            if not part:
+                break
+            raw.extend(part)
+    return bytes(raw)
+
+
+def materialize_images(sources):
+    paths = []
+    for source in sources[:2]:
+        try:
+            if source.startswith("base64://"):
+                payload = source[9:]
+                if len(payload) > 4 * ((MAX_IMAGE + 2) // 3):
+                    continue
+                raw = base64.b64decode(payload, validate=True)
+            else:
+                url = urlsplit(source)
+                if url.scheme.lower() in ("http", "https"):
+                    raw = _download(source)
+                else:
+                    if url.scheme == "file":
+                        if url.netloc and url.netloc.lower() != "localhost":
+                            continue
+                        source = url2pathname(url.path)
+                    elif url.scheme and len(url.scheme) > 1:
+                        continue
+                    candidate = Path(source)
+                    if source.startswith("\\\\") or candidate.drive.startswith("\\\\"):
+                        continue
+                    with candidate.open("rb") as handle:
+                        raw = handle.read(MAX_IMAGE + 1)
+            if len(raw) > MAX_IMAGE:
+                continue
+            ext = image_ext(raw) or ("bmp" if raw.startswith(b"BM") else None)
+            if ext == "webp":
+                raw = webp_png(raw)
+                ext = "png"
+            if ext:
+                path = _cache_dir("outbound_media") / (uuid4().hex + "." + ext)
+                path.write_bytes(raw)
+                paths.append(path)
+        except (OSError, ValueError, ImportError, HTTPException):
+            logging.info("已跳过不可用的微信群图片")
+    return paths
+
+
+class _CappedBuffer(BytesIO):
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def write(self, b):
+        if self.tell() + len(b) > self.limit:
+            raise ValueError("converted image too large")
+        return super().write(b)
+
+
+def _media_python():
+    root = Path(__file__).resolve().parent
+    for value in (runtime.MEDIA_PYTHON, os.environ.get("WECHAT_BRIDGE_MEDIA_PYTHON")):
+        if value:
+            candidate = root / value
+            if candidate.is_file():
+                return candidate
+    sibling = root.parent / "AstrBot/.venv/Scripts/python.exe"
+    return sibling if sibling.is_file() else Path(sys.executable)
+
+
+def _media_site_packages():
+    prefix = _media_python().parent
+    if prefix.name.lower() == "scripts":
+        prefix = prefix.parent
+    return prefix / "Lib/site-packages"
+
+
+def webp_png(raw, *, white_background=False):
+    # Load Pillow in this process, borrowing the selected environment if needed.
+    packages = _media_site_packages()
+    path = str(packages)
+    added = packages.is_dir() and path not in sys.path
+    if added:
+        sys.path.append(path)
+    try:
+        from PIL import Image
+    finally:
+        if added and path in sys.path:
+            sys.path.remove(path)
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            if image.width * image.height > MAX_PIXELS:
+                raise ValueError("image dimensions too large")
+            with _CappedBuffer(MAX_EMOTICON_PNG if white_background else MAX_IMAGE) as out:
+                if white_background:
+                    frame = image.convert("RGBA")
+                    frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                    white = Image.new("RGB", frame.size, "white")
+                    white.paste(frame, mask=frame.getchannel("A"))
+                    white.save(out, format="PNG")
+                else:
+                    image.save(out, format="PNG")
+                return out.getvalue()
+    except Image.DecompressionBombError as exc:
+        raise ValueError("image dimensions too large") from exc

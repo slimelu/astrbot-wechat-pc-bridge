@@ -1,0 +1,231 @@
+import re
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
+
+MAX_PART_LENGTH = 1400
+_BREAKS = (
+    re.compile(r"\n[^\S\n]*\n|\n(?=[^\S\n]*(?:#{1,6}\s|[-*+]\s|\d+[.)、]\s*))"),
+    re.compile(r"\n"),
+    re.compile(r"[。！？!?；;]|[.]\s|[^\S\n]+"),
+)
+
+
+_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+_DIVIDER = re.compile(r":?-{3,}:?$")
+
+
+_HTTP = r"https?://"
+_LINK_CHAR = r"""[^\s<>"'\x60()[\]（）【】「」《》，。！？、；＠]"""
+_IPV6 = r"\[[0-9a-f:.]+\]"
+# Parentheses are legal in userinfo. A password separator distinguishes this
+# case from a link followed by a closing parenthesis and a text mention.
+_USERINFO = r"""(?:[^\s:/?#@<>"'\x60()[\]（）【】「」《》，。！？、；＠]+:[^\s/?#@<>"'\x60[\]（）【】「」《》，。！？、；＠]*@)?"""
+_DESTINATION = rf"{_USERINFO}(?:{_LINK_CHAR}|\({_LINK_CHAR}*\)|{_IPV6})+"
+# Inspect the whole raw query for credentials, including malformed URLs.
+_URL_CHAR = r"""[^\s<>"'\x60（）【】「」《》，。！？、；]"""
+_URL = re.compile(rf"(?:{_HTTP}|www\.){_URL_CHAR}+", re.I)
+_HTTP_OR_AT = re.compile(rf"{_HTTP}{_DESTINATION}|@", re.I)
+_MARKDOWN_LINK = re.compile(
+    rf"\[((?:[^\[\]\r\n]|{_IPV6})*)\]\(({_HTTP}{_DESTINATION})\)",
+    re.I,
+)
+_TICKS = re.compile(r"\x60+")
+
+
+def redact_links(text):
+    def redact(match):
+        original = match[0]
+        trailing = len(original) - len(original.rstrip(")"))
+        extra = min(trailing, max(0, original.count(")") - original.count("(")))
+        suffix = ")" * extra
+        if suffix:
+            original = original[:-extra]
+        prefix = "" if original.lower().startswith(("http://", "https://")) else "//"
+        try:
+            parsed = urlsplit(prefix + original)
+            host = (parsed.hostname or "").lower()
+            private = any(host == name or host.endswith("." + name) for name in (
+                "weixin.qq.com", "weixinbridge.com", "qpic.cn", "weixin.qq.com.cn",
+                "wechat.com", "wx.qq.com", "tc.qq.com", "wxapp.tc.qq.com",
+            ))
+            fields = unquote_plus((parsed.query + "&" + parsed.fragment).replace("&amp;", "&"))
+            sensitive = re.search(r"(?:^|[?&;#])(?:[\w.-]*(?:sig(?:n(?:ature)?)?|token|secret|ticket|credential)|"
+                                  r"key|pass_ticket|auth|auth_key|authkey|sessionid|sn|uin|wxtoken)=", fields, re.I)
+            if not (private or sensitive or "@" in parsed.netloc):
+                return match[0]
+            safe = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1],
+                                   query="" if private or sensitive else parsed.query,
+                                   fragment="" if private or sensitive else parsed.fragment)
+            return urlunsplit(safe).removeprefix(prefix) + suffix
+        except ValueError:
+            return "[链接]" + suffix
+    return _URL.sub(redact, text)
+
+
+def _expand_inline_links(text):
+    def expand(start, stop):
+        previous_end = -1
+
+        def replace(match):
+            nonlocal previous_end
+            title, url = match.groups()
+            title = title.strip()
+            label = f"{title} " if title and title != url else ""
+            at = start + match.start()
+            end = start + match.end()
+            leading = " " if at and at != previous_end and not text[at - 1].isspace() else ""
+            trailing = " " if end < len(text) and not text[end].isspace() else ""
+            previous_end = end
+            return f"{leading}{label}{url}{trailing}"
+
+        return _MARKDOWN_LINK.sub(replace, text[start:stop])
+
+    # Pair equal-length backtick runs without rescanning unmatched delimiters.
+    ticks = list(_TICKS.finditer(text))
+    following = {}
+    closers = {}
+    for index in range(len(ticks) - 1, -1, -1):
+        width = len(ticks[index][0])
+        if width in following:
+            closers[index] = following[width]
+        following[width] = index
+
+    output = []
+    index = start = 0
+    while index < len(ticks):
+        if index not in closers:
+            index += 1
+            continue
+        end = ticks[closers[index]].end()
+        output.append(expand(start, ticks[index].start()))
+        output.append(text[ticks[index].start():end])
+        start = end
+        index = closers[index] + 1
+    output.append(expand(start, len(text)))
+    return "".join(output)
+
+
+def sanitize_outbound(text):
+    """Keep HTTP links clickable, redact credentials, and neutralize text mentions."""
+    output = []
+    prose = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        marker = _FENCE.match(line.rstrip("\r\n"))
+        if fence:
+            output.append(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            output.append(_expand_inline_links("".join(prose)))
+            prose.clear()
+            fence = marker[1]
+            output.append(line)
+        else:
+            prose.append(line)
+    output.append(_expand_inline_links("".join(prose)))
+    text = redact_links("".join(output))
+    return _HTTP_OR_AT.sub(lambda match: "＠" if match[0] == "@" else match[0], text)
+
+
+def _cells(line):
+    if not line.strip() or line.startswith(("    ", "\t")):
+        return []
+    cells = re.split(r"(?<!\\)\|", line.strip())
+    if len(cells) < 2:
+        return []
+    if not cells[0].strip():
+        cells.pop(0)
+    if cells and not cells[-1].strip():
+        cells.pop()
+    return [cell.strip().replace(r"\|", "|") for cell in cells]
+
+
+def _table_row(line, width, outer_pipes):
+    body = line.strip()
+    if (_FENCE.match(line.rstrip("\r\n"))
+            or body.startswith("[") and body.endswith("]")
+            or outer_pipes and not (body.startswith("|") and body.endswith("|"))):
+        return []
+    cells = _cells(line)
+    return cells if len(cells) == width else []
+
+
+def format_wechat_tables(text):
+    lines = text.splitlines(keepends=True)
+    output = []
+    fence = None
+    pos = 0
+    while pos < len(lines):
+        line = lines[pos]
+        marker = _FENCE.match(line.rstrip("\r\n"))
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        elif pos + 2 < len(lines):
+            header = _cells(line)
+            dividers = _cells(lines[pos + 1])
+            outer_pipes = line.strip().startswith("|") and line.strip().endswith("|")
+            if (len(header) >= 2 and len(dividers) == len(header)
+                    and all(_DIVIDER.fullmatch(cell) for cell in dividers)
+                    and _table_row(lines[pos + 2], len(header), outer_pipes)):
+                pos += 2
+                while pos < len(lines) and (row := _table_row(lines[pos], len(header), outer_pipes)):
+                    fields = "，".join(f"{name}={value}" for name, value in zip(header[1:], row[1:]))
+                    ending = lines[pos][len(lines[pos].rstrip("\r\n")):]
+                    output.append(f"• {row[0]}：{fields}" + ending)
+                    pos += 1
+                continue
+        output.append(line)
+        pos += 1
+    return "".join(output)
+
+
+def split_wechat_text(text: str, *, limit: int = MAX_PART_LENGTH) -> list[str]:
+    """Split eligible long text at natural boundaries where possible."""
+    text = text.strip().replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"\s{100,}", lambda match: "\n\n" if "\n" in match[0] else " ", text)
+    if len(text) <= limit and (len(text) <= 200 or (len(text) <= 450 and "\n" not in text)):
+        return [text] if text else []
+
+    slots = max(4, (len(text) + limit - 1) // limit)
+    urls = iter(_URL.finditer(text))
+    url = next(urls, None)
+    start = 0
+    parts = []
+    while text and (not parts or len(text) > limit or slots > 1 and len(text) > min(400, limit)):
+        first_content = len(text) - len(text.lstrip())
+        low = max(min(220, len(text) // 3, limit), len(text) - max(1, slots - 1) * limit)
+        high = min(limit, len(text) - 1, max(450, low))
+        target = min(high, max(low, min(360, len(text) // 2)))
+        cut = target
+        for breaks in _BREAKS:
+            candidates = [
+                match.end()
+                for match in breaks.finditer(text, max(0, low - 2), high + 1)
+                if low <= match.end() <= high and first_content < match.end()
+            ]
+            if candidates:
+                cut = min(candidates, key=lambda pos: abs(pos - target))
+                break
+
+        while url and url.end() <= start + cut:
+            url = next(urls, None)
+        if url and url.start() < start + cut:
+            before_url = url.start() - start
+            after_url = url.end() - start
+            if after_url <= limit or before_url <= first_content:
+                # An oversized URL at the start goes out whole.
+                cut = after_url
+            else:
+                cut = before_url
+        if cut <= 0:
+            break
+        parts.append(text[:cut])
+        text = text[cut:]
+        start += cut
+        slots -= 1
+    if text:
+        parts.append(text)
+    return parts

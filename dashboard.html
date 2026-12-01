@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信桥 · 运行看板</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f1f5f1; --card: #fff; --text: #1a2822; --muted: #53675d;
+    --line: #d6e2d9; --green: #176346; --tint: #e7f4ec; --amber: #8c4615; --warn: #fff2dd; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #121b17; --card: #1b2821; --text: #edf6f0; --muted: #acc3b5; --line: #35493d;
+      --green: #a1e5bf; --tint: #253f31; --amber: #f6cc95; --warn: #3e3121; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 system-ui, "Microsoft YaHei UI", sans-serif; }
+  main { width: min(100% - 36px, 960px); margin: clamp(24px, 6vw, 60px) auto; }
+  header { display: flex; justify-content: space-between; align-items: end; gap: 12px; flex-wrap: wrap; margin-bottom: 22px; }
+  h1, h2, p, dl, dd { margin: 0; }
+  h1 { font-size: clamp(1.8rem, 5vw, 2.7rem); line-height: 1.15; letter-spacing: -.04em; }
+  h2 { font-size: 1.02rem; margin-bottom: 12px; }
+  small, dt, #updated, .quiet { color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px; }
+  .gate { border-inline-start: 4px solid var(--amber); }
+  .gate.ready { border-inline-start-color: var(--green); }
+  #reason { color: var(--amber); font-weight: 650; }
+  .ready #reason { color: var(--green); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+  button { cursor: pointer; font: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px;
+    color: var(--text); background: var(--card); }
+  button:first-child { color: var(--green); background: var(--tint); }
+  button:hover, button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+  button:disabled { opacity: .5; cursor: wait; }
+  #feedback:not(:empty) { margin-top: 12px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 14px 0; }
+  dl div { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); }
+  dd, time, td { font-variant-numeric: tabular-nums; }
+  dd { text-align: right; overflow-wrap: anywhere; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; white-space: nowrap; text-align: left; }
+  th, td { padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-size: .86rem; font-weight: 600; }
+  #events tr:last-child td { border-bottom: 0; }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } .card { padding: 15px; } }
+</style>
+<main>
+  <header><h1>微信桥运行看板</h1><p id="updated">正在读取状态…</p></header>
+  <section class="card gate" id="gate">
+    <h2>发图门禁</h2>
+    <p id="reason">等待状态</p>
+    <small id="idle"></small>
+    <div class="actions">
+      <button type="button" data-action="selfcheck">只读自检</button>
+      <button type="button" data-action="pause">暂停发图 15 分钟</button>
+      <button type="button" data-action="resume">恢复默认门禁</button>
+    </div>
+    <p id="feedback" class="quiet" role="status"></p>
+  </section>
+  <div class="grid">
+    <section class="card">
+      <h2>连接与解密</h2>
+      <dl>
+        <div><dt>OneBot WS</dt><dd id="ws">—</dd></div>
+        <div><dt>重连 / 连接尝试</dt><dd id="reconnects">—</dd></div>
+        <div><dt>微信账号进程 PID</dt><dd id="pids">—</dd></div>
+        <div><dt>最近成功解密</dt><dd id="decrypt">—</dd></div>
+      </dl>
+    </section>
+    <section class="card">
+      <h2>聊天窗口</h2>
+      <dl id="windows"></dl>
+      <p id="empty-windows" class="quiet">暂无窗口状态</p>
+    </section>
+  </div>
+  <section class="card">
+    <h2>最近出入站流水</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">时间</th><th scope="col">方向</th><th scope="col">类型</th><th scope="col">耗时（ms）</th><th scope="col">结果码</th></tr></thead>
+      <tbody id="events"></tbody>
+    </table></div>
+    <p id="empty-events" class="quiet">暂无记录</p>
+  </section>
+</main>
+<script>
+  const element = id => document.getElementById(id);
+  const set = (id, value) => { element(id).textContent = value; };
+  const formatTime = (stamp, date = false) => stamp == null ? '—' :
+    new Date(stamp * 1000)[date ? 'toLocaleString' : 'toLocaleTimeString']('zh-CN', {hour12: false});
+  const reasons = {idle: '就绪', screen_locked: '锁屏', input_active: '未满闲置阈值',
+    sensor_unavailable: '闲置传感器不可用', fullscreen_window: '全屏窗口', fullscreen_d3d: '全屏游戏',
+    presentation_mode: '演示模式', audio_playing: '音频正在播放', display_required: '应用要求显示器常亮',
+    gamepad_active: '手柄活动中', unknown: '等待门禁状态'};
+  const types = {text: '文本', image: '图片', voice: '语音', video: '视频', file: '文件', card: '卡片',
+    pat: '拍一拍', recall: '撤回', message: '消息', forward: '合并转发', notice: '内部通知'};
+  const windows = {open: '独立窗可见', minimized: '最小化或隐藏', missing: '独立窗缺失或无法确认'};
+  function node(tag, value) {
+    const item = document.createElement(tag);
+    item.textContent = value;
+    return item;
+  }
+  function render(data) {
+    set('updated', data.updated_at == null ? '正在读取状态…' : '采集于 ' + formatTime(data.updated_at));
+    const reason = data.media_gate_reason;
+    const seconds = data.pause_remaining_sec;
+    const countdown = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    set('reason', reason === 'manual_pause' ? '手动暂停 · ' + countdown :
+      reason === 'idle' ? reasons.idle : (reasons[reason] || '门禁检查失败') + ' · ' + reason);
+    element('gate').classList.toggle('ready', data.can_send_media);
+    set('idle', data.idle_sec == null ? '闲置时长未知' : '已闲置 ' + data.idle_sec + ' 秒 / 阈值 ' + data.media_idle_sec + ' 秒');
+    set('ws', data.ws_connected == null ? '—' : data.ws_connected ? '已连接' : '已断开');
+    set('reconnects', (data.ws_reconnects ?? '—') + ' / ' + (data.ws_attempts ?? '—'));
+    set('pids', data.account_pids?.join('、') || '—');
+    set('decrypt', formatTime(data.last_decrypt_at, true));
+    element('windows').replaceChildren(...data.windows.map(({state}, index) => {
+      const item = document.createElement('div');
+      item.append(node('dt', '会话 ' + (index + 1)), node('dd', windows[state]));
+      return item;
+    }));
+    element('events').replaceChildren(...data.events.slice().reverse().map(event => {
+      const row = document.createElement('tr');
+      row.append(...[formatTime(event.at), event.direction === 'in' ? '入站' : '出站',
+        types[event.kind], event.elapsed_ms, event.result].map(value => node('td', value)));
+      return row;
+    }));
+    element('empty-windows').hidden = data.windows.length > 0;
+    element('empty-events').hidden = data.events.length > 0;
+  }
+  let timer, request;
+  async function refresh() {
+    clearTimeout(timer);
+    request?.abort();
+    if (document.hidden) return;
+    const current = request = new AbortController();
+    try {
+      const response = await fetch('/api/status', {signal: current.signal, cache: 'no-store'});
+      if (!response.ok) throw Error();
+      render(await response.json());
+    } catch (error) {
+      if (error.name !== 'AbortError') set('updated', '状态读取失败');
+    } finally {
+      if (request === current && !document.hidden) timer = setTimeout(refresh, 2000);
+    }
+  }
+  document.addEventListener('visibilitychange', refresh);
+  const buttons = [...document.querySelectorAll('button[data-action]')];
+  for (const button of buttons) button.addEventListener('click', async () => {
+    for (const item of buttons) item.disabled = true;
+    set('feedback', '处理中…');
+    try {
+      const action = button.dataset.action;
+      const response = await fetch('/api/' + action, {method: 'POST', body: '{}',
+        headers: {'Content-Type': 'application/json', 'X-WeChatBridge-Action': '1'}});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      const checks = {database: '消息库', key: '密钥认证', ffmpeg: 'FFmpeg', ws: 'OneBot WS', window: '可见聊天窗'};
+      set('feedback', action === 'selfcheck' ? Object.entries(checks)
+        .map(([key, name]) => name + ' ' + (data[key] == null ? '待采集' : data[key] ? '可用' : '不可用')).join(' · ') :
+        action === 'pause' ? '已暂停发图 15 分钟' : '已恢复默认门禁');
+      refresh();
+    } catch {
+      set('feedback', '操作失败，请重试');
+    } finally {
+      for (const item of buttons) item.disabled = false;
+    }
+  });
+  refresh();
+</script>
+</html>

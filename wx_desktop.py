@@ -1,0 +1,907 @@
+"""Idle detection and guarded desktop image delivery."""
+
+from contextlib import contextmanager
+import ctypes as c
+from ctypes import wintypes as w
+import json
+import logging
+import math
+import struct
+from subprocess import TimeoutExpired
+from threading import Event, Lock, Thread
+from time import monotonic, sleep, time
+from wx_files import atomic_write
+
+from comtypes import COMMETHOD, GUID, HRESULT, IUnknown, COMError, CoCreateInstance, CoInitializeEx, CoUninitialize
+
+from runtime import DATA
+from wx_sender import WindowMissing, auto, check_restored, find_group_window, controls, _post_click, _db_stamp
+from wx_windows import dpi_context, window_matches
+
+IMAGE_GATE_REASONS = frozenset("""
+    screen_locked input_active display_required gamepad_active audio_playing fullscreen_window
+    fullscreen_d3d presentation_mode notification_check_error input_check_error power_check_error
+    gamepad_check_error audio_check_error foreground_check_error clipboard_busy clipboard_changed
+    window_missing window_changed editor_unavailable draft_or_unavailable foreground_denied
+    focus_changed paste_denied enter_denied worker_busy idle_probe_timeout idle_gate manual_pause
+""".split())
+MAX_CLIPBOARD_BYTES = 32 * 1024 * 1024
+PRESERVED_STD_FORMATS = {1, 7, 8, 13, 15, 16, 17}
+CF_BITMAP = 2  # A native HBITMAP, unlike the memory-backed CF_DIB / CF_DIBV5.
+_KEY_SUPPRESS_UNTIL = 0.0
+_INPUT_MONITOR = None
+_INPUT_MONITOR_LOCK = Lock()
+
+
+class LastInput(c.Structure):
+    _fields_ = [("size", w.UINT), ("tick", w.DWORD)]
+
+
+class RAWINPUTHEADER(c.Structure):
+    _fields_ = [("dwType", w.DWORD), ("dwSize", w.DWORD), ("hDevice", w.HANDLE), ("wParam", w.WPARAM)]
+
+
+class _RawMouseButtonFields(c.Structure):
+    _fields_ = [("usButtonFlags", w.USHORT), ("usButtonData", w.USHORT)]
+
+
+class _RawMouseButtons(c.Union):
+    _anonymous_ = ("fields",)
+    _fields_ = [("ulButtons", w.ULONG), ("fields", _RawMouseButtonFields)]
+
+
+class RAWMOUSE(c.Structure):
+    _anonymous_ = ("buttons",)
+    _fields_ = [("usFlags", w.USHORT), ("buttons", _RawMouseButtons), ("ulRawButtons", w.ULONG),
+                ("lLastX", w.LONG), ("lLastY", w.LONG), ("ulExtraInformation", w.ULONG)]
+
+
+class RAWKEYBOARD(c.Structure):
+    _fields_ = [("MakeCode", w.USHORT), ("Flags", w.USHORT), ("Reserved", w.USHORT), ("VKey", w.USHORT),
+                ("Message", w.UINT), ("ExtraInformation", w.ULONG)]
+
+
+class _RawInputData(c.Union):
+    _fields_ = [("mouse", RAWMOUSE), ("keyboard", RAWKEYBOARD)]
+
+
+class RAWINPUT(c.Structure):
+    _fields_ = [("header", RAWINPUTHEADER), ("data", _RawInputData)]
+
+
+class RAWINPUTDEVICE(c.Structure):
+    _fields_ = [("usUsagePage", w.USHORT), ("usUsage", w.USHORT), ("dwFlags", w.DWORD), ("hwndTarget", w.HWND)]
+
+
+WM_INPUT = 0x00FF
+RIM_TYPEMOUSE, RIM_TYPEKEYBOARD, RIM_TYPEHID = 0, 1, 2
+RID_INPUT = 0x10000003
+RIDEV_REMOVE, RIDEV_INPUTSINK = 0x00000001, 0x00000100
+_MOUSE_KEYBOARD = ((1, 2), (1, 6))
+_SNIFF_HID = ((0x0C, 1), (1, 4), (1, 5))
+_UINT_ERROR = 0xFFFFFFFF
+
+
+class Gamepad(c.Structure):
+    _fields_ = [("buttons", w.WORD), ("left", w.BYTE), ("right", w.BYTE),
+                ("lx", w.SHORT), ("ly", w.SHORT), ("rx", w.SHORT), ("ry", w.SHORT)]
+
+
+class XInputState(c.Structure):
+    _fields_ = [("packet", w.DWORD), ("pad", Gamepad)]
+
+
+class MonitorInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("monitor", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+
+class AudioMeter(IUnknown):
+    _iid_ = GUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+    _methods_ = [COMMETHOD([], HRESULT, "GetPeakValue", (["out"], c.POINTER(c.c_float), "peak"))]
+
+
+class AudioDevice(IUnknown):
+    _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+    _methods_ = [COMMETHOD([], HRESULT, "Activate", (["in"], c.POINTER(GUID), "iid"),
+                           (["in"], w.DWORD, "context"), (["in"], c.c_void_p, "params"),
+                           (["out"], c.POINTER(c.POINTER(AudioMeter)), "meter"))]
+
+
+class AudioEnumerator(IUnknown):
+    _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+    _methods_ = [COMMETHOD([], HRESULT, "EnumAudioEndpoints"),
+                 COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (["in"], c.c_int, "flow"),
+                           (["in"], c.c_int, "role"),
+                           (["out"], c.POINTER(c.POINTER(AudioDevice)), "device"))]
+
+
+def _read_audio_peak():
+    enumerator = CoCreateInstance(GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), interface=AudioEnumerator)
+    try:
+        device = enumerator.GetDefaultAudioEndpoint(0, 0)
+    except COMError as exc:
+        if exc.hresult & 0xFFFFFFFF == 0x80070490:
+            return 0.0
+        raise
+    return device.Activate(c.byref(AudioMeter._iid_), 23, None).GetPeakValue()
+
+
+def _audio_peak():
+    uninit = False
+    try:
+        CoInitializeEx()
+        uninit = True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != -2147417850:  # RPC_E_CHANGED_MODE: thread already in MTA
+            raise
+    try:
+        value = _read_audio_peak()
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError("invalid audio peak")
+        return value
+    finally:
+        if uninit:
+            CoUninitialize()
+
+
+class KeyboardInput(c.Structure):
+    _fields_ = [("key", w.WORD), ("scan", w.WORD), ("flags", w.DWORD), ("time", w.DWORD), ("extra", c.c_size_t)]
+
+
+class MouseInput(c.Structure):
+    _fields_ = [("x", w.LONG), ("y", w.LONG), ("data", w.DWORD), ("flags", w.DWORD), ("time", w.DWORD),
+                ("extra", c.c_size_t)]
+
+
+class InputData(c.Union):
+    _fields_ = [("keyboard", KeyboardInput), ("mouse", MouseInput)]
+
+
+class Input(c.Structure):
+    _fields_ = [("kind", w.DWORD), ("data", InputData)]
+
+
+user32 = c.WinDLL("user32", use_last_error=True)
+kernel = c.WinDLL("kernel32", use_last_error=True)
+power = c.WinDLL("powrprof")
+try:
+    xinput = c.WinDLL("xinput1_4")
+except OSError:
+    xinput = None
+
+
+def _signature(dll, name, result, *args):
+    fn = getattr(dll, name)
+    fn.argtypes, fn.restype = args, result
+
+
+_signature(kernel, "GetCurrentThreadId", w.DWORD)
+_signature(kernel, "GlobalAlloc", w.HGLOBAL, w.UINT, c.c_size_t)
+_signature(kernel, "GlobalFree", w.HGLOBAL, w.HGLOBAL)
+_signature(kernel, "GlobalLock", c.c_void_p, w.HGLOBAL)
+_signature(kernel, "GlobalUnlock", w.BOOL, w.HGLOBAL)
+_signature(kernel, "GlobalSize", c.c_size_t, w.HGLOBAL)
+_signature(power, "CallNtPowerInformation", w.LONG, c.c_int, c.c_void_p, w.ULONG, c.c_void_p, w.ULONG)
+_signature(c.windll.shell32, "SHQueryUserNotificationState", w.LONG, c.POINTER(c.c_int))
+if xinput is not None:
+    _signature(xinput, "XInputGetState", w.DWORD, w.DWORD, c.POINTER(XInputState))
+_signature(user32, "GetLastInputInfo", w.BOOL, c.POINTER(LastInput))
+_signature(user32, "GetForegroundWindow", w.HWND)
+_signature(user32, "IsWindow", w.BOOL, w.HWND)
+_signature(user32, "IsIconic", w.BOOL, w.HWND)
+_signature(user32, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
+_signature(user32, "GetAsyncKeyState", w.SHORT, c.c_int)
+_signature(user32, "RegisterRawInputDevices", w.BOOL, c.POINTER(RAWINPUTDEVICE), w.UINT, w.UINT)
+_signature(user32, "GetRawInputData", w.UINT, w.HANDLE, w.UINT, c.c_void_p, c.POINTER(w.UINT), w.UINT)
+_signature(user32, "PeekMessageW", w.BOOL, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT)
+_signature(user32, "DispatchMessageW", w.LPARAM, c.POINTER(w.MSG))
+_signature(user32, "DefWindowProcW", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+_signature(user32, "MsgWaitForMultipleObjectsEx", w.DWORD, w.DWORD, c.POINTER(w.HANDLE), w.DWORD, w.DWORD, w.DWORD)
+_signature(user32, "SetThreadDpiAwarenessContext", c.c_void_p, c.c_void_p)
+_signature(user32, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
+_signature(user32, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+_signature(user32, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+_signature(user32, "GetDpiForWindow", w.UINT, w.HWND)
+_signature(user32, "MonitorFromWindow", w.HMONITOR, w.HWND, w.DWORD)
+_signature(user32, "GetMonitorInfoW", w.BOOL, w.HMONITOR, c.POINTER(MonitorInfo))
+_signature(user32, "CreateWindowExW", w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int,
+           c.c_int, c.c_int, w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p)
+_signature(user32, "DestroyWindow", w.BOOL, w.HWND)
+_signature(user32, "OpenClipboard", w.BOOL, w.HWND)
+_signature(user32, "CloseClipboard", w.BOOL)
+_signature(user32, "EmptyClipboard", w.BOOL)
+_signature(user32, "EnumClipboardFormats", w.UINT, w.UINT)
+_signature(user32, "GetClipboardFormatNameW", c.c_int, w.UINT, w.LPWSTR, c.c_int)
+_signature(user32, "GetClipboardSequenceNumber", w.DWORD)
+_signature(user32, "GetClipboardData", w.HANDLE, w.UINT)
+_signature(user32, "SetClipboardData", w.HANDLE, w.UINT, w.HANDLE)
+_signature(user32, "SetForegroundWindow", w.BOOL, w.HWND)
+_signature(user32, "BringWindowToTop", w.BOOL, w.HWND)
+_signature(user32, "SwitchToThisWindow", None, w.HWND, w.BOOL)
+_signature(user32, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
+_signature(user32, "AttachThreadInput", w.BOOL, w.DWORD, w.DWORD, w.BOOL)
+_signature(user32, "SendInput", w.UINT, w.UINT, c.POINTER(Input), c.c_int)
+
+
+def _raw_input_tick():
+    info = LastInput(size=c.sizeof(LastInput))
+    ok = user32.GetLastInputInfo(c.byref(info))
+    if not ok:
+        raise c.WinError(c.get_last_error())
+    return info.tick, not hasattr(ok, "_mock_name")
+
+
+def _register_raw_devices(usages, flags, hwnd):
+    devices = (RAWINPUTDEVICE * len(usages))(*(RAWINPUTDEVICE(page, usage, flags, hwnd) for page, usage in usages))
+    if not user32.RegisterRawInputDevices(devices, len(devices), c.sizeof(RAWINPUTDEVICE)):
+        raise OSError(c.get_last_error(), "RegisterRawInputDevices")
+
+
+def _read_raw_packet(handle):
+    size = w.UINT()
+    header_size = c.sizeof(RAWINPUTHEADER)
+    read = user32.GetRawInputData
+    if read(handle, RID_INPUT, None, c.byref(size), header_size) == _UINT_ERROR or size.value < header_size:
+        return b""
+    buffer = c.create_string_buffer(size.value)
+    count = read(handle, RID_INPUT, buffer, c.byref(size), header_size)
+    return buffer.raw[:count] if header_size <= count <= len(buffer) else b""
+
+
+class _InputMonitor:
+    def __init__(self):
+        now_mono, now_epoch = monotonic(), time()
+        self.state_file = DATA / "tmp" / "state" / "human_input.json"
+        age = 0.0
+        try:
+            prev = json.loads(self.state_file.read_text(encoding="utf-8"))
+            prev_epoch = float(prev["last_human_epoch"])
+            if math.isfinite(prev_epoch) and 0.0 <= now_epoch - prev_epoch <= 86400.0 * 7:
+                age = now_epoch - prev_epoch
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.last_human_mono = now_mono - age
+        self.last_human_epoch = now_epoch - age
+        self.monitor_ready = False
+        self.stop = Event()
+        self.thread = Thread(target=self.run, name="wx-input-monitor", daemon=True)
+        self.anchor = None
+        self.last_written_input = self.last_human_mono
+        self.last_error_mono = float("-inf")
+        self.next_publish = float("inf")
+        self.sources = {}
+        self.previous_reports = {}
+
+    def _publish(self):
+        now_mono = monotonic()
+        self.next_publish = now_mono + 5.0
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(self.state_file, json.dumps({
+                "last_human_epoch": self.last_human_epoch,
+                "updated_at": time(),
+                "screen_locked": _desktop_locked(),
+            }).encode("utf-8"))
+            self.last_written_input = self.last_human_mono
+        except OSError as exc:
+            self.last_error_mono = now_mono
+            logging.warning("真人输入状态写入失败 (%s)", exc)
+
+    def _invalidate_state(self, *, preserve_last=False):
+        self.monitor_ready = False
+        try:
+            if preserve_last:
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(self.state_file, json.dumps({
+                    "last_human_epoch": self.last_human_epoch,
+                    "updated_at": 0.0,
+                    "screen_locked": True,
+                }).encode("utf-8"))
+            else:
+                self.state_file.unlink(missing_ok=True)
+        except OSError as exc:
+            logging.warning("真人输入状态清理失败 (%s)", exc)
+
+    def _mark_human(self):
+        self.last_human_mono = monotonic()
+        self.last_human_epoch = time()
+        if self.monitor_ready and self.last_human_mono - max(self.last_written_input, self.last_error_mono) >= 2.0:
+            self._publish()
+
+    def _poll_cursor(self):
+        point = w.POINT()
+        if not user32.GetCursorPos(c.byref(point)):
+            self.anchor = None
+            return False
+        position = (point.x, point.y)
+        moved = False
+        if self.anchor is None:
+            self.anchor = position
+        else:
+            ax, ay = self.anchor
+            moved = abs(point.x - ax) + abs(point.y - ay) >= 3
+            if moved:
+                self.anchor = position
+        if moved or any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2, 4, 5, 6)):
+            self._mark_human()
+        return True
+
+    def _report_changed(self, kind, device, report, baseline=None):
+        key = (kind, device)
+        previous = self.previous_reports.get(key, baseline)
+        self.previous_reports[key] = report
+        return report != previous
+
+    def _raw_packet(self, packet, sniffing):
+        header_size = c.sizeof(RAWINPUTHEADER)
+        header = RAWINPUTHEADER.from_buffer_copy(packet)
+        if not header_size <= header.dwSize <= len(packet):
+            return
+        body = packet[header_size:header.dwSize]
+        kind, device = header.dwType, header.hDevice
+        human = real = False
+        if kind == RIM_TYPEMOUSE and len(body) >= c.sizeof(RAWMOUSE):
+            mouse = RAWMOUSE.from_buffer_copy(body)
+            human = real = bool(mouse.usButtonFlags)
+            if sniffing:
+                # Raw motion describes the packet. Only cursor polling updates idle for motion.
+                delta = (mouse.lLastX, mouse.lLastY)
+                moved = self._report_changed(kind, device, delta, baseline=delta) if mouse.usFlags & 1 else any(delta)
+                real = real or moved
+            elif mouse.lLastX or mouse.lLastY or (mouse.usFlags & 1):
+                self._poll_cursor()
+        elif kind == RIM_TYPEKEYBOARD and len(body) >= c.sizeof(RAWKEYBOARD):
+            key = RAWKEYBOARD.from_buffer_copy(body)
+            real = 1 <= key.VKey <= 0xFE
+            human = real and (bool(device) or monotonic() >= _KEY_SUPPRESS_UNTIL)
+        elif sniffing and kind == RIM_TYPEHID and len(body) >= 8:
+            width, count = struct.unpack_from("<II", body)
+            reports = body[8:8 + width * count]
+            if width and count and len(reports) == width * count:
+                # A new nonzero report is diagnostic only. HID usages vary by device.
+                real = self._report_changed(kind, device, reports) and any(reports)
+        if human:
+            self._mark_human()
+        if sniffing:
+            category = {RIM_TYPEMOUSE: "mouse", RIM_TYPEKEYBOARD: "keyboard", RIM_TYPEHID: "hid"}.get(kind, "other")
+            counts = self.sources.setdefault(category, {"zero_noop": 0, "real_input": 0})
+            counts["real_input" if real else "zero_noop"] += 1
+
+    def run(self):
+        had_desktop = False
+        hwnd = None
+        registered = ()
+        desktop_ok = sniffing = False
+        tick_changes, tick = 0, None
+        status = "stopped"
+
+        def log_sniff():
+            summary = self.sources if status == "ok" else {"status": status, "packets": self.sources}
+            logging.info("输入源1s嗅探: last_input_ticks=%d sources=%s", tick_changes, summary)
+
+        try:
+            hwnd = user32.CreateWindowExW(0, "STATIC", "wx_idle_sink", 0, 0, 0, 0, 0, w.HWND(-3), None, None, None)
+            if not hwnd:
+                raise OSError(c.get_last_error(), "CreateWindowExW")
+            _register_raw_devices(_MOUSE_KEYBOARD + _SNIFF_HID, RIDEV_INPUTSINK, hwnd)
+            registered = _MOUSE_KEYBOARD + _SNIFF_HID
+            sniffing = True
+            next_poll = monotonic()
+            sniff_end = next_poll + 1.0
+            msg = w.MSG()
+            while not self.stop.is_set():
+                now = monotonic()
+                if sniffing:
+                    try:
+                        current_tick, _ = _raw_input_tick()
+                    except OSError:
+                        current_tick = None
+                    if current_tick is not None:
+                        tick_changes += tick is not None and tick != current_tick
+                        tick = current_tick
+                if now >= next_poll or (sniffing and now >= sniff_end):
+                    desktop_ok = self._poll_cursor()
+                    next_poll = now + 0.2
+                if sniffing and now >= sniff_end:
+                    _register_raw_devices(_SNIFF_HID, RIDEV_REMOVE, None)
+                    registered = _MOUSE_KEYBOARD
+                    status = "ok" if tick is not None else "GetLastInputInfo failed"
+                    if not desktop_ok:
+                        status = "GetCursorPos failed"
+                    log_sniff()
+                    sniffing = False
+                    self.previous_reports.clear()
+                if not sniffing:
+                    if desktop_ok and (not self.monitor_ready or now >= self.next_publish):
+                        self._publish()
+                        self.monitor_ready = True
+                        had_desktop = True
+                    elif not desktop_ok and self.monitor_ready:
+                        self._invalidate_state()
+
+                for _ in range(64):
+                    if not user32.PeekMessageW(c.byref(msg), None, 0, 0, 1):  # PM_REMOVE
+                        break
+                    if msg.message == WM_INPUT:
+                        try:
+                            if packet := _read_raw_packet(msg.lParam):
+                                self._raw_packet(packet, sniffing)
+                        finally:
+                            user32.DefWindowProcW(msg.hWnd, msg.message, msg.wParam, msg.lParam)
+                    else:
+                        user32.DispatchMessageW(c.byref(msg))
+
+                wake_at = min(next_poll, sniff_end, now + 0.01) if sniffing else next_poll
+                if self.monitor_ready:
+                    wake_at = min(wake_at, self.next_publish)
+                delay = max(0, math.ceil((wake_at - monotonic()) * 1000))
+                # QS_ALLINPUT and MWMO_INPUTAVAILABLE wake even for an already queued message.
+                if user32.MsgWaitForMultipleObjectsEx(0, None, delay, 0x04FF, 0x0004) == _UINT_ERROR:
+                    raise OSError(c.get_last_error(), "MsgWaitForMultipleObjectsEx")
+        except OSError as exc:
+            if status in ("stopped", "ok"):
+                status = str(exc)
+            if not sniffing and registered:
+                logging.warning("真人输入监测已停止 (%s)", exc)
+        finally:
+            if sniffing or not registered:
+                log_sniff()
+            self._invalidate_state(preserve_last=had_desktop)
+            try:
+                if registered:
+                    _register_raw_devices(registered, RIDEV_REMOVE, None)
+            except OSError as exc:
+                logging.warning("Raw Input 注销失败 (%s)", exc)
+            finally:
+                if hwnd:
+                    user32.DestroyWindow(hwnd)
+
+
+def start_input_monitor():
+    global _INPUT_MONITOR
+    with _INPUT_MONITOR_LOCK:
+        if _INPUT_MONITOR is None or not _INPUT_MONITOR.thread.is_alive():
+            monitor = _InputMonitor()
+            monitor.thread.start()
+            _INPUT_MONITOR = monitor
+
+
+def stop_input_monitor():
+    global _INPUT_MONITOR
+    with _INPUT_MONITOR_LOCK:
+        if _INPUT_MONITOR is not None:
+            _INPUT_MONITOR.stop.set()
+            _INPUT_MONITOR.thread.join()
+            _INPUT_MONITOR = None
+
+
+def _keyboard_idle(min_idle_sec):
+    monitor = _INPUT_MONITOR
+    if monitor is not None and not monitor.thread.is_alive():
+        start_input_monitor()
+        monitor = _INPUT_MONITOR
+    if monitor is None or not monitor.monitor_ready or not monitor._poll_cursor():
+        return False
+    return monotonic() - monitor.last_human_mono >= min_idle_sec
+
+
+def _display_required():
+    state = w.ULONG()
+    if power.CallNtPowerInformation(16, None, 0, c.byref(state), c.sizeof(state)):
+        raise OSError("SystemExecutionState")
+    return bool(state.value & 2)
+
+
+def _gamepad_active():
+    if xinput is None:
+        return False
+
+    def read():
+        packets = {}
+        for index in range(4):
+            state = XInputState()
+            result = xinput.XInputGetState(index, c.byref(state))
+            if result == 1167:  # ERROR_DEVICE_NOT_CONNECTED
+                continue
+            if result:
+                raise OSError(result, "XInputGetState")
+            pad = state.pad
+            if pad.buttons or max(pad.left, pad.right) > 30 or max(map(abs, (pad.lx, pad.ly, pad.rx, pad.ry))) > 8000:
+                return None
+            packets[index] = state.packet
+        return packets
+
+    first = read()
+    if first is None:
+        return True
+    if not first:
+        return False
+    sleep(0.04)
+    return read() != first
+
+
+def _foreground_blocked(target):
+    with dpi_context(user32):
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "screen_locked"
+        name, rect = c.create_unicode_buffer(256), w.RECT()
+        if not user32.GetClassNameW(hwnd, name, len(name)):
+            raise c.WinError(c.get_last_error())
+        if name.value in {"Progman", "WorkerW", "Shell_TrayWnd"} or hwnd == target:
+            return None
+        monitor = user32.MonitorFromWindow(hwnd, 2)
+        info = MonitorInfo(size=c.sizeof(MonitorInfo))
+        if not monitor or not user32.GetMonitorInfoW(monitor, c.byref(info)) or not user32.GetWindowRect(hwnd, c.byref(rect)):
+            raise c.WinError(c.get_last_error())
+        screen = info.monitor
+        width = min(rect.right, screen.right) - max(rect.left, screen.left)
+        height = min(rect.bottom, screen.bottom) - max(rect.top, screen.top)
+        if width >= (screen.right - screen.left) * 0.99 and height >= (screen.bottom - screen.top) * 0.99:
+            if not callable(target) or hwnd != target():
+                return "fullscreen_window"
+        return None
+
+
+def _notification_blocked():
+    state = c.c_int()
+    if c.windll.shell32.SHQueryUserNotificationState(c.byref(state)) != 0:
+        raise OSError("SHQueryUserNotificationState")
+    return {1: "screen_locked", 2: "fullscreen_window", 3: "fullscreen_d3d", 4: "presentation_mode"}.get(state.value)
+
+
+def _desktop_locked():
+    # The Windows lock screen can own a nonzero foreground HWND.
+    try:
+        return not user32.GetForegroundWindow() or _notification_blocked() == "screen_locked"
+    except OSError:
+        return True
+
+
+def pc_is_truly_idle(min_idle_sec=300.0, target_hwnd=None, *, input_idle=None):
+    for check, reason, error in (
+        (_notification_blocked, None, "notification_check_error"),
+        (lambda: not (_keyboard_idle(min_idle_sec) if input_idle is None else input_idle),
+         "input_active", "input_check_error"),
+        (_display_required, "display_required", "power_check_error"),
+        (_gamepad_active, "gamepad_active", "gamepad_check_error"),
+        (lambda: _audio_peak() > 0.002, "audio_playing", "audio_check_error"),
+        (lambda: _foreground_blocked(target_hwnd), None, "foreground_check_error"),
+    ):
+        try:
+            if blocked := check():
+                return False, reason or blocked
+        except Exception:
+            return False, error
+    return True, "idle"
+
+
+def status_input(threshold, *, include_gate_reason=False):
+    monitor = _INPUT_MONITOR
+    alive = monitor is not None and monitor.thread.is_alive()
+    idle = max(0.0, monotonic() - monitor.last_human_mono) if alive and monitor.monitor_ready else None
+    input_idle = idle is not None and idle >= threshold
+    ready, reason = pc_is_truly_idle(input_idle=input_idle) if input_idle or include_gate_reason else (False, "input_active")
+    status = {"sensor_alive": alive, "idle_sec": round(idle, 1) if idle is not None else None,
+              "can_send_media": ready}
+    if include_gate_reason:
+        status["media_gate_reason"] = "sensor_unavailable" if idle is None and reason == "input_active" else reason
+    return status
+
+
+class ClipboardBusy(OSError):
+    pass
+
+
+@contextmanager
+def _clipboard(owner, *, attempts=1):
+    for attempt in range(attempts):
+        if user32.OpenClipboard(owner):
+            break
+        if attempt + 1 < attempts:
+            sleep(0.05)
+    else:
+        raise ClipboardBusy("OpenClipboard")
+    try:
+        yield
+    finally:
+        user32.CloseClipboard()
+
+
+def _read_hglobal(fmt):
+    handle = user32.GetClipboardData(fmt)
+    if not handle or not (ptr := kernel.GlobalLock(handle)):
+        return None
+    try:
+        size = kernel.GlobalSize(handle)
+        if not 0 < size <= MAX_CLIPBOARD_BYTES:
+            return None
+        return c.string_at(ptr, size)
+    finally:
+        kernel.GlobalUnlock(handle)
+
+
+def _snapshot_clipboard():
+    c.set_last_error(0)
+    first = user32.EnumClipboardFormats(0)
+    if first == 0:
+        return None if c.get_last_error() else []
+    formats = []
+    fmt = first
+    for _ in range(64):
+        if not isinstance(fmt, int) or fmt <= 0:
+            break
+        formats.append(fmt)
+        c.set_last_error(0)
+        fmt = user32.EnumClipboardFormats(fmt)
+    if fmt or c.get_last_error():
+        return None  # Incomplete enumeration cannot be restored.
+    items = []
+    name_buf = c.create_unicode_buffer(128)
+    for fmt in formats:
+        if fmt == CF_BITMAP and {8, 17}.intersection(formats):
+            continue  # Windows synthesizes CF_BITMAP from the saved DIB.
+        if fmt not in PRESERVED_STD_FORMATS and not 0xC000 <= fmt <= 0xFFFF:
+            return None
+        raw = _read_hglobal(fmt)
+        if not raw:
+            return None
+        if fmt >= 0xC000:
+            length = user32.GetClipboardFormatNameW(fmt, name_buf, len(name_buf))
+            if not length:
+                return None
+            if name_buf.value == "Preferred DropEffect" and (
+                    len(raw) < 4 or struct.unpack_from("<I", raw)[0] & 2):
+                return None  # Preserve Explorer's pending Ctrl+X operation.
+        items.append((fmt, raw))
+    return items if items else None
+
+
+def _write_clipboard_items(items, *, restore_on_error=None):
+    handles = []
+    try:
+        for fmt, payload in items:
+            handle = kernel.GlobalAlloc(2, len(payload))
+            if not handle:
+                raise c.WinError(c.get_last_error())
+            handles.append((fmt, handle))
+            if not (ptr := kernel.GlobalLock(handle)):
+                raise c.WinError(c.get_last_error())
+            try:
+                c.memmove(ptr, payload, len(payload))
+            finally:
+                kernel.GlobalUnlock(handle)
+        if not user32.EmptyClipboard():
+            raise c.WinError(c.get_last_error())
+        try:
+            for index, (fmt, handle) in enumerate(handles):
+                if not user32.SetClipboardData(fmt, handle):
+                    raise c.WinError(c.get_last_error())
+                handles[index] = (fmt, None)  # Ownership moved to the system.
+        except OSError:
+            if restore_on_error is not None:
+                _write_clipboard_items(restore_on_error)
+            raise
+    finally:
+        for _, handle in handles:
+            if handle:
+                kernel.GlobalFree(handle)
+
+
+def _send_keys(events, pressed):
+    global _KEY_SUPPRESS_UNTIL
+    _KEY_SUPPRESS_UNTIL = float("inf")
+    try:
+        arr = (Input * len(events))(*(Input(1, InputData(keyboard=KeyboardInput(key, 0, flags))) for key, flags in events))
+        inserted = user32.SendInput(len(arr), arr, c.sizeof(Input))
+        count = inserted if isinstance(inserted, int) else 0
+        for key, flags in events[:max(0, min(count, len(events)))]:
+            if flags & 2:
+                if key in pressed:
+                    pressed.remove(key)
+            elif key not in pressed:
+                pressed.append(key)
+        return count == len(events)
+    finally:
+        _KEY_SUPPRESS_UNTIL = monotonic() + 0.08
+
+
+def _target(root, group, title):
+    with auto.UIAutomationInitializerInThread():
+        try:
+            return find_group_window(root, group, title, visible_only=True)[0]
+        except WindowMissing:
+            return None
+
+
+def check_send_idle(min_idle_sec, root, group, title):
+    return pc_is_truly_idle(min_idle_sec, lambda: _target(root, group, title))
+
+
+def restorable_foreground(api, hwnd):
+    if not hwnd or not api.IsWindow(hwnd) or api.IsIconic(hwnd):
+        return False
+    name = c.create_unicode_buffer(256)
+    return bool(api.GetClassNameW(hwnd, name, len(name))
+                and name.value not in {"Progman", "WorkerW", "Shell_TrayWnd"})
+
+
+def _activate_window(target, current, idle, uia_win=None, *, restoring=False):
+    def permitted():
+        return user32.GetForegroundWindow() in (current, target) and idle()
+
+    if not permitted():
+        return False
+    if user32.SetForegroundWindow(target) and user32.GetForegroundWindow() == target:
+        return True
+    if restoring or not permitted():
+        return False
+    if not restoring:
+        _send_keys([(0xFF, 2)], [])
+    cur_tid = kernel.GetCurrentThreadId()
+    fg = current or user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    dst_tid = user32.GetWindowThreadProcessId(target, None)
+    att_fg = att_dst = False
+    try:
+        att_fg = bool(isinstance(fg_tid, int) and fg_tid and fg_tid != cur_tid
+                      and user32.AttachThreadInput(cur_tid, fg_tid, True))
+        att_dst = bool(isinstance(dst_tid, int) and dst_tid and dst_tid not in (cur_tid, fg_tid)
+                       and user32.AttachThreadInput(cur_tid, dst_tid, True))
+        if not permitted():
+            return False
+        if not restoring:
+            user32.BringWindowToTop(target)
+        if not permitted():
+            return False
+        user32.SetForegroundWindow(target)
+        if not restoring and user32.GetForegroundWindow() != target and permitted():
+            user32.SwitchToThisWindow(target, True)
+    finally:
+        if att_dst:
+            user32.AttachThreadInput(cur_tid, dst_tid, False)
+        if att_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+    if user32.GetForegroundWindow() != target and uia_win is not None and permitted():
+        try:
+            uia_win.SetFocus()
+        except (COMError, OSError):
+            pass
+    for _ in range(4):
+        if user32.GetForegroundWindow() == target:
+            return True
+        sleep(0.025)
+    return user32.GetForegroundWindow() == target
+
+
+def send_images(root, group, title, paths, min_idle_sec, active, *, restored=None):
+    """Recheck idle status on the UI worker immediately before clipboard use."""
+    ready = check_send_idle(min_idle_sec, root, group, title)
+    if not ready[0] or not active():
+        return ready if not ready[0] else (False, "expired")
+    try:
+        with auto.UIAutomationInitializerInThread():
+            selected = find_group_window(root, group, title, visible_only=True)
+            if restored is not None and not check_restored(selected, restored, title):
+                return False, "window_changed"
+            hwnd, window, exact = selected
+            edits, _ = controls(window)
+            if len(edits) > 1 or (exact and not edits):
+                return False, "editor_unavailable"
+            edit = edits[0] if len(edits) == 1 else None
+            if edit is not None:
+                value = edit.GetValuePattern()
+                if not edit.IsEnabled or edit.IsOffscreen or value is None or value.IsReadOnly or value.Value:
+                    return False, "draft_or_unavailable"
+            pid, native_title = window.ProcessId, window.Name
+            return _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=window, root=root,
+                          target_valid=lambda: window_matches(user32, hwnd, pid, native_title))
+    except WindowMissing:
+        return False, "window_missing"
+    except (OSError, RuntimeError, COMError, ValueError, TimeoutExpired):
+        return False, "image_send_error"
+
+
+def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, target_valid=lambda: True):
+    payload = struct.pack("<IiiII", 20, 0, 0, 0, 1)
+    payload += ("\0".join(str(p.resolve()) for p in paths) + "\0\0").encode("utf-16-le")
+    ready = pc_is_truly_idle(min_idle_sec, hwnd)
+    if not ready[0] or not active() or not target_valid():
+        return ready if not ready[0] else (False, "expired")
+    original = user32.GetForegroundWindow()
+    if not original:
+        return False, "screen_locked"
+    owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, w.HWND(-3), None, None, None)
+    if not owner:
+        raise c.WinError(c.get_last_error())
+    saved_items = None
+    clip_seq = None
+    changed = switched = False
+    pressed = []
+    try:
+        with _clipboard(owner):
+            saved_items = _snapshot_clipboard()
+            if saved_items is None:
+                return False, "clipboard_busy"
+            if not active() or not _keyboard_idle(min_idle_sec) or user32.GetForegroundWindow() != original:
+                return False, "input_active"
+            try:
+                blocked = _notification_blocked()
+            except OSError:
+                return False, "notification_check_error"
+            if blocked:
+                return False, blocked
+            _write_clipboard_items([(15, payload)], restore_on_error=saved_items)
+            changed = True
+            clip_seq = user32.GetClipboardSequenceNumber()
+        if not active() or not _keyboard_idle(min_idle_sec) or user32.GetForegroundWindow() != original:
+            return False, "input_active"
+        if original != hwnd:
+            switched = True
+            if not _activate_window(hwnd, original, lambda: active() and target_valid() and _keyboard_idle(min_idle_sec), uia_win):
+                return False, "foreground_denied"
+        if user32.GetForegroundWindow() != hwnd or not active() or not target_valid():
+            return False, "focus_changed"
+        if edit is not None:
+            if edit.SetFocus() is False:
+                return False, "editor_unavailable"
+        else:
+            with dpi_context(user32):
+                rect = w.RECT()
+                if not user32.GetClientRect(hwnd, c.byref(rect)) or rect.right < 280 or rect.bottom < 240:
+                    return False, "editor_unavailable"
+                dpi = user32.GetDpiForWindow(hwnd) or 96
+            _post_click(hwnd, rect.right // 2, rect.bottom - max(35, int(68 * dpi / 96)))
+            sleep(0.05)
+        if user32.GetForegroundWindow() != hwnd or not active() or not target_valid() or not _keyboard_idle(min_idle_sec):
+            return False, "input_active"
+        if user32.GetClipboardSequenceNumber() != clip_seq:
+            return False, "clipboard_changed"
+        if not _send_keys([(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)], pressed):
+            return False, "paste_denied"
+        sleep(0.30)
+        before = _db_stamp(root) if root is not None else None
+        if user32.GetForegroundWindow() != hwnd or not target_valid():
+            return False, "focus_changed"
+        if not _keyboard_idle(min_idle_sec):
+            return False, "input_active"
+        if not active():
+            _send_keys([(0x08, 0), (0x08, 2)] * len(paths), pressed)
+            return False, "expired"
+        if not _send_keys([(0x0D, 0), (0x0D, 2)], pressed):
+            return False, "enter_denied"
+        if before is not None:
+            for _ in range(15):
+                sleep(0.10)
+                if (_db_stamp(root) != before or not active()
+                        or not _keyboard_idle(min_idle_sec) or user32.GetForegroundWindow() != hwnd):
+                    break
+        return True, "sent"
+    except ClipboardBusy:
+        return False, "clipboard_busy"
+    finally:
+        try:
+            if pressed:
+                release = [(key, 2) for key in sorted(pressed, key=lambda k: k == 0x11)]
+                if not _send_keys(release, pressed):
+                    logging.warning("微信群图片投递后释放键盘按键失败")
+        finally:
+            try:
+                if changed and saved_items is not None:
+                    with _clipboard(owner, attempts=6):
+                        if user32.GetClipboardSequenceNumber() == clip_seq:
+                            _write_clipboard_items(saved_items)
+            except OSError:
+                logging.warning("微信群图片投递后无法恢复剪贴板")
+            finally:
+                try:
+                    if (switched and user32.GetForegroundWindow() == hwnd and target_valid()
+                            and restorable_foreground(user32, original)
+                            and _keyboard_idle(min_idle_sec)
+                            and not _activate_window(original, hwnd, lambda: _keyboard_idle(min_idle_sec),
+                                                     restoring=True)):
+                        logging.debug("微信群图片投递后无法恢复前台窗口")
+                except (OSError, RuntimeError, COMError) as exc:
+                    logging.debug("微信群图片投递后无法恢复前台窗口 (%s)", type(exc).__name__)
+                finally:
+                    user32.DestroyWindow(owner)
