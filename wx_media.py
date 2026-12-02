@@ -504,8 +504,7 @@ def _media_python():
             candidate = root / value
             if candidate.is_file():
                 return candidate
-    sibling = root.parent / "AstrBot/.venv/Scripts/python.exe"
-    return sibling if sibling.is_file() else Path(sys.executable)
+    return Path(sys.executable)
 
 
 def _media_site_packages():

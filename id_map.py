@@ -7,8 +7,9 @@ class IdMap:
         self.first_id = config.get("id_map_start_id", FIRST_ID)
         self.db = sqlite3.connect(path)
         self.db.executescript("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL;")
-        self.users = {config["bot_wxid"]: config["bot_self_id"], **config["owner_wxids"]}
+        self.users = {**config.get("private_ids", {}), config["bot_wxid"]: config["bot_self_id"], **config["owner_wxids"]}
         self.fixed = {num: wxid for wxid, num in self.users.items()}
+        self.reserved = set(self.fixed)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS ids (num INTEGER PRIMARY KEY, kind TEXT, wxid TEXT, UNIQUE(kind,wxid));
             CREATE TABLE IF NOT EXISTS private_acl (
@@ -19,16 +20,34 @@ class IdMap:
             );
             CREATE TABLE IF NOT EXISTS seen (seq INTEGER PRIMARY KEY, source_key TEXT UNIQUE);
         """)
+        self.configure_groups(config.get("group_ids", {}))
         if config["allowed_groups"]:
             self.to_num("group", config["allowed_groups"][0])
+
+    def configure_groups(self, mapping, *, check_only=False):
+        for peer, num in mapping.items():
+            row = self.db.execute("SELECT kind,wxid FROM ids WHERE num=?", (num,)).fetchone()
+            if num in self.fixed or row and row != ("group", peer):
+                raise ValueError("OneBot 编号已被占用")
+        if not check_only:
+            with self.db:
+                for peer, num in mapping.items():
+                    self.db.execute("INSERT INTO ids(kind,wxid,num) VALUES ('group',?,?) "
+                                    "ON CONFLICT(kind,wxid) DO UPDATE SET num=excluded.num", (peer, num))
 
     def to_num(self, kind, wxid):
         if kind == "user" and wxid in self.users:
             return self.users[wxid]
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO ids SELECT COALESCE(MAX(num)+1,?),?,? FROM ids WHERE num>0",
-                            (self.first_id, kind, wxid))
-            return self.db.execute("SELECT num FROM ids WHERE kind=? AND wxid=?", (kind, wxid)).fetchone()[0]
+            row = self.db.execute("SELECT num FROM ids WHERE kind=? AND wxid=?", (kind, wxid)).fetchone()
+            if row:
+                return row[0]
+            largest = self.db.execute("SELECT MAX(num) FROM ids WHERE num>0").fetchone()[0] or 0
+            num = largest + 1 if largest else self.first_id
+            while num in self.reserved:
+                num += 1
+            self.db.execute("INSERT INTO ids(num,kind,wxid) VALUES (?,?,?)", (num, kind, wxid))
+            return num
 
     def quote_id(self, chat, server):
         # Negative IDs are reserved for source references with no retained message body.
@@ -42,4 +61,6 @@ class IdMap:
         if kind == "user" and num_id in self.fixed:
             return self.fixed[num_id]
         row = self.db.execute("SELECT wxid FROM ids WHERE kind=? AND num=?", (kind, num_id)).fetchone()
-        return row[0] if row else None
+        if not row or kind == "user" and row[0] in self.users and self.users[row[0]] != num_id:
+            return None
+        return row[0]

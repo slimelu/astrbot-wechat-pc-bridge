@@ -1,0 +1,12 @@
+# Runtime (Windows, Python 3.11+)
+aiohttp
+comtypes
+cryptography
+Pillow
+pywin32
+uiautomation
+zstandard
+
+# Tests
+pytest
+pytest-asyncio

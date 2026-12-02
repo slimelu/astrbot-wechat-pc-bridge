@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 
 from aiohttp.test_utils import TestClient, TestServer
 from multidict import CIMultiDict
+import runtime
+from dashboard_auth import load_token
 import pytest
 
 
@@ -30,7 +32,7 @@ def test_http_security(method, path, headers, body, code):
         state = DashboardState()
         bridge = SimpleNamespace(dashboard=state)
         async with TestClient(TestServer(dashboard_app(bridge, 24561))) as client:
-            actual = {"Host": "127.0.0.1:24561"}
+            actual = {"Host": "127.0.0.1:24561", "X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token")}
             if method == "POST":
                 actual.update({"Origin": "http://127.0.0.1:24561",
                                "X-WeChatBridge-Action": "1", "Content-Type": "application/json"})
@@ -87,7 +89,8 @@ def test_pause_and_restore_preserve_base_gate_and_sanitize_status():
                                            "private_acl": {"example": "wxid_example_14"}})
         bridge = SimpleNamespace(dashboard=state, health=health,
                                  dashboard_selfcheck=lambda: {"window": None})
-        headers = {"Host": "127.0.0.1:24561", "Origin": "http://127.0.0.1:24561",
+        headers = {"X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token"),
+                   "Host": "127.0.0.1:24561", "Origin": "http://127.0.0.1:24561",
                    "X-WeChatBridge-Action": "1"}
         async with TestClient(TestServer(dashboard_app(bridge, 24561))) as client:
             for _ in range(24):

@@ -714,6 +714,20 @@ def _target(root, group, title):
             return None
 
 
+def text_quiet(config):
+    """Extra quiet mode for ordinary replies. Media always uses its own gate."""
+    try:
+        if config.get("pause_on_lock") and _desktop_locked():
+            return True
+        if config.get("quiet_text_input") and not _keyboard_idle(config.get("media_idle_sec", 120)):
+            return True
+        if config.get("quiet_text_fullscreen"):
+            return bool(_notification_blocked() or _foreground_blocked(None))
+    except OSError:
+        return True
+    return False
+
+
 def check_send_idle(min_idle_sec, root, group, title):
     return pc_is_truly_idle(min_idle_sec, lambda: _target(root, group, title))
 

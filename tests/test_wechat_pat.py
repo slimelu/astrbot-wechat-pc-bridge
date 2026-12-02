@@ -108,37 +108,3 @@ def test_bridge_routes_pats_and_filters_private_and_group(tmp_path):
         commit.assert_called_once()
 
     asyncio.run(run())
-
-
-def wechat_notice(*, group=False, sub_type="poke"):
-    kind = "GroupMessage" if group else "FriendMessage"
-    peer = "301" if group else "101"
-    client = SimpleNamespace(_wsr_api_clients={"100": object()})
-    meta = SimpleNamespace(id="wechat", name="aiocqhttp")
-    platform = SimpleNamespace(meta=lambda: meta, get_client=lambda: client)
-    bridge = SimpleNamespace(accounts={("wechat", "100"): SimpleNamespace(bot_id="bot")},
-                             platforms={"wechat": (platform, client)})
-    target = SimpleNamespace(bot_id="bot")
-    controller = SimpleNamespace(_terminated=False, native_types=SimpleNamespace(event=SimpleNamespace),
-        context=SimpleNamespace(get_platform_inst=lambda _: platform),
-        session=SimpleNamespace(application=SimpleNamespace(state="running"),
-                                bridge=SimpleNamespace(groups=bridge) if group else bridge),
-        settings=SimpleNamespace(targets=(), private_target=Mock(return_value=target),
-                                 group_target=Mock(return_value=target)))
-    raw = dict(post_type="notice", notice_type="notify", sub_type=sub_type, user_id=101,
-               self_id=100, target_id=100, time=12345, sender={"nickname": "Tester"})
-    if group:
-        raw["group_id"] = 301
-    message_type = SimpleNamespace(value=kind)
-    event = SimpleNamespace(message_obj=SimpleNamespace(raw_message=raw, self_id=100, type=message_type,
-                sender=SimpleNamespace(user_id=101), group_id=peer if group else "", session_id=peer),
-        platform_meta=meta, session=SimpleNamespace(platform_id="wechat", platform_name="wechat",
-                message_type=message_type, session_id=peer),
-        bot=client, unified_msg_origin=f"wechat:{kind}:{peer}")
-    return controller, event
-
-
-
-
-
-

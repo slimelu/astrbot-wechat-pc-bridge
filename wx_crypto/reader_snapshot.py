@@ -12,7 +12,7 @@ CONTACT = "contact/contact.db"
 def fingerprint(path):
     try:
         stat = path.stat()
-        return stat.st_mtime_ns, stat.st_size
+        return stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino
     except FileNotFoundError:
         return None
 

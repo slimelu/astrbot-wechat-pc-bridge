@@ -1,8 +1,8 @@
 {
   "bot_wxid": "wxid_example_1",
-  "bot_self_id": 10000001,
+  "bot_self_id": 1001,
   "owner_wxids": {
-    "wxid_example_4": 10000003
+    "wxid_example_4": 1002
   },
   "allowed_groups": [
     "10000002@chatroom"
@@ -14,9 +14,18 @@
   "min_send_interval_sec": 3.0,
   "trigger_prefix": "/wx ",
   "media_idle_sec": 120.0,
+  "allowed_private_wxids": [],
+  "group_ids": {},
+  "quiet_text_fullscreen": false,
+  "quiet_text_input": false,
+  "xwechat_files_dir": null,
   "coalesce_window_sec": 10,
   "dashboard": {
     "enabled": false,
     "port": 23200
-  }
+  },
+  "dependency_dirs": null,
+  "state_dir": null,
+  "media_python": null,
+  "status_js_path": null
 }

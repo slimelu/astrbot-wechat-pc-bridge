@@ -517,6 +517,8 @@ class Bridge:
                 approved.update(self.c["owner_wxids"])
                 approved.update(self.c.get("allowed_private_wxids", ()))
                 self.reader.media_private = {user for user in approved if self.private_status(user) == "approved"}
+            if isinstance(self.reader, Reader):
+                self.reader.config = self.c
             names_before = self.reader.names if isinstance(self.reader, Reader) else None
             rows, commit = await asyncio.to_thread(self.reader.poll)
             if names_before is not None and names_before is not self.reader.names:
@@ -618,10 +620,17 @@ class Bridge:
                 ref = row.quote_meta
                 if self.document_wake(group, created, text, ref, attachment):
                     mention = (*mention, self.c["bot_wxid"])
+                was_group = group in self.c["allowed_groups"]
+                generation = self.private_generation.get(group, 0)
                 image, ref_image = row.image, row.ref_image
                 prepared, prepared_ref = await asyncio.to_thread(
                     lambda: (pack_images(image), pack_images(ref_image))
                 ) if image is not None or ref_image is not None else ([], [])
+                if (self.private_generation.get(group, 0) != generation
+                        or was_group and group not in self.c["allowed_groups"]
+                        or not was_group and self.private_status(group) != "approved"):
+                    self.mark_seen(*keys)
+                    continue
                 event = self.message(message_id, group, user, created, text, mention, reply_svrid=reply_svrid,
                                      image_parts=prepared, ref_image_part=prepared_ref,
                                      image=image, quote_meta=ref, ref_image=ref_image,
@@ -830,11 +839,15 @@ class Bridge:
             await self.respond(ws, echo, 1503)
             return
     
+        request_peer = self.event_peer(current)
+        subject = self.peer(*request_peer)
+        generation = self.private_generation.get(subject, 0)
         async def respond():
             try:
                 data = await asyncio.get_running_loop().run_in_executor(self.read_workers[lane], work, *args)
                 if not ws.closed:
-                    if message_id in self.recalled_ids or (lane != "history" and source in self.recalled_ids):
+                    if (generation != self.private_generation.get(subject, 0) or not self.allowed_peer(*request_peer)
+                            or message_id in self.recalled_ids or (lane != "history" and source in self.recalled_ids)):
                         await self.respond(ws, echo, 1403)
                     else:
                         await self.respond(ws, echo, 0, data)
@@ -1056,6 +1069,9 @@ class Bridge:
                 if name and text.strip() and not re.match(rf"^[@＠]{re.escape(name)}(?!\w)", text.lstrip()):
                     chain = [*segments(f"＠{name} ", True), *chain]
 
+            if any(self.c.get(key) for key in ("quiet_text_input", "quiet_text_fullscreen", "pause_on_lock")):
+                if await asyncio.to_thread(wx_desktop.text_quiet, self.c):
+                    raise PermissionError
             idle, reason = True, "idle"
             if (any(s["type"] == "image" for s in chain)
                     or all(s["type"] in {"face", "reply"} for s in chain)):
@@ -1175,7 +1191,7 @@ class Bridge:
                         delay = 1
                         await ws.send_json(dict(time=int(time.time()), self_id=me, post_type="meta_event",
                                                 meta_event_type="lifecycle", sub_type="connect"))
-                        logging.info("已连接 AstrBot OneBot 端点 (%s)", self.c["ws_url"])
+                        logging.info("已连接 AstrBot OneBot 端点")
                         self.ws = ws
                         self.ws_reconnects += connected_before
                         connected_before = True
@@ -1206,7 +1222,7 @@ class Bridge:
     def status_probe(self, titles, threshold):
         if self.dashboard is not None and self.dashboard.watching():
             alive, windows, pids = status_windows(self.sender.root, titles, include_pids=True)
-            return {"wechat_alive": alive, "account_pids": pids,
+            return {"wechat_alive": alive, "account_pids": pids, "screen_locked": wx_desktop._desktop_locked(),
                     **wx_desktop.status_input(threshold, include_gate_reason=True)}, windows
         wechat_alive, windows = status_windows(self.sender.root, titles)
         return {"wechat_alive": wechat_alive, **wx_desktop.status_input(threshold)}, windows
@@ -1239,6 +1255,8 @@ class Bridge:
                 ).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             pass
+        from dashboard_data import media_health
+        result.update(media_health(getattr(self.reader, "root", None), executable if result["ffmpeg"] else None))
         return result
 
     async def run(self):
@@ -1258,9 +1276,32 @@ class Bridge:
                 worker.shutdown(wait=False, cancel_futures=True)
 
 
+async def run_configured(config):
+    try:
+        root = db_root(config["bot_wxid"], config)
+    except RuntimeError:
+        if config.get("dashboard", {}).get("enabled") is not True:
+            raise
+        from types import SimpleNamespace
+        setup = SimpleNamespace(c=config, dashboard=DashboardState(), health=StatusExporter(), reader=None, ids=None,
+                                dashboard_selfcheck=lambda: {"setup": True})
+        logging.info("微信数据库待绑定，本地控制台已进入配置模式")
+        async with serve_dashboard(setup):
+            await asyncio.Event().wait()
+        return
+    state_dir = DATA
+    if config.get("legacy_state_account", config["bot_wxid"]) != config["bot_wxid"]:
+        name = hashlib.sha256(config["bot_wxid"].encode()).hexdigest()
+        state_dir = DATA / "accounts" / name
+        state_dir.mkdir(parents=True, exist_ok=True)
+    ids = IdMap(state_dir / "bridge_state.sqlite3", config)
+    try:
+        await Bridge(config, ids, Reader(root, config, cursor_path=state_dir / "reader-cursors.json"),
+                     Sender(root, config["min_send_interval_sec"], media_idle_sec=config.get("media_idle_sec", 120))).run()
+    finally:
+        ids.db.close()
+
+
 if __name__ == "__main__":
     with startup() as config:
-        root = db_root(config["bot_wxid"])
-        ids = IdMap(DATA / "bridge_state.sqlite3", config)
-        asyncio.run(Bridge(config, ids, Reader(root, config, cursor_path=DATA / "reader-cursors.json"), Sender(root, config["min_send_interval_sec"],
-                                                                   media_idle_sec=config.get("media_idle_sec", 120.0))).run())
+        asyncio.run(run_configured(config))

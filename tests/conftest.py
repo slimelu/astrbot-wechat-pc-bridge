@@ -1,9 +1,12 @@
-import importlib
-import os
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolate_console_data(monkeypatch, tmp_path):
+    import runtime
+    monkeypatch.setattr(runtime, "DATA", tmp_path / "console")
 
 
 @pytest.fixture(autouse=True)
@@ -23,5 +26,3 @@ def no_real_desktop():
             ):
                 stack.enter_context(patch.object(user32, name, side_effect=AssertionError(name)))
         yield
-
-

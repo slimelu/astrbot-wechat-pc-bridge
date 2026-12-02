@@ -11,6 +11,10 @@ import re
 import time
 
 from aiohttp import web
+import runtime
+import dashboard_config as config_io
+import dashboard_data
+from dashboard_auth import Sessions, load_token
 
 
 HOST = "127.0.0.1"
@@ -30,6 +34,8 @@ STATUS_FIELDS = ("updated_at", "ws_connected", "ws_reconnects", "ws_attempts", "
 class DashboardState:
     def __init__(self):
         self.paused_until = self.watch_until = 0.0
+        self.counter_date = None
+        self.counts = {"in": 0, "out": 0}
         self.events = deque(maxlen=20)
 
     def pause_remaining(self):
@@ -40,6 +46,11 @@ class DashboardState:
 
     def record(self, direction, kind, started, result):
         if direction in ("in", "out") and kind in KINDS and type(result) is int and 0 <= result < 2000:
+            today = time.localtime()[:3]
+            if self.counter_date != today:
+                self.counter_date = today
+                self.counts = {"in": 0, "out": 0}
+            self.counts[direction] += 1
             self.events.append({"at": int(time.time()), "direction": direction, "kind": kind,
                                 "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000),
                                 "result": result})
@@ -61,6 +72,9 @@ def dashboard_app(bridge, port):
     host = f"{HOST}:{port}"
     origin = f"http://{host}"
     state = bridge.dashboard
+    sessions = Sessions(load_token(runtime.DATA / "dashboard_token"))
+    cookie = f"wechat_console_{port}"
+    path = runtime.ROOT / "config.json"
     page = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
     csp = ["default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'", "connect-src 'self'"]
     for tag, directive in (("script", "script-src"), ("style", "style-src")):
@@ -68,23 +82,47 @@ def dashboard_app(bridge, port):
         digest = base64.b64encode(hashlib.sha256(content.encode()).digest()).decode()
         csp.append(f"{directive} 'sha256-{digest}'")
 
+    checks = {}
+    last_windows = {}
+    checked_at = None
+    settings_keys = {"ws_url": "ws_url", "self_id": "bot_self_id", "token": "ws_token",
+                     "media_idle_sec": "media_idle_sec", "avoid_fullscreen": "quiet_text_fullscreen",
+                     "pause_on_lock": "pause_on_lock", "send_interval_ms": "min_send_interval_sec"}
+    payload_keys = {"/api/login": {"token"}, "/api/accounts/bind": {"id"},
+                    "/api/settings": {"changes"}, "/api/whitelist/add": {"id", "type", "name", "onebot_id"},
+                    "/api/whitelist/map": {"id", "onebot_id"}, "/api/whitelist/remove": {"id"}}
+
     @web.middleware
     async def protect(request, handler):
         try:
             headers = request.headers
             if headers.getall("Host", []) != [host]:
                 raise web.HTTPForbidden()
+            origins = headers.getall("Origin", [])
+            if origins and origins != [origin]:
+                raise web.HTTPForbidden()
             if request.method == "POST":
                 if (headers.getall("Origin", []) != [origin] or headers.getall(ACTION_HEADER, []) != ["1"]
                         or len(headers.getall("Content-Type", [])) != 1 or request.content_type != "application/json"):
                     raise web.HTTPForbidden()
+            if request.path.startswith("/api/") and request.path not in ("/api/login", "/api/health"):
+                tokens = headers.getall("X-WeChatBridge-Token", [])
+                if not (len(tokens) == 1 and sessions.authentic(tokens[0])
+                        or not tokens and sessions.valid(request.cookies.get(cookie), headers.get('X-Console-Session'))):
+                    raise web.HTTPUnauthorized()
+            if request.method == "POST":
                 try:
                     body = await request.json()
                 except (LookupError, ValueError):
                     raise web.HTTPBadRequest() from None
-                if body != {}:
+                if not isinstance(body, dict) or (request.path not in ("/api/config", "/api/acl") and body.keys() - payload_keys.get(request.path, set())):
                     raise web.HTTPBadRequest()
+                request["payload"] = body
             response = await handler(request)
+        except config_io.Conflict as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except (ValueError, TypeError, OverflowError):
+            return web.json_response({"error": "输入或本地配置无效，请核对编号、映射及必填字段。"}, status=400)
         except web.HTTPException:
             raise
         except Exception:
@@ -99,10 +137,181 @@ def dashboard_app(bridge, port):
     async def index(request):
         return web.Response(text=page, content_type="text/html")
 
+    async def health(request):
+        return web.json_response({"ok": True})
+
+    async def login(request):
+        if not sessions.authentic(request["payload"].get("token")):
+            raise web.HTTPUnauthorized()
+        session = sessions.issue()
+        response = web.json_response({"ok": True, "proof": sessions.proof(session)})
+        response.set_cookie(cookie, session, path="/api/", httponly=True, samesite="Strict", max_age=28800)
+        return response
+
+    async def logout(request):
+        sessions.active.pop(request.cookies.get(cookie), None)
+        response = web.json_response({"ok": True})
+        response.del_cookie(cookie, path="/api/")
+        return response
+
+    async def configuration(request):
+        if request.method == "GET":
+            cfg, raw = config_io.load(path)
+            return web.json_response(config_io.public_config(cfg, raw, bridge))
+        body = request["payload"]
+        candidate = None
+        if body.get("action") == "bind":
+            cfg, _ = config_io.load(path)
+            discovered = await asyncio.to_thread(dashboard_data.accounts, cfg, for_binding=True)
+            matches = [row for row in discovered["items"] if row["selector"] == body.get("selector")]
+            if len(matches) != 1:
+                raise ValueError("请重新发现账号")
+            candidate = matches[0]
+        return web.json_response(config_io.save(bridge, path, body, candidate))
+
+    async def acl(request):
+        cfg, raw = config_io.load(path)
+        body = request["payload"]
+        if body.get("revision") != config_io.revision(raw) or bridge.ids is None or cfg["bot_wxid"] != bridge.c["bot_wxid"]:
+            raise config_io.Conflict("请刷新或重启至目标账号")
+        status = body.get("status")
+        peer = config_io.peer_id(body.get("peer"), False)
+        if status not in ("approved", "ignored", "pending") or peer in bridge.c["owner_wxids"]:
+            raise ValueError("动态授权状态无效")
+        with bridge.ids.db:
+            changed = bridge.ids.db.execute("UPDATE private_acl SET status=?, notified_at=0, updated_at=? "
+                "WHERE wxid=? AND status=?", (status, int(time.time()), peer, body.get("before"))).rowcount
+            if not changed:
+                raise config_io.Conflict("授权记录已有变化，请刷新")
+        bridge.private_generation[peer] = bridge.private_generation.get(peer, 0) + 1
+        for window in tuple(bridge.inbound):
+            if window[0] == "private" and bridge.peer(*window) == peer:
+                bridge.inbound.pop(window, None)
+        bridge.health.changed.set()
+        return web.json_response(config_io.public_config(cfg, raw, bridge))
+
+    async def reload_config(request):
+        cfg, raw = config_io.load(path)
+        config_io.validate(cfg)
+        config_io.verify_ids(bridge, cfg)
+        config_io.apply_live(bridge, cfg)
+        return web.json_response(config_io.public_config(cfg, raw, bridge))
+
+    async def accounts(request):
+        cfg, _ = config_io.load(path)
+        rows = await asyncio.to_thread(dashboard_data.accounts, cfg)
+        for row in rows["items"]:
+            row["active"] = (bridge.reader is not None and row["account"] == bridge.c.get("bot_wxid")
+                             and row["folder"] == (bridge.c.get("account_folder") or row["folder"]))
+        rows["items"] = [{k: row[k] for k in ("id", "label", "nickname", "data_dir", "db_ok", "key_ok", "last_seen", "active")}
+                         for row in rows["items"]]
+        return web.json_response(rows)
+
+    async def bind(request):
+        cfg, raw = config_io.load(path)
+        rows = await asyncio.to_thread(dashboard_data.accounts, cfg, for_binding=True)
+        row = next((r for r in rows["items"] if r["id"] == request["payload"].get("id")), None)
+        if not row or not row["key_ok"]:
+            raise config_io.Conflict("账号或密钥尚未就绪")
+        config_io.save(bridge, path, {"action": "bind", "revision": config_io.revision(raw)}, row)
+        return web.json_response({"ok": True, "restart_required": ["account"]})
+
+    async def settings(request):
+        cfg, raw = config_io.load(path)
+        view = config_io.public_config(cfg, raw, bridge)
+        mode = {key: "restart" if field in config_io.COLD else "hot" for key, field in settings_keys.items()}
+        if request.method == "GET":
+            values = {key: view[field] for key, field in settings_keys.items() if key != "token"}
+            values["send_interval_ms"] = round(values["send_interval_ms"] * 1000)
+            values["token_set"] = view["has_token"]
+            return web.json_response({"values": values, "apply": mode})
+        changes = request["payload"].get("changes")
+        if not isinstance(changes, dict) or changes.keys() - settings_keys.keys():
+            raise ValueError("设置字段无效")
+        fields = {settings_keys[key]: val for key, val in changes.items()}
+        if "send_interval_ms" in changes:
+            value = changes["send_interval_ms"]
+            if type(value) is not int or not 0 <= value <= 86400000:
+                raise ValueError("发送间隔无效")
+            fields["min_send_interval_sec"] = value / 1000
+        config_io.save(bridge, path, {"action": "settings", "fields": fields, "revision": view["revision"]})
+        saved, _ = config_io.load(path)
+        return web.json_response({"restart_required": [key for key in changes if mode[key] == "restart"
+                                   and cfg.get(settings_keys[key]) != saved.get(settings_keys[key])]})
+
+    async def whitelist(request):
+        cfg, raw = config_io.load(path)
+        if request.method == "POST":
+            config_io.save(bridge, path, {**request["payload"], "action": request.path[len("/api/"):],
+                                           "revision": config_io.revision(raw)})
+            return web.json_response({"ok": True})
+        names = getattr(bridge.reader, "names", {}) if cfg["bot_wxid"] == bridge.c["bot_wxid"] else {}
+        def entry(peer, number, kind):
+            return {"id": peer, "name": names.get(peer) or cfg.get("console_names", {}).get(peer) or peer,
+                    "type": kind, "onebot_id": str(number) if number else "",
+                    "window": last_windows.get((cfg["bot_wxid"], peer)), "window_checked_at": checked_at}
+        defaults = cfg.get("console_owner_defaults", {})
+        owners = [entry(peer, None if defaults.get(peer) == n else n, "private")
+                  for peer, n in cfg["owner_wxids"].items()]
+        rows = [entry(peer, cfg.get("group_ids", {}).get(peer), "group") for peer in cfg["allowed_groups"]]
+        rows.extend(entry(peer, cfg.get("private_ids", {}).get(peer), "private") for peer in cfg.get("allowed_private_wxids", ())
+                    if peer not in cfg["owner_wxids"])
+        return web.json_response({"owner": owners[0] if owners else None, "items": owners[1:] + rows,
+                                  "checked_at": checked_at})
+
+    async def contacts(request):
+        page = int(request.query.get("page", "1"))
+        if page < 1:
+            raise ValueError("无效页码")
+        cfg, _ = config_io.load(path)
+        if bridge.reader is None or cfg["bot_wxid"] != bridge.c["bot_wxid"]:
+            raise web.HTTPNotFound()
+        kind = request.query.get("type", "all")
+        limit = int(request.query.get("limit", 30))
+        if kind not in ("all", "group", "private") or not 1 <= limit <= 200:
+            raise ValueError("查询范围无效")
+        return web.json_response(dashboard_data.contacts(bridge, request.query.get("q", ""), page, kind, limit))
+
+    async def logs(request):
+        level = request.query.get("level", "")
+        if level not in ("", "INFO", "WARN", "ERROR"):
+            raise ValueError("无效日志级别")
+        rows = await asyncio.to_thread(dashboard_data.logs, runtime.LOGS / "bridge.log", level)
+        after = int(request.query.get("after", 0))
+        return web.json_response({"items": [row for row in rows if row["seq"] > after]})
+
+    async def windows(request):
+        nonlocal checked_at
+        state.watch_until = time.monotonic() + 5
+        bridge.health.changed.set()
+        if bridge.reader is None:
+            return web.json_response({"ok": True, "fresh": False, "items": []})
+        account = bridge.c["bot_wxid"]
+        rows = await asyncio.to_thread(dashboard_data.windows, bridge.c, bridge.reader)
+        checked_at = int(time.time())
+        last_windows.clear()
+        last_windows.update({(account, r["id"]): r["state"] for r in rows["items"]})
+        return web.json_response({**rows, "ok": True})
+
     async def status(request):
         state.watch_until = time.monotonic() + 5
         bridge.health.changed.set()
-        return web.json_response(state.status(bridge.health.snapshot, bridge.health.snapshot_at))
+        view = state.status(bridge.health.snapshot, bridge.health.snapshot_at)
+        reader = getattr(bridge, "reader", None)
+        points = getattr(reader, "points", {})
+        view.update(cursors=len(points), cursor_latest=max((value[0] for value in points.values()), default=None),
+                    wechat_alive=bridge.health.snapshot.get("wechat_alive"),
+                    screen_locked=bridge.health.snapshot.get("screen_locked"))
+        cfg = getattr(bridge, "c", {})
+        acct = cfg.get("bot_wxid", "")
+        values = {"weixin": view["wechat_alive"], "sqlite": checks.get("database"),
+                  "ffmpeg": checks.get("ffmpeg"), "voice_key": checks.get("voice")}
+        view["readiness"] = {k: {"state": "unknown" if v is None else "ok" if v else "fail", "detail": ""}
+                             for k, v in values.items()}
+        view["account"] = {"masked": "••••" + acct[-4:] if acct else "", "nickname": cfg.get("bot_nickname", "")}
+        view["stats"] = {"today_" + k: v if state.counter_date == time.localtime()[:3] else 0
+                         for k, v in state.counts.items()}
+        return web.json_response(view)
 
     async def pause(request):
         state.paused_until = time.monotonic() + 15 * 60
@@ -114,11 +323,22 @@ def dashboard_app(bridge, port):
 
     async def selfcheck(request):
         bridge.health.changed.set()
-        return web.json_response(await asyncio.to_thread(bridge.dashboard_selfcheck))
+        result = await asyncio.to_thread(bridge.dashboard_selfcheck)
+        checks.update(result)
+        return web.json_response(result)
 
-    app = web.Application(middlewares=[protect], client_max_size=1024)
+    app = web.Application(middlewares=[protect], client_max_size=16384)
     app.on_response_prepare.append(secure_headers)
-    app.add_routes([web.get("/", index), web.get("/api/status", status, allow_head=False),
+    app.add_routes([web.get("/", index), web.get("/api/health", health),
+                    web.post("/api/login", login), web.post("/api/logout", logout),
+                    web.post("/api/accounts/scan", accounts), web.post("/api/accounts/bind", bind),
+                    web.get("/api/settings", settings), web.post("/api/settings", settings),
+                    web.get("/api/whitelist", whitelist), web.post("/api/whitelist/add", whitelist),
+                    web.post("/api/whitelist/remove", whitelist), web.post("/api/whitelist/map", whitelist),
+                    web.post("/api/windows/refresh", windows), web.get("/api/config", configuration),
+                    web.post("/api/config", configuration), web.post("/api/acl", acl),
+                    web.post("/api/reload", reload_config), web.get("/api/accounts", accounts),
+                    web.get("/api/contacts", contacts), web.get("/api/windows", windows), web.get("/api/logs", logs), web.get("/api/status", status, allow_head=False),
                     web.post("/api/selfcheck", selfcheck), web.post("/api/pause", pause), web.post("/api/resume", resume)])
     return app
 

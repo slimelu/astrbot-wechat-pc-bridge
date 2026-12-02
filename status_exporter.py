@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from runtime import DATA
 from wx_files import atomic_write
 import time
 
@@ -148,7 +149,7 @@ def _status_js_path(config):
     configured = config.get("status_js_path") or config.get("status_export_path")
     if configured:
         return ROOT / configured
-    return None
+    return DATA / "wechat-status.js"
 
 
 class StatusExporter:

@@ -387,7 +387,7 @@ class DatabaseTests(unittest.TestCase):
                 ])
             contact.execute("CREATE TABLE contact (username,nick_name,remark)")
             contact.executemany("INSERT INTO contact VALUES(?,?,?)", [(OWNER, "示例", ""), (foreign, "示例", "")])
-            with (patch.object(configure, "ROOT", root), patch.object(configure, "PRIVATE", root),
+            with (patch.object(configure, "ROOT", root), patch.object(configure, "STATE", state),
                   patch.object(configure, "db_root", return_value=root),
                   patch.object(configure, "read_keys", return_value={}),
                   patch.object(configure, "snapshot", return_value=nullcontext(contact)),
@@ -455,7 +455,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_websocket_handshake_queries_events_and_group_replies(self):
         class MockReader(Reader):
-            names = {BOT: "示例助手", USER: "成员", GROUP: "666"}
+            names = {BOT: "示例助手", USER: "成员", GROUP: "Fixture Group"}
             members = {GROUP: [USER]}
             owners = {GROUP: USER}
             cards = {}
@@ -543,7 +543,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call("get_login_info"))["user_id"], 10000003)
         self.assertEqual((await call("get_login_info", {"group_id": None}))["user_id"], 10000003)
         self.assertEqual((await call("get_group_list"))[0]["group_id"], FIRST_ID)
-        self.assertEqual((await call("get_group_info", target))["group_name"], "666")
+        self.assertEqual((await call("get_group_info", target))["group_name"], "Fixture Group")
         self.assertTrue((await call("get_status"))["online"])
         self.assertEqual(await call("get_version_info"),
                          dict(app_name="WeChatBridge", app_version="1.5", protocol_version="v11"))
@@ -569,7 +569,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         sent_id = (await call("send_msg", {**target, "message_type": "group", "message": "  @a\rb\nc  "}))["message_id"]
         self.assertTrue(1 <= sent_id <= 2_147_483_647)
         self.assertEqual((await call("get_msg", {"message_id": sent_id}))["group_id"], FIRST_ID)
-        self.assertEqual(sent[-1], (GROUP, "666", "＠a\r\nb\r\nc"))
+        self.assertEqual(sent[-1], (GROUP, "Fixture Group", "＠a\r\nb\r\nc"))
         nodes = [dict(type="node", data=dict(content="@A")),
                  dict(type="node", data=dict(content=[dict(type="text", data=dict(text="B" * 1600))]))]
         await call("send_group_forward_msg", dict(group_id=FIRST_ID, messages=nodes))
@@ -595,14 +595,14 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         sender = Sender(TMP, 0, worker)
         until = time.monotonic() + 5
         sender.timeout = 1
-        self.assertFalse(await sender.send(GROUP, "666", "failure", until))
+        self.assertFalse(await sender.send(GROUP, "Fixture Group", "failure", until))
         sender.timeout = 0.03
-        self.assertFalse(await sender.send(GROUP, "666", "timeout", until))
-        self.assertFalse(await sender.send(GROUP, "666", "still working", until))
+        self.assertFalse(await sender.send(GROUP, "Fixture Group", "timeout", until))
+        self.assertFalse(await sender.send(GROUP, "Fixture Group", "still working", until))
         released.set()
         await sender.pending
         sender.timeout = 1
-        self.assertTrue(await sender.send(GROUP, "666", "ok", until))
+        self.assertTrue(await sender.send(GROUP, "Fixture Group", "ok", until))
         self.assertEqual(calls, ["failure", "timeout", "ok"])
 
 class UiaTests(unittest.TestCase):
@@ -696,9 +696,9 @@ class UiaTests(unittest.TestCase):
 
         root = lambda pid, aid, name: SimpleNamespace(
             ProcessId=pid, NativeWindowHandle=pid, AutomationId=aid, Name=name, IsOffscreen=False)
-        exact = root(1, "ChatSingleWindow" + GROUP, "666")
-        sibling = root(2, "", "666")
-        wrong_account = root(3, exact.AutomationId, "666")
+        exact = root(1, "ChatSingleWindow" + GROUP, "Fixture Group")
+        sibling = root(2, "", "Fixture Group")
+        wrong_account = root(3, exact.AutomationId, "Fixture Group")
         desktop = SimpleNamespace(GetChildren=lambda: [wrong_account, sibling, exact])
         value = Mock(IsReadOnly=False, Value="")
         value.SetValue.side_effect = lambda text: setattr(value, "Value", text)
@@ -713,13 +713,13 @@ class UiaTests(unittest.TestCase):
               patch.object(sender.user32, "IsIconic", return_value=False),
               patch.object(sender.user32, "IsWindowVisible", return_value=True),
               patch.object(sender, "controls", return_value=([edit], [button])) as controls):
-            self.assertTrue(send_uia(TMP, GROUP, "666", "validated", lambda: True))
+            self.assertTrue(send_uia(TMP, GROUP, "Fixture Group", "validated", lambda: True))
             controls.assert_called_once_with(exact)
             value.SetValue.assert_called_once_with("validated")
             invoke.Invoke.assert_called_once()
             value.Value = "手工草稿"
             with self.assertRaisesRegex(RuntimeError, "已有草稿"):
-                send_uia(TMP, GROUP, "666", "discard", lambda: True)
+                send_uia(TMP, GROUP, "Fixture Group", "discard", lambda: True)
             self.assertEqual(value.Value, "手工草稿")
             value.SetValue.assert_called_once()
             invoke.Invoke.assert_called_once()
@@ -727,7 +727,7 @@ class UiaTests(unittest.TestCase):
             value.Value = ""
             clock = iter([True, False])
             with self.assertRaisesRegex(RuntimeError, "已跳过"):
-                send_uia(TMP, GROUP, "666", "expired after edit", lambda: next(clock))
+                send_uia(TMP, GROUP, "Fixture Group", "expired after edit", lambda: next(clock))
             invoke.Invoke.assert_called_once()
             self.assertEqual(value.Value, "")
 
@@ -738,45 +738,45 @@ class UiaTests(unittest.TestCase):
                 return True
 
             with self.assertRaisesRegex(RuntimeError, "已跳过"):
-                send_uia(TMP, GROUP, "666", "replaced draft", take_over_draft)
+                send_uia(TMP, GROUP, "Fixture Group", "replaced draft", take_over_draft)
             self.assertEqual(value.Value, "新的手工草稿")
 
             value.Value = ""
             invoke.Invoke.side_effect = OSError("unknown delivery result")
             with self.assertRaises(OSError):
-                send_uia(TMP, GROUP, "666", "already invoked", lambda: True)
+                send_uia(TMP, GROUP, "Fixture Group", "already invoked", lambda: True)
             self.assertEqual(value.Value, "already invoked")
 
             invoke.Invoke.reset_mock()
             desktop.GetChildren = lambda: [wrong_account, sibling]
             controls.reset_mock()
             with self.assertRaisesRegex(RuntimeError, "独立窗口"):
-                send_uia(TMP, GROUP, "666", "same name", lambda: True)
+                send_uia(TMP, GROUP, "Fixture Group", "same name", lambda: True)
             controls.assert_not_called()
             invoke.Invoke.assert_not_called()
 
             titled_qt = SimpleNamespace(ProcessId=1, NativeWindowHandle=105, AutomationId="",
-                                        ClassName="Qt51514QWindowIcon", Name="666", IsOffscreen=False)
+                                        ClassName="Qt51514QWindowIcon", Name="Fixture Group", IsOffscreen=False)
             titled_qt.ProcessId = 2
             desktop.GetChildren = lambda: [wrong_account, titled_qt]
             with self.assertRaises(sender.WindowMissing):
-                send_uia(TMP, GROUP, "666", "unproven sibling", lambda: True)
+                send_uia(TMP, GROUP, "Fixture Group", "unproven sibling", lambda: True)
             titled_qt.ProcessId = 1
             controls.return_value = ([], [])
             with (patch.object(sender, "send_postmessage", return_value=True) as post_fn,
-                  patch.object(sender, "_native_chat_windows", return_value=[(105, 1, "666", True)]) as native,
+                  patch.object(sender, "_native_chat_windows", return_value=[(105, 1, "Fixture Group", True)]) as native,
                   patch.object(sender, "window_matches", return_value=False) as matches):
-                self.assertTrue(send_uia(TMP, GROUP, "666", "fallback msg", lambda: True))
+                self.assertTrue(send_uia(TMP, GROUP, "Fixture Group", "fallback msg", lambda: True))
                 post_fn.assert_called_once()
                 self.assertEqual(post_fn.call_args.args[:3], (TMP, 105, "fallback msg"))
                 self.assertFalse(post_fn.call_args.kwargs["target_valid"]())
-                matches.assert_called_once_with(unittest.mock.ANY, 105, 1, "666")
+                matches.assert_called_once_with(unittest.mock.ANY, 105, 1, "Fixture Group")
                 self.assertTrue(post_fn.call_args.kwargs["target_ready"]())
-                native.return_value.append((106, 2, "666", False))
+                native.return_value.append((106, 2, "Fixture Group", False))
                 with self.assertRaises(sender.WindowMissing):
                     post_fn.call_args.kwargs["target_ready"]()
                 with self.assertRaises(sender.WindowMissing):
-                    send_uia(TMP, GROUP, "666", "duplicate hidden window", lambda: True)
+                    send_uia(TMP, GROUP, "Fixture Group", "duplicate hidden window", lambda: True)
                 post_fn.assert_called_once()
                 with self.assertRaisesRegex(RuntimeError, "独立窗口"):
                     send_uia(TMP, GROUP, None, "ambiguous title", lambda: True)

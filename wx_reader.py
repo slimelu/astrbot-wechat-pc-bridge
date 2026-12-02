@@ -11,7 +11,7 @@ from io import BytesIO
 from typing import NamedTuple
 from wx_files import atomic_write
 
-from runtime import PRIVATE
+from runtime import STATE
 from wx_crypto.mention_metadata import parse_source_mentions
 from wx_crypto.reader_snapshot import CONTACT, fingerprint, read_keys, snapshot
 from wx_crypto.message_content import Payloads, decode_text, strip_sender_prefix, xml_node
@@ -293,7 +293,7 @@ class Reader:
         self.refresh_contacts = False
         self.media_private = None
         self.points, self.stamps = {}, {}
-        self.baselines = {}
+        self.shard_baselines = {}
         self.cursor_path = cursor_path
         if cursor_path is not None:
             try:
@@ -373,7 +373,7 @@ class Reader:
             self.names = names
 
     def poll(self, contacts_only=False):
-        key_stamp = fingerprint(PRIVATE / "state/account-keys.dpapi")
+        key_stamp = fingerprint(STATE / "account-keys.dpapi")
         if key_stamp != self.key_stamp:
             try:
                 self.keys, self.key_stamp = read_keys(), key_stamp
@@ -394,7 +394,7 @@ class Reader:
                     if name == CONTACT:
                         self.contacts(db)
                     else:
-                        rows, next_points, pending_media = self.messages(db, name)
+                        rows, next_points, pending_media = self.messages(db, name, file_id=stamp[0][2:])
                 self.warned = {warning for warning in self.warned if warning[0] != name}
                 if name == CONTACT:
                     self.stamps[name] = stamp
@@ -426,8 +426,6 @@ class Reader:
 
         def commit():
             self.points.update(points)
-            for key in points:
-                self.baselines.pop(key, None)
             self.stamps.update(stamps)
             for key in delivered_media:
                 self.group_media_pending.pop(key, None)
@@ -445,7 +443,7 @@ class Reader:
 
         return sorted(events, key=lambda row: row.created), commit
 
-    def messages(self, db, shard):
+    def messages(self, db, shard, *, file_id=None):
         events, points = [], {}
         pending_media = False
         now = time.time()
@@ -454,6 +452,19 @@ class Reader:
                               *self.config.get("allowed_private_wxids", ()), *self.names))
         peers.update(dict.fromkeys(row[0] for row in db.execute("SELECT user_name FROM Name2Id")))
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'Msg_*'")}
+        known = self.shard_baselines.get(shard)
+        first_scan = known is None or known[0] != file_id
+        if first_scan:
+            # Capture tails in this snapshot, even when Name2Id cannot yet resolve a peer.
+            saved = {"Msg_" + hashlib.md5(peer.encode()).hexdigest(): (db_name, peer)
+                     for db_name, peer in self.points if db_name == shard}
+            historical = {}
+            for table in tables - saved.keys():
+                if re.fullmatch(r"Msg_[0-9a-f]{32}", table):
+                    historical[table] = db.execute(f"""SELECT local_id,COALESCE(sort_seq,0) FROM {table}
+                        ORDER BY local_id DESC,COALESCE(sort_seq,0) DESC LIMIT 1""").fetchone() or (0, 0)
+        else:
+            historical = known[1]
         for group in peers:
             if not group or group == self.config["bot_wxid"]:
                 continue
@@ -464,12 +475,7 @@ class Reader:
             if table not in tables:
                 continue
             key = shard, group
-            previous = self.points.get(key)
-            if previous is None:
-                if key not in self.baselines:
-                    self.baselines[key] = db.execute(f"""SELECT local_id,COALESCE(sort_seq,0) FROM {table}
-                        ORDER BY local_id DESC,COALESCE(sort_seq,0) DESC LIMIT 1""").fetchone() or (0, 0)
-                previous = self.baselines[key]
+            previous = self.points.get(key, historical.get(table, (0, 0)))
             points[key] = previous
             if not private or self.media_private is None or group in self.media_private:
                 recalled = set()
@@ -623,6 +629,12 @@ class Reader:
                                                        (finder, ref_finder) if finder or ref_finder else None))
                 cursor = next_cursor
             points[key] = cursor
+        if first_scan:
+            self.shard_baselines[shard] = (file_id, historical)
+            # A saved cursor belongs to an existing table. An absent table cannot own
+            # it, including when the file was replaced while the bridge was stopped.
+            for table in saved.keys() - tables:
+                self.points.pop(saved[table])
         return events, points, pending_media
 
     @staticmethod

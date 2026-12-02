@@ -14,7 +14,21 @@ ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("WECHAT_BRIDGE_DATA_DIR") or ROOT / "data").resolve()
 LOGS = DATA / "logs"
 MEDIA_PYTHON = None
-PRIVATE = DATA
+# Dependency paths must be available before importing the desktop and database modules.
+try:
+    with (ROOT / "config.json").open(encoding="utf-8-sig") as _file:
+        _settings = json.load(_file)
+except FileNotFoundError:
+    _settings = {}
+STATE = (ROOT / (os.environ.get("WECHAT_BRIDGE_STATE_DIR") or _settings.get("state_dir")
+                 or DATA / "state")).resolve()
+_deps = _settings.get("dependency_dirs")
+if _deps is None:
+    _deps = [DATA / "deps", DATA / "ui-runtime/deps"]
+elif not isinstance(_deps, list) or any(not isinstance(p, str) or not p.strip() for p in _deps):
+    raise ValueError("dependency_dirs 应为目录名称列表")
+sys.path[:0] = [str((ROOT / p).resolve()) for p in _deps if (ROOT / p).is_dir()]
+del _settings, _deps
 TMP = DATA / "tmp"
 sys.dont_write_bytecode = True
 
@@ -49,15 +63,43 @@ class WindowsDPAPI:
 
 
 def protected(name):
-    raw = (PRIVATE / "state" / name).read_bytes()
+    raw = (STATE / name).read_bytes()
     return json.loads(WindowsDPAPI().unprotect(base64.b64decode(raw[7:]) if raw.startswith(b"dpapi1:") else raw))
 
 
-def db_root(bot):
-    databases = list((Path.home() / "Documents/xwechat_files").glob(f"{bot}_*/db_storage"))
-    if len(databases) != 1:
+def account_folders(extra=None):
+    roots = [Path.home() / "Documents/xwechat_files", Path.home() / "xwechat_files"]
+    if extra:
+        roots.insert(0, Path(extra))
+    found = {}
+    for parent in dict.fromkeys(roots):
+        for folder in parent.glob("wxid_*"):
+            if (folder / "db_storage").is_dir():
+                found[folder.resolve()] = None
+    return list(found)
+
+
+def folder_account(name):
+    import re
+    return re.sub(r"_[a-fA-F0-9]{4}$", "", name)
+
+
+def db_root(bot, config=None):
+    import re
+    if not isinstance(bot, str) or not re.fullmatch(r"[\w.-]{1,128}", bot):
+        raise RuntimeError("机器人账号无效")
+    config = config or {}
+    folders = account_folders(config.get("xwechat_files_dir"))
+    selected = config.get("account_folder")
+    if selected and config.get("xwechat_files_dir"):
+        parent = Path(config["xwechat_files_dir"]).resolve()
+        folders = [folder for folder in folders if folder.parent == parent]
+    matches = [folder / "db_storage" for folder in folders
+               if (not selected or folder.name == selected)
+               and folder_account(folder.name) == bot]
+    if len(matches) != 1:
         raise RuntimeError("机器人数据库目录无法唯一定位")
-    return databases[0]
+    return matches[0]
 
 
 @contextmanager
@@ -79,7 +121,8 @@ def startup():
                             format="%(asctime)s %(levelname)s %(message)s", force=True)
         logging.info("WeChatBridge 已启动")
         try:
-            config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+            from dashboard_config import load
+            config, _ = load(ROOT / "config.json")
             try:
                 local = json.loads((ROOT / "config.local.json").read_text(encoding="utf-8"))
             except FileNotFoundError:

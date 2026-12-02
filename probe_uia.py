@@ -70,7 +70,10 @@ def probe(root, group, title):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--title", required=True)
+    parser.add_argument("--title", help="目标会话窗标题，默认读取本机 probe_title")
     args = parser.parse_args()
     config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-    probe(db_root(config["bot_wxid"]), config["allowed_groups"][0], args.title)
+    title = args.title or config.get("probe_title")
+    if not title:
+        parser.error("请用 --title 指定目标会话窗标题")
+    probe(db_root(config["bot_wxid"]), config["allowed_groups"][0], title)
