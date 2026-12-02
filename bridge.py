@@ -293,7 +293,7 @@ class Bridge:
         if action == "get_login_info":
             return self.user(self.c["bot_wxid"])
         if action == "get_version_info":
-            return dict(app_name="WeChatBridge", app_version="1.5", protocol_version="v11")
+            return dict(app_name="WeChatBridge", app_version="1.6.0", protocol_version="v11")
         if action == "get_status":
             return dict(online=True, good=True)
         if action == "get_friend_list":

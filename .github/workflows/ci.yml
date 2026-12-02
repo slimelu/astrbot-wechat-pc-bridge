@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Run public tests
+        shell: pwsh
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: |
+          $env:WECHAT_BRIDGE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'wechatbridge-tests'
+          New-Item -ItemType Directory -Force -Path "$env:WECHAT_BRIDGE_DATA_DIR/tmp" | Out-Null
+          python -B -m pytest -p pytest_asyncio.plugin -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function tests

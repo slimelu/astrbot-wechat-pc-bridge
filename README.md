@@ -1,6 +1,28 @@
 # WeChatBridge
 
-面向 Windows 微信 PC 4.2.x 的轻量 OneBot v11 反向 WebSocket 桥接器。桥接进程独立运行在微信已登录的交互式 Windows 会话，读取本地数据库快照并向 AstrBot 上报事件，通过 Windows 窗口接口处理回复，全程零进程内存注入。
+面向 Windows 微信 PC 4.2.x 的零内存注入 OneBot v11 反向 WebSocket 桥接器，原生适配 AstrBot，内置本地 Web 控制台。
+
+[![CI](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/slimelu/astrbot-wechat-pc-bridge)](https://github.com/slimelu/astrbot-wechat-pc-bridge/releases) ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![WeChat PC](https://img.shields.io/badge/WeChat_PC-4.2.x-07C160) ![OneBot](https://img.shields.io/badge/OneBot-v11-0EA5E9) [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+
+> [!IMPORTANT]
+> - **零进程内存注入**。桥接器独立运行于微信已登录的交互式 Windows 会话，出站通过 Windows UI Automation 与 `PostMessageW` 窗口接口投递，配合桌面空闲门禁避让前台操作，全程不向 `Weixin.exe` 注入 DLL 或修改进程内存。
+> - **不含数据库密钥逆向工具**。本仓库提供协议桥接、只读快照消费和窗口自动化，不含提取微信数据库密钥的逆向工具或脚本。实时读信需要运行桥的 Windows 用户自行准备本机获授权的账户状态，例如 `state/account-keys.dpapi`。未准备密钥时仍可使用离线配置向导、本地控制台和窗口诊断。
+> - **合规用途**。本项目仅供个人学习与桌面无障碍技术研究，严禁用于批量群发、商业灰产或违反平台服务协议的用途。
+
+## 本地控制台
+
+![运行总览（浅色）](docs/screenshots/overview-light.png)
+
+![白名单与独立窗（深色）](docs/screenshots/whitelist-dark.png)
+
+在开启看板的微信桥上打开 `http://127.0.0.1:23200/`。首次登录使用运行桥的 Windows 用户读取 `data/dashboard_token`，文件只授权当前用户。控制台管理令牌与 OneBot 的 Access Token 各自独立。会话持续八小时，重启桥会使会话失效。
+
+1. **账号绑定**。在官方电脑微信登录，点击「扫描账号」，查看三个数据库的读取与已有授权匹配结果，选择目录绑定。已有桥可在配置的 `xwechat_files_dir` 指定自定义数据根。首次没有配置时运行 `python bridge.py` 即可打开配置模式。在此绑定账号、设置主人与连接参数，然后重启桥。切换微信号会清空配置中的授权，映射库与游标按账号隔离。已有部署沿用原账号数据库。
+2. **联系人与授权**。搜索当前账号可读快照里的昵称、备注或 ID。无快照时直接填写微信 ID。主人需填写 OneBot 编号，群可使用自动分配或显式编号。静态私聊许可与动态审批分别显示。主人优先，动态屏蔽优先于静态私聊许可。移除静态许可后，原有动态批准仍然有效。移除群授权后保留 SQLite 中的历史编号。独立窗只读核验，可手动在官方客户端打开。
+3. **连接与防打扰**。留空 Access Token 会保留已有值。多页并发编辑时，请刷新至最新配置再保存。保存先写单文件 `config.json.bak`，再原子替换配置。授权群、静态私聊、发图空闲阈值、最小间隔和额外的普通回复避让即时更新。账号、固定身份映射、连接地址和连接令牌需重启。新群指定自定义编号时会等待重启再放行。首次生成的 OneBot 令牌可在表单中替换为接收端的值。
+4. **运行总览**。查看连接、游标、环境体检、近期流水和日志。日志仅返回固定事件描述，可按级别筛选。暂停发图的期限为 15 分钟。没有本机授权的分片会显示未匹配。
+
+本机检查可读取 `GET /api/health`。其他接口需要 `X-WeChatBridge-Token`，或浏览器登录后的 HttpOnly、SameSite=Strict Cookie 与页面会话凭据。写请求同时需要精确匹配的 Origin、`X-WeChatBridge-Action: 1` 和 JSON 正文。不要把两个令牌写入命令行历史或普通日志。
 
 ## 入站
 
@@ -37,6 +59,11 @@
 | `wx_crypto/message_content.py`、`app_metadata.py`、`mention_metadata.py` | 微信消息解码、卡片及附件元数据、提及解析 |
 | `id_map.py`、`configure.py` | 微信标识映射和桥接配置初始化 |
 | `runtime.py`、`status_exporter.py` | 本地运行目录、实例锁、日志与状态导出 |
+| `dashboard.py` | 本地 HTTP 控制台与 API 路由 |
+| `dashboard_auth.py` | 控制台令牌、浏览器会话及写请求鉴权 |
+| `dashboard_config.py` | 控制台配置读写、校验和保存 |
+| `dashboard_data.py` | 控制台账号、联系人、授权及状态数据 |
+| `dashboard.html` | 本地控制台页面及交互 |
 | `probe_uia.py` | 微信窗口和 UIA 控件诊断 |
 | `tests/` | 公开回归测试 |
 
@@ -71,18 +98,3 @@ New-Item -ItemType Directory -Force -Path "$env:WECHAT_BRIDGE_DATA_DIR/tmp" | Ou
 $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
 .\.venv\Scripts\python.exe -B -m pytest -p pytest_asyncio.plugin -p no:cacheprovider --basetemp "$env:WECHAT_BRIDGE_DATA_DIR/pytest"
 ```
-
-## 使用说明
-
-本项目仅供个人学习与无障碍技术研究，严禁用于批量群发、商业灰产或违反平台协议的用途。
-
-## 本地控制台
-
-在开启看板的微信桥上打开 `http://127.0.0.1:23200/`。首次登录使用运行桥的 Windows 用户读取 `data/dashboard_token`，文件只授权当前用户。控制台管理令牌与 OneBot 的 Access Token 各自独立。会话持续八小时，重启桥会使会话失效。
-
-1. **账号绑定**。在官方电脑微信登录，点击「扫描账号」，查看三个数据库的读取与已有授权匹配结果，选择目录绑定。已有桥可在配置的 `xwechat_files_dir` 指定自定义数据根。首次没有配置时运行 `python bridge.py` 即可打开配置模式。在此绑定账号、设置主人与连接参数，然后重启桥。切换微信号会清空配置中的授权，映射库与游标按账号隔离。已有部署沿用原账号数据库。
-2. **联系人与授权**。搜索当前账号可读快照里的昵称、备注或 ID。无快照时直接填写微信 ID。主人需填写 OneBot 编号，群可使用自动分配或显式编号。静态私聊许可与动态审批分别显示。主人优先，动态屏蔽优先于静态私聊许可。移除静态许可后，原有动态批准仍然有效。移除群授权后保留 SQLite 中的历史编号。独立窗只读核验，可手动在官方客户端打开。
-3. **连接与防打扰**。留空 Access Token 会保留已有值。多页并发编辑时，请刷新至最新配置再保存。保存先写单文件 `config.json.bak`，再原子替换配置。授权群、静态私聊、发图空闲阈值、最小间隔和额外的普通回复避让即时更新。账号、固定身份映射、连接地址和连接令牌需重启。新群指定自定义编号时会等待重启再放行。首次生成的 OneBot 令牌可在表单中替换为接收端的值。
-4. **运行总览**。查看连接、游标、环境体检、近期流水和日志。日志仅返回固定事件描述，可按级别筛选。暂停发图的期限为 15 分钟。没有本机授权的分片会显示未匹配。
-
-本机检查可读取 `GET /api/health`。其他接口需要 `X-WeChatBridge-Token`，或浏览器登录后的 HttpOnly、SameSite=Strict Cookie 与页面会话凭据。写请求同时需要精确匹配的 Origin、`X-WeChatBridge-Action: 1` 和 JSON 正文。不要把两个令牌写入命令行历史或普通日志。

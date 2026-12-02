@@ -546,7 +546,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call("get_group_info", target))["group_name"], "Fixture Group")
         self.assertTrue((await call("get_status"))["online"])
         self.assertEqual(await call("get_version_info"),
-                         dict(app_name="WeChatBridge", app_version="1.5", protocol_version="v11"))
+                         dict(app_name="WeChatBridge", app_version="1.6.0", protocol_version="v11"))
         self.assertEqual(await call("get_friend_list"), [])
         await call("unsupported_action", code=1404)
         await ws.send_str("{")
