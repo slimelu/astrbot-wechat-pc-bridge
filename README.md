@@ -1,96 +1,125 @@
 # WeChatBridge
 
-面向 Windows 微信 PC 4.2.x 的零内存注入 OneBot v11 反向 WebSocket 桥接器，原生适配 AstrBot，内置本地 Web 控制台。
+面向 Windows 桌面微信（4.2.x）的轻量 OneBot v11 反向 WebSocket 桥接器。原生适配 AstrBot，全程零进程内存注入，自带开箱即用的本地 Web 控制台。
 
 [![CI](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/slimelu/astrbot-wechat-pc-bridge)](https://github.com/slimelu/astrbot-wechat-pc-bridge/releases) ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![WeChat PC](https://img.shields.io/badge/WeChat_PC-4.2.x-07C160) ![OneBot](https://img.shields.io/badge/OneBot-v11-0EA5E9) [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 > [!IMPORTANT]
-> - **零进程内存注入**。桥接器独立运行于微信已登录的交互式 Windows 会话，出站通过 Windows UI Automation 与 `PostMessageW` 窗口接口投递，配合桌面空闲门禁避让前台操作，全程不向 `Weixin.exe` 注入 DLL 或修改进程内存。
-> - **不含数据库密钥逆向工具**。本仓库提供协议桥接、只读快照消费和窗口自动化，不含提取微信数据库密钥的逆向工具或脚本。实时读信需要运行桥的 Windows 用户自行准备本机获授权的账户状态，例如 `state/account-keys.dpapi`。未准备密钥时仍可使用离线配置向导、本地控制台和窗口诊断。
-> - **合规用途**。本项目仅供个人学习与桌面无障碍技术研究，严禁用于批量群发、商业灰产或违反平台服务协议的用途。
+> - **零内存注入**：桥接进程在桌面微信所在的交互式 Windows 会话中独立运行，通过 Windows UI Automation 与窗口消息完成收发，不挂钩 `Weixin.exe`、不注入 DLL、不读写无关进程内存。
+> - **自备数据库授权**：本仓库仅提供协议桥接、只读快照解析与窗口自动化能力，**不包含任何提取微信数据库密钥的逆向工具**。启用实时读信前，需在当前 Windows 账户下自行备好获授权的密钥状态（如 `state/account-keys.dpapi`）；未配置密钥时仍可正常使用离线向导、本地控制台与窗口诊断。
+> - **合规与研究边界**：本项目仅供个人学习与桌面无障碍技术研究，严禁用于批量群发、商业营销或任何违反平台服务协议的场景。
 
-## 本地控制台
+---
+
+## 功能亮点
+
+### 1. 全类型入站消息解析
+- **基础与互动事件**：完整上报私聊/群聊文本、群内 `@` 提及、引用回复、拍一拍、消息撤回与表情包；入站游标自动落盘，重启后无缝续读（首次扫描自动跳过既有会话表的陈旧历史，运行中新建会话表从首条消息起读）。
+- **高清图片与音视频**：支持微信 V2 `.dat` 图片解码，优先通过本机 FFmpeg 将 `wxgf` 高清原图转为 PNG（转换失败自动回退已落盘缩略图）；支持从 `media_0.db` 等媒体分库提取 `SILK` 语音并转为 `WAV`，视频优先复用本地已下载文件。
+- **卡片、文档与群爬楼**：支持解包网页分享与视频号卡片；自动提取已下载附件（`49/6`）正文，覆盖纯文本、DOCX、XLSX 及含文本层的 PDF；支持 `wx_get_group_history` 动作按授权群回溯近期上下文。
+
+### 2. 前台零打扰出站投递
+- **后台无焦点发字**：文字优先经 UI Automation 写入输入框发送；已弹出的独立聊天小窗支持 `PostMessageW` 无焦点投递，锁屏状态下依然可达，发送前自动校验目标窗口与输入框草稿。
+- **排版与链接保护**：保留可点击的 `HTTP(S)` 链接，自动展开 `[标题](网址)`、保护链接内的 `@` 字符并脱敏敏感查询参数；长文本智能分段不截断网址，自动将 GFM 表格转为微信易读的纯文本排版。
+- **桌面空闲发图门禁**：发图与恢复独立小窗均受空闲门禁保护，综合检测 `SHQueryUserNotificationState`、键鼠与手柄输入、系统音频及全屏前台应用——全屏游戏或正在操作电脑时绝不抢焦点、不污染剪贴板；主动要图（`dsh_requested_image`）遇锁屏或忙碌时会自动改发文字提示。所有出站动作共用单把异步锁串行排队并按会话限速。
+
+### 3. 本地可视化控制台（`127.0.0.1:23200`）
+内置零外链的桌面级单页控制台（支持浅色/深色主题切换），一屏完成环境自检、微信号扫描绑定、联系人搜索、群白名单与独立小窗在线核验，以及收发延迟流水和脱敏日志查看。
 
 ![运行总览（浅色）](docs/screenshots/overview-light.png)
 
 ![白名单与独立窗（深色）](docs/screenshots/whitelist-dark.png)
 
-在开启看板的微信桥上打开 `http://127.0.0.1:23200/`。首次登录使用运行桥的 Windows 用户读取 `data/dashboard_token`，文件只授权当前用户。控制台管理令牌与 OneBot 的 Access Token 各自独立。会话持续八小时，重启桥会使会话失效。
+---
 
-1. **账号绑定**。在官方电脑微信登录，点击「扫描账号」，查看三个数据库的读取与已有授权匹配结果，选择目录绑定。已有桥可在配置的 `xwechat_files_dir` 指定自定义数据根。首次没有配置时运行 `python bridge.py` 即可打开配置模式。在此绑定账号、设置主人与连接参数，然后重启桥。切换微信号会清空配置中的授权，映射库与游标按账号隔离。已有部署沿用原账号数据库。
-2. **联系人与授权**。搜索当前账号可读快照里的昵称、备注或 ID。无快照时直接填写微信 ID。主人需填写 OneBot 编号，群可使用自动分配或显式编号。静态私聊许可与动态审批分别显示。主人优先，动态屏蔽优先于静态私聊许可。移除静态许可后，原有动态批准仍然有效。移除群授权后保留 SQLite 中的历史编号。独立窗只读核验，可手动在官方客户端打开。
-3. **连接与防打扰**。留空 Access Token 会保留已有值。多页并发编辑时，请刷新至最新配置再保存。保存先写单文件 `config.json.bak`，再原子替换配置。授权群、静态私聊、发图空闲阈值、最小间隔和额外的普通回复避让即时更新。账号、固定身份映射、连接地址和连接令牌需重启。新群指定自定义编号时会等待重启再放行。首次生成的 OneBot 令牌可在表单中替换为接收端的值。
-4. **运行总览**。查看连接、游标、环境体检、近期流水和日志。日志仅返回固定事件描述，可按级别筛选。暂停发图的期限为 15 分钟。没有本机授权的分片会显示未匹配。
+## 快速上手
 
-本机检查可读取 `GET /api/health`。其他接口需要 `X-WeChatBridge-Token`，或浏览器登录后的 HttpOnly、SameSite=Strict Cookie 与页面会话凭据。写请求同时需要精确匹配的 Origin、`X-WeChatBridge-Action: 1` 和 JSON 正文。不要把两个令牌写入命令行历史或普通日志。
+需在已登录桌面微信的 Windows 会话下使用 **Python 3.11+**。
 
-## 入站
-
-- 上报文本、群内提及、引用、拍一拍、撤回和表情。图片支持微信 V2 `.dat` 解码，视频优先使用已下载的本地文件。
-- `wxgf` 高清原图可由本机 FFmpeg 解码为 PNG，转换失败时直接尝试已落盘的缩略图。
-- 从 `media_0.db` 等媒体分库提取 SILK，并转为 WAV 供语音处理。
-- 解包网页分享与视频号卡片。对类型 `49/6` 的已下载文档提取文本，支持常见纯文本格式、DOCX、XLSX 和含文本层的 PDF。
-- 响应 `wx_get_group_history`，按授权群和消息范围回溯上下文，供爬楼使用。入站游标落盘，重启后接续读取。
-
-## 出站
-
-- 文字优先通过 UI Automation 写入输入框并触发发送。适配的独立聊天窗可用 `PostMessageW` 无焦点发送，锁屏时也可送达。发送前核对目标窗口和草稿。
-- 保留可点击的 HTTP(S) 链接，展开 `[标题](网址)`，保护网址内的 `@`，脱敏敏感查询参数。长文切分避开完整链接，GFM 表格转换为微信可读的纯文本。
-- 发图及缺失独立聊天窗的恢复受桌面空闲门禁约束。门禁结合 `SHQueryUserNotificationState`、键鼠与手柄活动、音频及前台窗口状态。处理带 `dsh_requested_image` 的主动要图回复时，遇锁屏或桌面忙碌会改发暂缓文字提示。
-- 出站共用一把异步锁串行处理，按会话限速，并检查回复时效。失败原因记录在日志中。
-
-## 模块
-
-| 文件 | 职责 |
-| --- | --- |
-| `bridge.py` | 反向 WS 会话、入站轮询与事件上报、OneBot 动作分发、回复队列 |
-| `onebot_protocol.py` | OneBot 消息段、动作目标、投递计划和应答 |
-| `onebot_text.py` | 链接处理、敏感参数脱敏、表格转换和文字切分 |
-| `wx_reader.py` | 微信消息读取、入站游标、引用、撤回及拍一拍解析 |
-| `wx_sender.py` | 目标会话窗口定位、后台发文字、窗口恢复与发送节流 |
-| `wx_desktop.py` | 桌面空闲检测、受门禁约束的图片粘贴和剪贴板恢复 |
-| `wx_windows.py` | 窗口校验和 DPI 上下文 |
-| `wx_media.py` | 图片解码、表情与视频定位、图片下载与媒体缓存 |
-| `wx_voice.py` | 定位语音记录并将 SILK 转为 WAV |
-| `wx_document.py` | 定位已下载的附件并提取文本 |
-| `wx_history.py` | 群历史回溯和引用文档定位 |
-| `wx_files.py` | 本地文件原子写入 |
-| `wx_crypto/sqlcipher_snapshot.py`、`reader_snapshot.py` | 数据库及 WAL 快照、读取所需的本地授权状态 |
-| `wx_crypto/message_content.py`、`app_metadata.py`、`mention_metadata.py` | 微信消息解码、卡片及附件元数据、提及解析 |
-| `id_map.py`、`configure.py` | 微信标识映射和桥接配置初始化 |
-| `runtime.py`、`status_exporter.py` | 本地运行目录、实例锁、日志与状态导出 |
-| `dashboard.py` | 本地 HTTP 控制台与 API 路由 |
-| `dashboard_auth.py` | 控制台令牌、浏览器会话及写请求鉴权 |
-| `dashboard_config.py` | 控制台配置读写、校验和保存 |
-| `dashboard_data.py` | 控制台账号、联系人、授权及状态数据 |
-| `dashboard.html` | 本地控制台页面及交互 |
-| `probe_uia.py` | 微信窗口和 UIA 控件诊断 |
-| `tests/` | 公开回归测试 |
-
-## 首次配置与启动
-
-在已登录微信的 Windows 会话中使用 Python 3.11 或以上版本。进入桥目录，执行以下命令。将示例中的机器人和主人标识替换为自己的实际值。
+### 1. 安装依赖
 
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 2. 初始化配置（二选一）
+
+**方式 A：通过本地 Web 控制台向导（推荐）**
+
+首次没有 `config.json` 时直接启动桥接器即可进入引导模式：
+
+```powershell
+.\.venv\Scripts\python.exe bridge.py
+```
+
+在浏览器打开 `http://127.0.0.1:23200/`，用当前 Windows 用户打开 `data/dashboard_token` 复制本机管理令牌登录：
+1. 在 **微信号绑定** 页点击「扫描账号」，选择当前已登录的微信目录完成绑定；
+2. 在 **白名单与独立窗** 和 **连接与防打扰** 页填好主人标识、授权群以及 AstrBot 反向 WebSocket 地址与令牌；
+3. 保存配置并重启 `bridge.py` 即可正式运行。
+
+**方式 B：命令行离线生成**
+
+将下方示例中的微信号与 OneBot 编号替换为实际值，基于 `config.example.json` 生成配置：
+
+```powershell
 .\.venv\Scripts\python.exe configure.py --bot-wxid wxid_example_1 --owner-wxid wxid_example_2 --bot-self-id 1001 --owner-id 1002
 ```
 
-向导使用 `config.example.json` 生成独占创建的 `config.json`。显式填写主人即可离线生成配置。可用 `--contacts-db 文件` 校验本机只读 SQLite 快照中的 `contact.username`。有既有身份映射时，向导会按机器人账号、用户类型和联系人交叉匹配主人。可通过 `--identity-db 文件` 指定映射库。未部署鉴权 vault 时生成随机令牌。将反向 WebSocket 接收端的地址、令牌与配置对齐。
+> 可选参数：`--contacts-db <文件>` 用于核验只读快照中的联系人，`--identity-db <文件>` 用于关联既有身份映射库；未部署鉴权 vault 时向导会自动生成随机令牌，请与 AstrBot 接收端配置保持一致。
 
-启动实时读信前，应由运行桥的 Windows 用户准备获授权的账户状态，包括 `state/account-keys.dpapi`。离线向导只生成配置。将允许的群写入 `allowed_groups`，随后运行 `.\.venv\Scripts\python.exe bridge.py`。日志在 `data/logs/bridge.log`，状态面板可在配置中启用，默认端口为 23200。
+### 3. 准备密钥状态并启动
 
-| 配置项 | 默认与用途 |
+确保当前 Windows 账户下的授权状态（如 `state/account-keys.dpapi`）就绪后启动服务：
+
+```powershell
+.\.venv\Scripts\python.exe bridge.py
+```
+
+运行日志默认保存在 `data/logs/bridge.log`，控制台默认监听 `http://127.0.0.1:23200/`。已部署的实例升级时会自动保留原有的 `config.json` 与消息游标。
+
+---
+
+## 控制台与配置进阶说明
+
+### 控制台使用与安全机制
+- **双令牌隔离与本机鉴权**：控制台登录令牌（`data/dashboard_token`，ACL 仅授权当前 Windows 用户）与 OneBot `Access Token` 完全独立，切勿将令牌写入命令行历史或公开日志。浏览器登录会话有效期 8 小时，重启进程后自动失效。除本机探活接口 `GET /api/health` 外，其余接口均校验令牌或 `HttpOnly; SameSite=Strict` Cookie，写请求额外强制核验精确 `Origin`、`X-WeChatBridge-Action: 1` 请求头与 JSON 正文。
+- **热更新与重启边界**：保存设置前会自动备份单文件 `config.json.bak` 并原子替换。增减授权群、静态私聊白名单、发图空闲阈值、最小间隔及普通回复避让开关均**即时热生效**（留空 Access Token 会自动保留原密钥）；切换绑定微信号、调整固定身份映射、为新群指定自定义编号或修改 WebSocket 连接参数则需**重启进程**后生效。
+- **授权与账号隔离**：切换绑定微信号会清空原账号授权，身份映射与消息游标均按账号隔离。私聊权限优先级为：**主人 > 动态屏蔽 > 静态私聊白名单 / 动态审批**；移除群白名单后仍保留 SQLite 内的历史群号映射，方便后续重新开启。运行总览页支持一键暂停发图 15 分钟。
+
+### 可选环境与路径配置
+
+相对路径均以桥接器根目录为基准；也可通过环境变量 `WECHAT_BRIDGE_DATA_DIR` 覆盖默认的 `data` 目录（媒体密钥 `media_keys.dpapi` 始终存放在数据目录下）：
+
+| 配置项 / 环境变量 | 默认值与用途说明 |
 | --- | --- |
-| `dependency_dirs` | 默认按顺序查找数据目录内的 `deps`、`ui-runtime/deps`。可列出本机依赖目录，空列表只使用解释器安装的包。 |
-| `state_dir` | 默认使用数据目录下的 `state`，存放账户授权状态、可选的 `identity-map.sqlite3` 和 `vault.dpapi`。首次运行可用环境变量 `WECHAT_BRIDGE_STATE_DIR` 指定。 |
-| `media_python` | 指定媒体解释器，也支持 `WECHAT_BRIDGE_MEDIA_PYTHON`。默认使用当前解释器。语音解码需 `pysilk`，PDF 提取需 `pypdf`，XLSX 提取需 `openpyxl`，wxgf 转换需 FFmpeg 可执行文件或该解释器中的 `imageio-ffmpeg`。 |
-| `status_js_path` | 状态快照默认写入数据目录下的 `wechat-status.js`。可指定宿主看板的输出文件。 |
+| `xwechat_files_dir` | 自定义微信数据根目录，供账号扫描与多目录部署使用。 |
+| `dependency_dirs` | 默认按序查找数据目录下的 `deps`、`ui-runtime/deps`；设为空列表 `[]` 则仅使用当前 Python 环境的包。 |
+| `state_dir` / `WECHAT_BRIDGE_STATE_DIR` | 默认 `data/state`，存放账户授权状态及可选的 `identity-map.sqlite3`、`vault.dpapi`。 |
+| `media_python` / `WECHAT_BRIDGE_MEDIA_PYTHON` | 指定媒体处理解释器（默认当前解释器）。语音转码需 `pysilk`，PDF 需 `pypdf`，XLSX 需 `openpyxl`，`wxgf` 转换需本机 FFmpeg 或 `imageio-ffmpeg`。 |
+| `status_js_path` | 状态快照输出路径，默认 `data/wechat-status.js`。 |
+| `probe_title` | 配合 `probe_uia.py --title` 指定目标聊天窗口标题，用于独立窗口与 UIA 控件诊断。 |
 
-窗口诊断可用 `probe_uia.py --title` 指定标题，或在本地配置保存 `probe_title`。相对配置路径以桥目录为基准。`WECHAT_BRIDGE_DATA_DIR` 可覆盖默认的 `data` 目录，媒体密钥文件 `media_keys.dpapi` 仍放在数据目录下。已有部署保留自身的 `config.json` 和游标。每个消息分库首次扫描时跳过已有表的历史消息，之后新建的会话表从首条读取。已保存的游标优先。
+---
 
-## 单测
+## 代码结构速览
+
+| 模块 | 职责说明 |
+| --- | --- |
+| `bridge.py` | 主进程入口：反向 WebSocket 会话维护、入站轮询上报、OneBot 动作分发与串行出站队列 |
+| `onebot_protocol.py` / `onebot_text.py` | OneBot v11 消息段组装、目标解析，以及链接保护、参数脱敏、表格转换与长文分段 |
+| `wx_reader.py` / `wx_history.py` | 消息分库轮询、游标持久化、引用/撤回/拍一拍解析及授权群历史消息回溯 |
+| `wx_sender.py` / `wx_desktop.py` / `wx_windows.py` | 聊天窗口定位、`PostMessageW` 无焦点发字、桌面空闲门禁、安全图片粘贴与剪贴板恢复、DPI 校验 |
+| `wx_media.py` / `wx_voice.py` / `wx_document.py` | V2 `.dat` 与 `wxgf` 图片解码、`SILK` 语音转 `WAV`、视频定位及本地文档正文提取 |
+| `wx_crypto/` | SQLite / WAL 只读快照消费、本地授权状态读取，以及消息正文、卡片与群 `@` 元数据解析 |
+| `dashboard.py` / `dashboard_*.py` / `dashboard.html` | `:23200` 本地 Web 控制台路由、Cookie/Origin 鉴权、配置热更新及零外链前端单页 |
+| `id_map.py` / `configure.py` / `wx_files.py` | 微信 ID 与 OneBot 数字编号映射、命令行初始化向导及本地文件原子写入 |
+| `runtime.py` / `status_exporter.py` / `probe_uia.py` | 数据目录初始化、单实例锁、运行状态快照导出与微信 UIA 控件诊断工具 |
+| `tests/` | 公开净室回归测试集 |
+
+---
+
+## 运行单测
 
 ```powershell
 $env:WECHAT_BRIDGE_DATA_DIR = Join-Path $env:TEMP ("wxbridge-tests-" + [guid]::NewGuid())
