@@ -1232,9 +1232,9 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
         for setting, window in (("5min", 300), ("hour", 3600), ("day", 86400)):
             with self.subTest(setting=setting):
                 bridge = self.bridge_for(dict(coalesce_window_sec=0, **{"max_sends_per_" + setting: 1}))
-                future = time.monotonic() + 100000
-                rows = [(1, GROUP, future, "一"), (2, GROUP, future, "二")]
                 with patch("bridge.monotonic", return_value=100_000.0) as clock:
+                    future = clock() + window + 30
+                    rows = [(1, GROUP, future, "一"), (2, GROUP, future, "二")]
                     replies = await self.responses(bridge, rows)
                     clock.return_value += window - 1
                     still_limited = await self.responses(bridge, [(3, GROUP, future, "三")])
