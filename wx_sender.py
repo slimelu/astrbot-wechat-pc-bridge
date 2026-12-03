@@ -76,7 +76,15 @@ class SendFailure(RuntimeError):
 
 
 class WindowMissing(SendFailure):
-    pass
+    def __init__(self, reason, *, unavailable=False):
+        super().__init__(reason)
+        self.unavailable = unavailable
+
+
+class SendDeferred(SendFailure):
+    def __init__(self, reason, code):
+        super().__init__(reason)
+        self.code = code
 
 
 _ENUM_WINDOW = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
@@ -183,7 +191,9 @@ def _idle_for_post(hwnd):
     pid = w.DWORD()
     tid = user32.GetWindowThreadProcessId(hwnd, c.byref(pid))
     info = _GuiThreadInfo(size=c.sizeof(_GuiThreadInfo))
-    if not tid or not user32.GetGUIThreadInfo(tid, c.byref(info)) or (info.flags & 0x1C):
+    if not tid or not user32.GetGUIThreadInfo(tid, c.byref(info)):
+        raise SendFailure("无法读取目标窗口输入状态")
+    if info.flags & 0x1C:
         return False
     return not any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x01, 0x02, 0x10, 0x11, 0x12, 0x5B, 0x5C))
 
@@ -237,11 +247,34 @@ def _sink_below_foreground(hwnd, fg):
 
 
 def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, target_ready=lambda: True):
+    import wx_desktop
+
     wait_until = time.monotonic() + 3.2
-    while not _idle_for_post(hwnd):
-        if not active() or time.monotonic() >= wait_until:
-            raise SendFailure("键鼠正忙或菜单打开，暂缓后台发送")
-        time.sleep(0.05)
+
+    def defer_input(reason):
+        monitor = wx_desktop._INPUT_MONITOR
+        if monitor is None or not monitor.monitor_ready or not monitor.thread.is_alive():
+            raise SendFailure("微信输入监测不可用")
+        raise SendDeferred(reason, "input_busy")
+
+    def wait_for_input(*, late=False):
+        waited = False
+        while True:
+            idle = _idle_for_post(hwnd)
+            if late and (waited or not idle) and not wx_desktop._typing_or_click_idle(3.0):
+                defer_input("目标窗口近期有键鼠输入，已跳过后台发送")
+            if idle:
+                return waited
+            if not active() or not target_valid():
+                return None
+            remaining = wait_until - time.monotonic()
+            if remaining <= 0:
+                defer_input("键鼠正忙或菜单打开，暂缓后台发送")
+            time.sleep(min(0.05, remaining))
+            waited = True
+
+    if wait_for_input() is None:
+        return False
     with dpi_context(user32):
         rect = w.RECT()
         if not user32.GetClientRect(hwnd, c.byref(rect)):
@@ -253,11 +286,17 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
     clean = "  ".join(line.strip() for line in text.replace("\r\n", "\n").splitlines() if line.strip())
     if not clean:
         return False
-    before = _db_stamp(root)
-    if not target_ready() or not active() or not target_valid():
-        return False
-    if not _idle_for_post(hwnd):
-        raise SendFailure("键鼠正忙或菜单打开，暂缓后台发送")
+    while True:
+        if not target_ready():
+            return False
+        before = _db_stamp(root)
+        if not active() or not target_valid():
+            return False
+        waited = wait_for_input(late=True)
+        if waited is None:
+            return False
+        if not waited:
+            break
     fg = user32.GetForegroundWindow()
     was_behind = bool(fg and fg != hwnd and not _window_above(hwnd, fg))
     fullscreen = _fullscreen_busy()
@@ -340,7 +379,13 @@ def find_group_window(root, group, title, *, visible_only=False):
             return selected
     minimized = any(not visible and user32.IsIconic(hwnd) for hwnd, _, _, visible in matches)
     logging.info("微信目标独立窗不可用: minimized=%s matched=%d", minimized, len(matches))
-    raise WindowMissing(MISSING)
+    unavailable = bool(len(matches) == 1 and minimized and matches[0][1] in holders)
+    if holders and title and not matches and not _native_chat_windows(family, {title}, strict=True):
+        unavailable = not any(
+            window.ProcessId in family and window.AutomationId == "ChatSingleWindow" + group
+            for window in auto.GetRootControl().GetChildren()
+        )
+    raise WindowMissing(MISSING, unavailable=unavailable)
 
 
 def _scan_group_window(holders, family, group, title, visible_only):
@@ -374,7 +419,7 @@ def _scan_group_window(holders, family, group, title, visible_only):
     return hwnd, window, bool(exact)
 
 
-def _native_chat_windows(family, titles, *, hidden_only=False, class_name=None):
+def _native_chat_windows(family, titles, *, hidden_only=False, class_name=None, strict=False):
     handles = []
 
     @_ENUM_WINDOW
@@ -397,6 +442,8 @@ def _native_chat_windows(family, titles, *, hidden_only=False, class_name=None):
         return True
 
     if not user32.EnumWindows(collect, 0):
+        if strict:
+            raise SendFailure("无法枚举微信独立窗口")
         return []
     return handles
 
@@ -551,6 +598,7 @@ class Sender:
         self.timeout = 15.0
         self.media_idle_sec, self.reopen_after = media_idle_sec, {}
         self.last_error, self.consecutive_send_failures = "", 0
+        self.last_deferral = None
 
     def record_send_result(self, sent, reason="微信发送未完成"):
         self.last_error = "" if sent else reason
@@ -574,6 +622,7 @@ class Sender:
             return await self.send_locked(group, title, text, until, sanitized=sanitized, guard=guard)
 
     async def send_locked(self, group, title, text, until, *, sanitized=False, guard=None):
+        self.last_deferral = None
         if not sanitized:
             text = sanitize_outbound(text)
         text = text.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "\r\n")
@@ -590,6 +639,11 @@ class Sender:
                 guard = lambda: (access_guard is None or access_guard()) and resolve_title() == title
             sent = await self.run_worker(self.send_with_recovery, until, self.root, group, title, text, guard=guard)
             return self.record_send_result(sent)
+        except SendDeferred as exc:
+            self.last_error = str(exc)
+            self.last_deferral = exc.code
+            logging.info("微信发送避让 (%s)", exc.code)
+            return False
         except SendFailure as exc:
             return self.record_send_result(False, str(exc))
         except TimeoutError:
@@ -599,13 +653,15 @@ class Sender:
         finally:
             self.last[group] = time.monotonic()
 
-    def ensure_window(self, root, chat, title, active):
+    def ensure_window(self, root, chat, title, active, *, text_send=False):
         import wx_desktop
 
         if not title or time.monotonic() < self.reopen_after.get(chat, 0) or not active():
             return False
         idle, reason = wx_desktop.pc_is_truly_idle(self.media_idle_sec)
         if not idle:
+            if text_send and reason.endswith("_error"):
+                raise SendFailure(f"微信独立窗恢复检查失败 ({reason})")
             logging.info("微信独立窗缺失，空闲门禁已跳过 (%s)", reason)
             return False
         try:
@@ -613,6 +669,8 @@ class Sender:
                 return restored
         except (COMError, OSError, RuntimeError) as exc:
             logging.warning("微信独立窗恢复失败 (%s)", type(exc).__name__)
+            if text_send:
+                raise SendFailure(f"微信独立窗恢复失败 ({type(exc).__name__})") from exc
         self.reopen_after[chat] = time.monotonic() + 60
         logging.warning("微信独立窗无法恢复，请手动打开目标会话")
         return False
@@ -620,13 +678,15 @@ class Sender:
     def send_with_recovery(self, root, chat, title, text, active):
         try:
             return self.worker(root, chat, title, text, active)
-        except WindowMissing:
-            restored = self.ensure_window(root, chat, title, active)
+        except WindowMissing as exc:
+            restored = self.ensure_window(root, chat, title, active, text_send=True)
             if restored and active():
                 import wx_desktop
                 return self.worker(root, chat, title, text,
                                    lambda: active() and wx_desktop._keyboard_idle(self.media_idle_sec),
                                    restored=restored)
+            if exc.unavailable and active():
+                raise SendDeferred(str(exc), "window_missing") from exc
             raise
 
     def send_images_with_recovery(self, root, chat, title, paths, min_idle_sec, active):

@@ -330,3 +330,94 @@ def test_postmessage_sinks_window_when_it_rises(postmessage_window, raises_on):
     hwnd, bottom, x, y, width, height, flags = desktop.SetWindowPos.call_args.args
     assert (hwnd, bottom.value, x, y, width, height, flags) == (42, 1, 0, 0, 0, 0, 0x0413)
     assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+
+
+def test_postmessage_waits_if_activity_starts_during_preparation(postmessage_window, monkeypatch):
+    desktop, stamp, send = postmessage_window
+    now = [100.0]
+    monkeypatch.setattr(wx_sender.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wx_sender.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    import wx_desktop
+
+    stamp.side_effect = [1, 2, 3]
+    monkeypatch.setattr(wx_desktop, "_typing_or_click_idle", lambda _: True)
+    monkeypatch.setattr(wx_sender, "_idle_for_post",
+                        lambda _: not stamp.called or now[0] >= 100.2)
+    first_post = []
+    desktop.PostMessageW.side_effect = lambda *args: (first_post.append(now[0]), True)[1]
+
+    assert send()
+    assert first_post[0] >= 100.2
+    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+
+
+def test_postmessage_does_not_wait_out_recent_editing(postmessage_window, monkeypatch):
+    import wx_desktop
+
+    monitor = Mock(monitor_ready=True, thread=Mock(is_alive=Mock(return_value=True)))
+    monkeypatch.setattr(wx_desktop, "_INPUT_MONITOR", monitor)
+    desktop, stamp, send = postmessage_window
+    monkeypatch.setattr(wx_sender, "_idle_for_post", lambda _: not stamp.called)
+    monkeypatch.setattr(wx_desktop, "_typing_or_click_idle", lambda _: False)
+
+    with pytest.raises(wx_sender.SendDeferred, match="近期有键鼠输入"):
+        send()
+    desktop.PostMessageW.assert_not_called()
+
+
+def test_postmessage_late_wait_respects_one_budget(postmessage_window, monkeypatch):
+    import wx_desktop
+
+    monitor = Mock(monitor_ready=True, thread=Mock(is_alive=Mock(return_value=True)))
+    monkeypatch.setattr(wx_desktop, "_INPUT_MONITOR", monitor)
+    desktop, stamp, send = postmessage_window
+    now = [100.0]
+    monkeypatch.setattr(wx_sender.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wx_sender.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(wx_desktop, "_typing_or_click_idle", lambda _: True)
+    monkeypatch.setattr(wx_sender, "_idle_for_post", lambda _: not stamp.called and now[0] >= 102.0)
+
+    with pytest.raises(wx_sender.SendDeferred) as error:
+        send()
+    assert error.value.code == "input_busy"
+    assert now[0] == pytest.approx(103.2)
+    desktop.PostMessageW.assert_not_called()
+
+
+def test_missing_window_does_not_hide_native_enumeration_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(wx_sender, "account_pids", Mock(return_value=({1}, {1})))
+    monkeypatch.setattr(wx_sender, "_invalidate_account_pids", Mock(return_value=False))
+    monkeypatch.setattr(wx_sender, "_scan_group_window", Mock(return_value=None))
+    monkeypatch.setattr(wx_sender.user32, "EnumWindows", Mock(return_value=False))
+
+    with pytest.raises(wx_sender.SendFailure, match="无法枚举") as error:
+        wx_sender.find_group_window(tmp_path, "fixture", "fixture-title")
+    assert not isinstance(error.value, wx_sender.WindowMissing)
+
+
+def test_missing_window_title_drift_remains_a_send_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(wx_sender, "account_pids", Mock(return_value=({1}, {1})))
+    monkeypatch.setattr(wx_sender, "_invalidate_account_pids", Mock(return_value=False))
+    monkeypatch.setattr(wx_sender, "_scan_group_window", Mock(return_value=None))
+    monkeypatch.setattr(wx_sender, "_native_chat_windows", Mock(return_value=[]))
+    child = Mock(ProcessId=1, AutomationId="ChatSingleWindowfixture")
+    monkeypatch.setattr(wx_sender.auto, "GetRootControl", Mock(return_value=Mock(
+        GetChildren=Mock(return_value=[child]))))
+
+    with pytest.raises(wx_sender.WindowMissing) as error:
+        wx_sender.find_group_window(tmp_path, "fixture", "fixture-title")
+    assert not error.value.unavailable
+
+
+def test_postmessage_sensor_outage_remains_alertable(postmessage_window, monkeypatch):
+    import wx_desktop
+
+    desktop, stamp, send = postmessage_window
+    monkeypatch.setattr(wx_sender, "_idle_for_post", lambda _: not stamp.called)
+    monkeypatch.setattr(wx_desktop, "_typing_or_click_idle", lambda _: False)
+    monkeypatch.setattr(wx_desktop, "_INPUT_MONITOR", None)
+
+    with pytest.raises(wx_sender.SendFailure, match="输入监测不可用") as error:
+        send()
+    assert not isinstance(error.value, wx_sender.SendDeferred)
+    desktop.PostMessageW.assert_not_called()

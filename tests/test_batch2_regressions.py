@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import closing, nullcontext
 import sqlite3
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -11,9 +12,9 @@ from id_map import IdMap
 import wx_desktop
 from wx_crypto.message_content import Payloads, xml_node
 from wx_reader import MessageRow, Reader
-from wx_sender import Sender, WindowMissing
+from wx_sender import SendDeferred, SendFailure, Sender, WindowMissing
 
-from .bridge_fixtures import peer_key
+from .bridge_fixtures import peer_key, send_request
 from .test_wechat_bridge import CONFIG, GROUP, USER, add, fixture
 
 
@@ -145,3 +146,38 @@ def test_recall_purges_preexisting_quote_alias_and_blocks_reconstruction(tmp_pat
         latest = bridge.message(102, GROUP, USER, 3, "question again", reply_svrid="5", quote_meta=meta)
         assert "wx_reply_video" not in latest
         assert bridge.cache.keys() == {100}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,message", [
+    (SendDeferred("fixture busy", "input_busy"), "wechat desktop deferred: input_busy"),
+    (WindowMissing("fixture missing", unavailable=True), "wechat desktop deferred: window_missing"),
+    (WindowMissing("fixture ambiguity"), "delivery failed"),
+    (SendFailure("fixture partial input"), "delivery failed"),
+])
+async def test_onebot_only_marks_known_preflight_deferrals(tmp_path, failure, message):
+    config = {**CONFIG, "coalesce_window_sec": 0}
+    ids = IdMap(":memory:", config)
+    worker = Mock(side_effect=[failure, SendFailure("fixture failure")])
+    sender = Sender(tmp_path, 0, worker)
+    sender.ensure_window = Mock(return_value=False)
+    with closing(ids.db):
+        bridge = Bridge(config, ids, Reader(tmp_path, config), sender)
+        bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
+        request = send_request(bridge, GROUP, "fixture outgoing", echo=1)
+        result = await bridge.send_action(request)
+        assert (result["retcode"], result["message"], result["data"]) == (1500, message, {})
+        assert sender.consecutive_send_failures == int(message == "delivery failed")
+        assert (await bridge.send_action(request))["message"] == "delivery failed"
+        assert worker.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_window_recovery_exception_stays_a_failure(tmp_path, monkeypatch):
+    sender = Sender(tmp_path, 0, Mock(side_effect=WindowMissing("fixture", unavailable=True)))
+    monkeypatch.setattr(wx_desktop, "pc_is_truly_idle", Mock(return_value=(True, "idle")))
+    monkeypatch.setattr("wx_sender.reopen_chat", Mock(side_effect=OSError("fixture failed")))
+
+    assert not await sender.send(GROUP, "fixture", "text", time.monotonic() + 5)
+    assert sender.last_deferral is None
+    assert sender.consecutive_send_failures == 1

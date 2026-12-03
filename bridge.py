@@ -28,7 +28,7 @@ from wx_crypto.sqlcipher_snapshot import PAGE_SIZE, decrypt_page
 from wx_history import group_history, quoted_document
 from wx_voice import find_voice
 from status_exporter import StatusExporter
-from wx_sender import Sender, status_windows
+from wx_sender import SendDeferred, Sender, status_windows
 from onebot_text import redact_links
 
 MAX_MESSAGE_ID = 2_147_483_647
@@ -1118,6 +1118,8 @@ class Bridge:
                     sent = await send(chat, title, text, deadline, sanitized=True, guard=guard)
                     self.health.changed.set()
                     if not sent:
+                        if real_sender and self.sender.last_deferral:
+                            raise SendDeferred(self.sender.last_error, self.sender.last_deferral)
                         raise RuntimeError("desktop delivery failed")
                 self.sends.append(monotonic())
                 if pending_mention is not None and self.pending_mentions.get(key) == pending_mention:
@@ -1162,7 +1164,10 @@ class Bridge:
                              "image" if any(segment["type"] == "image" for segment in chain) else "text")
                 self.record_flow("out", flow_kind, arrived, code)
             if code:
-                return response(echo, code, data, "delivery failed")
+                message = "delivery failed"
+                if mid is None and isinstance(failure, SendDeferred):
+                    message = f"wechat desktop deferred: {failure.code}"
+                return response(echo, code, data, message)
             if part is not None and index < total:
                 deadline = monotonic() + REPLY_PART_WINDOW if index == 1 else until
                 self.reply_parts[part_key] = index + 1, total, generation, deadline, cron, (*trigger_ids, *replies)
