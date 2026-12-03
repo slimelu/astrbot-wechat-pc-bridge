@@ -27,7 +27,7 @@ GATE_REASONS = frozenset({
     "notification_check_error", "input_check_error", "power_check_error", "gamepad_check_error",
     "audio_check_error", "foreground_check_error", "unknown",
 })
-STATUS_FIELDS = ("updated_at", "ws_connected", "ws_reconnects", "ws_attempts", "last_decrypt_at",
+STATUS_FIELDS = ("updated_at", "ws_reconnects", "ws_attempts", "last_decrypt_at",
                  "account_pids", "idle_sec", "media_idle_sec")
 
 
@@ -297,6 +297,8 @@ def dashboard_app(bridge, port):
         state.watch_until = time.monotonic() + 5
         bridge.health.changed.set()
         view = state.status(bridge.health.snapshot, bridge.health.snapshot_at)
+        ws = getattr(bridge, "ws", None)
+        view["ws_connected"] = ws is not None and not ws.closed
         reader = getattr(bridge, "reader", None)
         points = getattr(reader, "points", {})
         view.update(cursors=len(points), cursor_latest=max((value[0] for value in points.values()), default=None),

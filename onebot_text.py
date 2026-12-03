@@ -1,5 +1,5 @@
 import re
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 MAX_PART_LENGTH = 1400
 _BREAKS = (
@@ -31,7 +31,35 @@ _MARKDOWN_LINK = re.compile(
 _TICKS = re.compile(r"\x60+")
 
 
-def redact_links(text):
+def _inbound_query(parsed):
+    """Keep only media locators understood by the installed article and preview readers."""
+    host = parsed.hostname
+    if (parsed.scheme != "https" or not host or parsed.netloc.lower() not in {host, host + ":443"}
+            or len(parsed.query) > 8192):
+        return ""
+    if host == "mp.weixin.qq.com" and parsed.path == "/s":
+        formats = {"__biz": r"[A-Za-z0-9_+/=-]{1,256}", "mid": r"[0-9]{1,24}",
+                   "idx": r"[0-9]{1,6}", "sn": r"[A-Za-z0-9_-]{1,128}"}
+    elif host == "channels.weixin.qq.com" and parsed.path in {"/finder-preview/pages/feed", "/finder-preview/pages/feed/"}:
+        formats = dict.fromkeys(("eid", "exportId", "token"), r"[A-Za-z0-9._~!$'()*+,:@/=-]{1,2048}")
+    else:
+        return ""
+    try:
+        pairs = parse_qsl(parsed.query.replace("&amp;", "&"), keep_blank_values=True, max_num_fields=48)
+    except ValueError:
+        return ""
+    kept = {}
+    for key, value in pairs:
+        if key in formats:
+            if key in kept or not re.fullmatch(formats[key], value):
+                return ""
+            kept[key] = value
+    if host == "channels.weixin.qq.com" and ("token" not in kept or len(kept) != 2):
+        return ""
+    return urlencode(kept).replace(".", "%2E")
+
+
+def redact_links(text, *, inbound=False):
     def redact(match):
         original = match[0]
         trailing = len(original) - len(original.rstrip(")"))
@@ -55,6 +83,8 @@ def redact_links(text):
             safe = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1],
                                    query="" if private or sensitive else parsed.query,
                                    fragment="" if private or sensitive else parsed.fragment)
+            if inbound and private:
+                safe = safe._replace(query=_inbound_query(parsed))
             return urlunsplit(safe).removeprefix(prefix) + suffix
         except ValueError:
             return "[链接]" + suffix

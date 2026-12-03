@@ -58,12 +58,19 @@ def quoted_document(reader, chat, server):
     return None
 
 
-def rows(db, table, start, end, cap):
+def rows(db, table, start, end, cap, ascending=False, anchor=None):
+    order = "ASC" if ascending else "DESC"
+    boundary = ""
+    params = [start, end]
+    if anchor is not None:
+        comparison = ">=" if ascending else "<="
+        boundary = f"AND (m.create_time,m.local_id) {comparison} (?,?)"
+        params.extend(anchor)
     return db.execute(f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
         m.local_type,m.message_content,m.compress_content FROM {table} m
         LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
-        WHERE m.create_time BETWEEN ? AND ?
-        ORDER BY m.create_time DESC,m.local_id DESC LIMIT ?""", (start, end, cap))
+        WHERE m.create_time BETWEEN ? AND ? {boundary}
+        ORDER BY m.create_time {order},m.local_id {order} LIMIT ?""", (*params, cap))
 
 
 def summarize(row, names):
@@ -112,48 +119,45 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
     found = {}
     hits = {}
 
-    def collect(windows, cap, target, match=False):
+    def collect(windows, cap, target, match=False, ascending=False):
         for shard in shards:
             with group_table(reader, group, shard, keys) as (db, table):
                 if db is None:
                     continue
-                for low, high in windows:
-                    for row in rows(db, table, low, high, cap):
+                for low, high, anchor in windows:
+                    for row in rows(db, table, low, high, cap, ascending, anchor):
                         key = ("server", row[0]) if row[0] else (shard, row[1])
                         if key in target:
                             continue
                         entry = summarize(row, names)
                         if entry and (not match or needle in entry[2].casefold()):
-                            target[key] = entry
+                            target[key] = (entry[0], row[1], shard, entry[1], entry[2])
 
     if needle:
-        collect([(start, end)], 12_000, hits, match=True)
-        anchors = sorted(hits.values(), reverse=True)[:5]
-        windows = []
-        for stamp, _, _ in reversed(anchors):
-            low, high = max(start, stamp - 1200), min(end, stamp + 1200)
-            if windows and low <= windows[-1][1]:
-                windows[-1] = (windows[-1][0], high)
-            else:
-                windows.append((low, high))
-        if not windows:
+        collect([(start, end, None)], 12_000, hits, match=True)
+        anchors = sorted(hits.values(), reverse=True)[:min(5, max(1, limit // 3))]
+        if not anchors:
             return "所选时间内未找到该关键词。"
-        collect(windows, min(limit * 5, 500), found)
-        # Keep the recent anchors even when the surrounding timeline is busy.
-        chosen = anchors[:limit]
-        candidates = sorted(found.values(), key=lambda entry: min(abs(entry[0] - a[0]) for a in anchors))
-        selected = set(chosen)
-        for entry in candidates:
-            if len(chosen) == limit:
-                break
-            if entry not in selected:
-                chosen.append(entry)
-                selected.add(entry)
+        # Read outward on both sides; busy later discussions must not displace earlier neighbors.
+        cap = min(limit * 5, 500)
+        collect([(max(start, a[0] - 1200), a[0], a[:2]) for a in anchors], cap, found)
+        collect([(a[0], min(end, a[0] + 1200), a[:2]) for a in anchors], cap, found, ascending=True)
+        chosen = list(anchors)
+        candidates = sorted(set(found.values()) - set(chosen))
+        for anchor in anchors:
+            before = next((item for item in reversed(candidates) if item[:3] < anchor[:3]), None)
+            after = next((item for item in candidates if item[:3] > anchor[:3]), None)
+            for item in (before, after):
+                if len(chosen) < limit and item and item not in chosen:
+                    chosen.append(item)
+        remaining = sorted((item for item in candidates if item not in chosen),
+                           key=lambda item: min(abs(item[0] - anchor[0]) for anchor in anchors))
+        chosen.extend(remaining[:limit - len(chosen)])
     else:
-        collect([(start, end)], limit * 5, found)
+        collect([(start, end, None)], limit * 5, found)
         chosen = sorted(found.values(), reverse=True)[:limit]
     lines = []
-    for stamp, name, body in sorted(chosen):
+    for stamp, _, _, name, body in sorted(chosen):
         tag = "【命中】" if needle and needle in body.casefold() else ""
         lines.append(f"{datetime.fromtimestamp(stamp):%m-%d %H:%M} {name}：{tag}{body}")
     return "\n".join(lines)[:10000] or "所选时间内暂无可读的群消息。"

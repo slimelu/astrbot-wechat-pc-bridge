@@ -335,7 +335,7 @@ class Bridge:
     def message(self, message_id, group, user, created, text, mention=False, post_type="message", reply_svrid="",
                 image=None, quote_meta=None, ref_image=None, wx_video=None, finder_meta=None, *, image_parts=None, ref_image_part=None):
         me = self.c["bot_self_id"]
-        text = redact_links(text)
+        text = redact_links(text, inbound=True)
         parts = []
         if mention is True:
             mention = (self.c["bot_wxid"],)
@@ -920,7 +920,10 @@ class Bridge:
             raise RuntimeError("image delivery unavailable")
         if sender.worker_busy():
             raise ImageGateDeferred("worker_busy")
-        paths = await asyncio.to_thread(wx_media.materialize_images, [source])
+        paths = await asyncio.wait_for(
+            asyncio.to_thread(wx_media.materialize_images, [source]),
+            timeout=max(0.01, until - monotonic()),
+        )
         if self.images_paused():
             raise ImageGateDeferred("manual_pause")
         if not paths or not active() or monotonic() >= until:
