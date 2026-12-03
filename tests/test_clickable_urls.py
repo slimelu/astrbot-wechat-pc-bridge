@@ -88,3 +88,36 @@ class ClickableURLTests(unittest.TestCase):
                 parts = split_wechat_text(text, limit=80)
                 self.assertEqual("".join(parts), text)
                 self.assertEqual(sum(url in part for part in parts), 1)
+
+
+def test_article_checksum_is_optional_and_never_preserves_tracking():
+    from urllib.parse import parse_qs, urlsplit
+
+    from onebot_text import redact_links
+
+    base = "https://mp.weixin.qq.com/s?__biz=example&mid=123&idx=1&sn=example"
+    expected = parse_qs(urlsplit(base).query)
+    for checksum in ("Ab" * 8, "aB" * 64):
+        url = redact_links(base + "&chksm=" + checksum + "&sharer_shareinfo=example"
+                           "&sharer_shareinfo_first=example&mpshare=1&scene=2&srcid=3", inbound=True)
+        assert parse_qs(urlsplit(url).query) == dict(expected, chksm=[checksum])
+    for suffix in ("", "&chksm=", "&chksm=ab", "&chksm=" + "g" * 16, "&chksm=" + "a" * 129,
+                   "&chksm=" + "a" * 16 + "&chksm=" + "b" * 16):
+        url = redact_links(base + suffix, inbound=True)
+        assert parse_qs(urlsplit(url).query) == expected
+    assert not urlsplit(redact_links(base + "&mid=345&chksm=" + "a" * 16, inbound=True)).query
+
+
+def test_article_card_source_and_summary():
+    from wx_reader import Reader
+
+    reader = Reader.__new__(Reader)
+    reader.config = {"trigger_prefix": "", "bot_wxid": "fixture-bot"}
+    url = "https://mp.weixin.qq.com/s/example"
+    for source, fallback, label in ((" 来源 ", "备用", "来源｜标题"), (" ", " 备用 ", "备用｜标题"),
+                                    ("标题", "备用", "标题"), ("", "", "标题")):
+        xml = (f"<msg><appmsg><title>标题</title><type>5</type><url>{url}</url>"
+               f"<des>{'内容  ' * 120}</des><sourcedisplayname>{source}</sourcedisplayname>"
+               f"</appmsg><appinfo><appname>{fallback}</appname></appinfo></msg>")
+        text, *_ = reader.trigger("fixture", xml, None, base=49)
+        assert text == f"[分享: {label}] {url} " + ("内容 " * 120)[:300].rstrip()

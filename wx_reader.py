@@ -119,13 +119,17 @@ def location_text(candidates):
 
 
 
-def share(app, title, kind):
+def share(app, title, kind, appinfo=None):
     title = title.strip() or "未命名"
     for field in ("url", "dataurl"):
         url = (app.findtext(field) or "").strip()
         if url.lower().startswith(("http://", "https://")):
-            description = " ".join((app.findtext("des") or "").split())[:100]
-            return f"[分享: {title}] {url} {description}".rstrip()
+            source = (app.findtext("sourcedisplayname") or "").strip()
+            if not source and appinfo is not None:
+                source = (appinfo.findtext("appname") or "").strip()
+            label = f"{source}｜{title}" if source and source != title else title
+            description = " ".join((app.findtext("des") or "").split())[:300]
+            return f"[分享: {label}] {url} {description}".rstrip()
     return f"[{'小程序' if kind in (33, 36) else '分享卡片'}：{title}]"
 
 
@@ -203,7 +207,10 @@ def quote(ref, question, display_name):
         elif inner_kind == 51:
             summary = finder_card(None)
         else:
-            summary = share(inner, title, inner_kind)
+            appinfo = ref.find("content/msg/appinfo")
+            if appinfo is None:
+                appinfo = embedded.node("appinfo")
+            summary = share(inner, title, inner_kind, appinfo)
     elif kind == 49 and subtype == 6:
         summary = file_label("")
     elif kind == 49 or "<appmsg" in raw:
@@ -916,4 +923,4 @@ class Reader:
             result = question, mentions, reply_id, quote_meta, is_image
             return (*result, None, finder[0]) if include_finder and finder else result
         if kind in (4, 5, 33, 36):
-            return share(app, text, kind), mentions, ""
+            return share(app, text, kind, parsed.node("appinfo")), mentions, ""

@@ -56,6 +56,10 @@ def _inbound_query(parsed):
             if key in kept or not re.fullmatch(formats[key], value):
                 return ""
             kept[key] = value
+    if host == "mp.weixin.qq.com":
+        checksums = [value for key, value in pairs if key == "chksm"]
+        if len(checksums) == 1 and re.fullmatch(r"[0-9a-fA-F]{16,128}", checksums[0]):
+            kept["chksm"] = checksums[0]
     if host == "channels.weixin.qq.com" and ("token" not in kept or len(kept) != 2):
         return ""
     return urlencode(kept).replace(".", "%2E")
