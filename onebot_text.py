@@ -29,6 +29,8 @@ _MARKDOWN_LINK = re.compile(
     re.I,
 )
 _TICKS = re.compile(r"\x60+")
+_BOLD = re.compile(r"(?<![\\*])\*\*([^*\r\n]+?)\*\*(?!\*)")
+_PROTECTED_URL = re.compile(rf"({_URL.pattern})", re.I)
 
 
 def _inbound_query(parsed):
@@ -107,7 +109,9 @@ def _expand_inline_links(text):
             previous_end = end
             return f"{leading}{label}{url}{trailing}"
 
-        return _MARKDOWN_LINK.sub(replace, text[start:stop])
+        parts = _PROTECTED_URL.split(_MARKDOWN_LINK.sub(replace, text[start:stop]))
+        parts[::2] = [_BOLD.sub(r"\1", part) for part in parts[::2]]
+        return "".join(parts)
 
     # Pair equal-length backtick runs without rescanning unmatched delimiters.
     ticks = list(_TICKS.finditer(text))

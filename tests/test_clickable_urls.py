@@ -1,7 +1,7 @@
 import unittest
 
 from onebot_protocol import delivery_plan, redact_links
-from onebot_text import split_wechat_text
+from onebot_text import sanitize_outbound, split_wechat_text
 
 
 ARTICLE = "https://example.org/article/example.html"
@@ -13,6 +13,13 @@ def deliver(text):
 
 
 class ClickableURLTests(unittest.TestCase):
+    def test_bold_markers_are_removed_only_from_prose(self):
+        prose = "**Gemini Robotics** and **another**"
+        protected = "`**code**` https://example.org/**path**\n```text\n**bold**\n```"
+        text = f"{prose} {protected}\n**first line\nsecond line**"
+        self.assertEqual(sanitize_outbound(text),
+                         f"Gemini Robotics and another {protected}\n**first line\nsecond line**")
+
     def test_cctv_sample(self):
         self.assertEqual(deliver(f"[示例文章]({ARTICLE})请阅读。"),
                          f"示例文章 {ARTICLE} 请阅读。")

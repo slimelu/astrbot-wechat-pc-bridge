@@ -261,6 +261,7 @@ class _InputMonitor:
         except (OSError, ValueError, KeyError, TypeError):
             pass
         self.last_human_mono = now_mono - age
+        self.last_action_mono = self.last_human_mono
         self.last_human_epoch = now_epoch - age
         self.monitor_ready = False
         self.stop = Event()
@@ -322,7 +323,10 @@ class _InputMonitor:
             moved = abs(point.x - ax) + abs(point.y - ay) >= 3
             if moved:
                 self.anchor = position
-        if moved or any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2, 4, 5, 6)):
+        pressed = any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2, 4, 5, 6))
+        if pressed:
+            self.last_action_mono = monotonic()
+        if moved or pressed:
             self._mark_human()
         return True
 
@@ -361,6 +365,7 @@ class _InputMonitor:
                 # A new nonzero report is diagnostic only. HID usages vary by device.
                 real = self._report_changed(kind, device, reports) and any(reports)
         if human:
+            self.last_action_mono = monotonic()
             self._mark_human()
         if sniffing:
             category = {RIM_TYPEMOUSE: "mouse", RIM_TYPEKEYBOARD: "keyboard", RIM_TYPEHID: "hid"}.get(kind, "other")
@@ -483,6 +488,13 @@ def _keyboard_idle(min_idle_sec):
     if monitor is None or not monitor.monitor_ready or not monitor._poll_cursor():
         return False
     return monotonic() - monitor.last_human_mono >= min_idle_sec
+
+
+def _typing_or_click_idle(min_idle_sec):
+    monitor = _INPUT_MONITOR
+    if monitor is None or not monitor.monitor_ready or not monitor.thread.is_alive():
+        return _keyboard_idle(min_idle_sec)
+    return monotonic() - monitor.last_action_mono >= min_idle_sec
 
 
 def _display_required():

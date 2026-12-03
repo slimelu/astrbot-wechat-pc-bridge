@@ -178,7 +178,7 @@ def _idle_for_post(hwnd):
         return True
     import wx_desktop
 
-    if not wx_desktop._keyboard_idle(3.0):
+    if not wx_desktop._typing_or_click_idle(3.0):
         return False
     pid = w.DWORD()
     tid = user32.GetWindowThreadProcessId(hwnd, c.byref(pid))
@@ -237,7 +237,7 @@ def _sink_below_foreground(hwnd, fg):
 
 
 def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, target_ready=lambda: True):
-    wait_until = time.monotonic() + 1.5
+    wait_until = time.monotonic() + 3.2
     while not _idle_for_post(hwnd):
         if not active() or time.monotonic() >= wait_until:
             raise SendFailure("键鼠正忙或菜单打开，暂缓后台发送")
@@ -288,7 +288,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
             logging.warning("后台输入期间发送窗口已过期，已停止输入")
             return False
         if not 0xDC00 <= unit <= 0xDFFF and not _idle_for_post(hwnd):
-            raise SendFailure("目标窗口正在使用，已停止后台输入")
+            raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed}")
         if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
             rollback_typed()
             raise SendFailure("WM_CHAR 投递失败")
@@ -304,7 +304,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
         logging.warning("后台输入后发送窗口已过期，已跳过回车")
         return False
     if not _idle_for_post(hwnd):
-        raise SendFailure("目标窗口正在使用，已跳过后台回车")
+        raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed}")
     if not user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001):
         rollback_typed()
         raise SendFailure("回车按下投递失败")
@@ -333,6 +333,13 @@ def find_group_window(root, group, title, *, visible_only=False):
         holders, family = account_pids(root, full_scan=True)
         if selected := _scan_group_window(holders, family, group, title, visible_only):
             return selected
+    matches = _native_chat_windows(family, {title}, class_name="Qt51514QWindowIcon") if title else []
+    if sum(visible for _, _, _, visible in matches) == 1:
+        time.sleep(0.08)
+        if selected := _scan_group_window(holders, family, group, title, visible_only):
+            return selected
+    minimized = any(not visible and user32.IsIconic(hwnd) for hwnd, _, _, visible in matches)
+    logging.info("微信目标独立窗不可用: minimized=%s matched=%d", minimized, len(matches))
     raise WindowMissing(MISSING)
 
 

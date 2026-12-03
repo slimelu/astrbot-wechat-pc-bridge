@@ -176,6 +176,103 @@ def posted_messages(desktop):
     return [call.args[1:3] for call in desktop.PostMessageW.call_args_list]
 
 
+@pytest.mark.parametrize("action, elapsed, typed", [
+    ("motion", 4.0, None), ("key", 4.0, 1), ("click", 4.0, 2),
+    ("recent", 2.0, None), ("recent", 0.0, None),
+])
+def test_foreground_text_activity(postmessage_window, monkeypatch, tmp_path, action, elapsed, typed):
+    import wx_desktop
+
+    desktop, stamp, send = postmessage_window
+    now = [100.0]
+    position = [0]
+    buttons = [0]
+    monkeypatch.setattr(wx_desktop, "DATA", tmp_path)
+    monkeypatch.setattr(wx_desktop, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wx_sender.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wx_sender.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monitor = wx_desktop._InputMonitor()
+    monitor.monitor_ready = True
+    monkeypatch.setattr(monitor.thread, "is_alive", lambda: True)
+    monkeypatch.setattr(monitor, "_publish", lambda: None)
+    monkeypatch.setattr(wx_desktop, "_INPUT_MONITOR", monitor)
+    monkeypatch.setattr(wx_desktop, "user32", desktop)
+    desktop.GetForegroundWindow.return_value = 42
+    desktop.GetGUIThreadInfo.return_value = True
+    desktop.GetAsyncKeyState.side_effect = lambda vk: buttons[0] if vk == 1 else 0
+
+    def cursor(point):
+        point._obj.x = position[0]
+        return True
+
+    desktop.GetCursorPos.side_effect = cursor
+    monitor._poll_cursor()
+    now[0] += elapsed
+    stamp.side_effect = [1, 2]
+    first_char = []
+
+    def post(_, message, value, coordinates):
+        if message == 0x0102 and value == ord("A"):
+            first_char.append(now[0])
+            if action == "motion":
+                position[0] += 3
+                monitor._poll_cursor()
+                assert not wx_desktop._keyboard_idle(3.0)
+            elif action == "key":
+                key = wx_desktop.RAWKEYBOARD(VKey=0x41)
+                header = wx_desktop.RAWINPUTHEADER(dwType=wx_desktop.RIM_TYPEKEYBOARD,
+                                                   hDevice=1, dwSize=wx_desktop.c.sizeof(wx_desktop.RAWINPUTHEADER)
+                                                   + wx_desktop.c.sizeof(key))
+                monitor._raw_packet(bytes(header) + bytes(key), sniffing=False)
+        if message == 0x0102 and value == ord("B") and action == "click":
+            buttons[0] = 0x8000
+            monitor._poll_cursor()
+            buttons[0] = 0
+        return True
+
+    desktop.PostMessageW.side_effect = post
+    if typed is None:
+        assert send()
+        assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+        assert first_char[0] >= 103.0
+        assert wx_desktop._typing_or_click_idle(3.0)
+    else:
+        with pytest.raises(wx_sender.SendFailure, match=f"typed={typed}"):
+            send()
+        assert posted_messages(desktop) == POST_CLICK + POST_KEYS[:typed]
+
+
+@pytest.mark.parametrize("visible, matches, recovered", [(True, 1, True), (False, 1, False),
+                                                         (True, 2, False), (True, 1, False)])
+def test_uia_window_retry_and_diagnostics(tmp_path, monkeypatch, caplog, visible, matches, recovered):
+    family = {9}
+    selected = object()
+    get_window = Mock(side_effect=[None, selected if recovered else None])
+    monkeypatch.setattr(wx_sender, "account_pids", Mock(return_value=(family, family)))
+    monkeypatch.setattr(wx_sender, "_invalidate_account_pids", Mock(return_value=False))
+    monkeypatch.setattr(wx_sender, "_scan_group_window", get_window)
+    native = Mock(return_value=[(42 + i, 9, "fixture-title", visible) for i in range(matches)])
+    monkeypatch.setattr(wx_sender, "_native_chat_windows", native)
+    monkeypatch.setattr(wx_sender.user32, "IsIconic", Mock(return_value=not visible))
+    pause = Mock()
+    monkeypatch.setattr(wx_sender.time, "sleep", pause)
+    with caplog.at_level("INFO"):
+        if recovered:
+            assert wx_sender.find_group_window(tmp_path, "fixture", "fixture-title") is selected
+        else:
+            with pytest.raises(wx_sender.WindowMissing):
+                wx_sender.find_group_window(tmp_path, "fixture", "fixture-title")
+            assert f"minimized={not visible} matched={matches}" in caplog.text
+            assert "fixture-title" not in caplog.text
+    native.assert_called_once_with(family, {"fixture-title"}, class_name="Qt51514QWindowIcon")
+    if visible and matches == 1:
+        pause.assert_called_once_with(0.08)
+        assert get_window.call_count == 2
+    else:
+        pause.assert_not_called()
+        get_window.assert_called_once()
+
+
 @pytest.mark.parametrize("refreshed", [True, False])
 def test_postmessage_fullscreen_skips_click_without_retry(postmessage_window, refreshed):
     desktop, stamp, send = postmessage_window
