@@ -23,6 +23,7 @@ def no_real_desktop():
                 "EmptyClipboard", "GetClipboardData", "SetClipboardData",
                 "EnumClipboardFormats", "GetClipboardFormatNameW", "GetClipboardSequenceNumber",
                 "ShowWindow", "BringWindowToTop", "SwitchToThisWindow", "AttachThreadInput", "PostMessageW",
+                "SetWindowPos",
             ):
                 stack.enter_context(patch.object(user32, name, side_effect=AssertionError(name)))
         yield

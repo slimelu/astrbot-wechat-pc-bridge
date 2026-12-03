@@ -59,8 +59,13 @@ user32.GetDpiForWindow.argtypes = [w.HWND]
 user32.GetDpiForWindow.restype = w.UINT
 user32.PostMessageW.argtypes = [w.HWND, w.UINT, c.c_size_t, c.c_ssize_t]
 user32.PostMessageW.restype = w.BOOL
+user32.GetWindow.argtypes = [w.HWND, w.UINT]
+user32.GetWindow.restype = w.HWND
+user32.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
+user32.SetWindowPos.restype = w.BOOL
 
 MISSING = "请打开目标会话的独立窗口"
+_PRIMED_HWNDS = set()
 _ACCOUNT_PIDS_TTL = 45.0
 _account_pid_cache = {}
 _account_pid_lock = threading.Lock()
@@ -204,6 +209,33 @@ def _post_click(hwnd, x, y):
             raise SendFailure("PostMessageW 点击失败")
 
 
+def _fullscreen_busy():
+    if hasattr(user32.PostMessageW, "_mock_name"):
+        return False
+    import wx_desktop
+
+    try:
+        return bool(wx_desktop._notification_blocked() or wx_desktop._foreground_blocked(None))
+    except OSError:
+        return True
+
+
+def _window_above(hwnd, ref_hwnd):
+    for _ in range(64):
+        ref_hwnd = user32.GetWindow(ref_hwnd, 3)  # GW_HWNDPREV
+        if not ref_hwnd:
+            return False
+        if ref_hwnd == hwnd:
+            return True
+    return False
+
+
+def _sink_below_foreground(hwnd, fg):
+    if _window_above(hwnd, fg):
+        # HWND_BOTTOM with SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOSENDCHANGING.
+        user32.SetWindowPos(hwnd, w.HWND(1), 0, 0, 0, 0, 0x0413)
+
+
 def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, target_ready=lambda: True):
     wait_until = time.monotonic() + 1.5
     while not _idle_for_post(hwnd):
@@ -222,14 +254,21 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
     if not clean:
         return False
     before = _db_stamp(root)
-    x = max(60, min(width - 60, width // 2 + random.randint(-20, 20)))
-    y = max(40, min(height - 35, height - int((68 + random.randint(-5, 5)) * scale)))
     if not target_ready() or not active() or not target_valid():
         return False
     if not _idle_for_post(hwnd):
         raise SendFailure("键鼠正忙或菜单打开，暂缓后台发送")
-    _post_click(hwnd, x, y)
-    time.sleep(0.10)
+    fg = user32.GetForegroundWindow()
+    was_behind = bool(fg and fg != hwnd and not _window_above(hwnd, fg))
+    fullscreen = _fullscreen_busy()
+    need_click = not fullscreen and hwnd not in _PRIMED_HWNDS
+    if need_click:
+        x = max(60, min(width - 60, width // 2 + random.randint(-20, 20)))
+        y = max(40, min(height - 35, height - int((68 + random.randint(-5, 5)) * scale)))
+        _post_click(hwnd, x, y)
+        if was_behind:
+            _sink_below_foreground(hwnd, fg)
+        time.sleep(0.10)
     raw = clean.encode("utf-16-le")
     delay = min(0.020, 1.6 / len(clean))
     typing_deadline = time.monotonic() + 1.6
@@ -271,10 +310,17 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
         raise SendFailure("回车按下投递失败")
     if not target_valid() or not user32.PostMessageW(hwnd, 0x0101, 0x0D, c.c_int32(0xC01C0001).value):
         logging.warning("回车抬起投递返回异常")
+    if was_behind:
+        _sink_below_foreground(hwnd, fg)
     for _ in range(8):
         time.sleep(0.10)
         if _db_stamp(root) != before:
+            _PRIMED_HWNDS.add(hwnd)
             return True
+    _PRIMED_HWNDS.discard(hwnd)
+    if not need_click and before:
+        raise SendFailure("全屏防抢屏已跳过点击，微信输入框未聚焦" if fullscreen
+                          else "微信输入框焦点已移开，下次非全屏时自动重聚")
     logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
     return True
 

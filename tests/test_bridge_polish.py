@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -132,9 +133,103 @@ def test_postmessage_stops_typing_when_user_takes_over(tmp_path, monkeypatch):
     monkeypatch.setattr(wx_sender.user32, "GetClientRect", client_rect)
     monkeypatch.setattr(wx_sender.user32, "GetDpiForWindow", lambda _: 96)
     monkeypatch.setattr(wx_sender.user32, "SetThreadDpiAwarenessContext", lambda _: None)
-    monkeypatch.setattr(wx_sender.user32, "PostMessageW", post)
+    monkeypatch.setattr(wx_sender.user32, "PostMessageW", Mock(side_effect=post))
     monkeypatch.setattr(wx_sender.time, "sleep", lambda _: None)
     with pytest.raises(wx_sender.SendFailure):
         wx_sender.send_postmessage(tmp_path, 42, "AB", lambda: True)
     assert [value for message, value in posted if message == 0x0102] == [ord("A")]
     assert all(message != 0x0100 for message, _ in posted)
+
+
+@pytest.fixture
+def postmessage_window(monkeypatch, tmp_path):
+    def client_rect(_, rect):
+        rect._obj.right = 500
+        rect._obj.bottom = 400
+        return True
+
+    desktop = Mock()
+    desktop.GetForegroundWindow.return_value = 24
+    desktop.GetWindow.return_value = None
+    desktop.GetClientRect.side_effect = client_rect
+    desktop.GetDpiForWindow.return_value = 96
+    desktop.SetThreadDpiAwarenessContext.return_value = None
+    desktop.PostMessageW.return_value = True
+    monkeypatch.setattr(wx_sender, "user32", desktop)
+    monkeypatch.setattr(wx_sender, "_PRIMED_HWNDS", set(), raising=False)
+    monkeypatch.setattr(wx_sender, "_fullscreen_busy", Mock(return_value=False), raising=False)
+    monkeypatch.setattr(wx_sender.time, "sleep", lambda _: None)
+    stamp = Mock()
+    monkeypatch.setattr(wx_sender, "_db_stamp", stamp)
+
+    def send():
+        return wx_sender.send_postmessage(tmp_path, 42, "AB", lambda: True)
+
+    return desktop, stamp, send
+
+
+POST_KEYS = [(0x0102, ord("A")), (0x0102, ord("B")), (0x0100, 13), (0x0101, 13)]
+POST_CLICK = [(0x0200, 0), (0x0201, 1), (0x0202, 0)]
+
+
+def posted_messages(desktop):
+    return [call.args[1:3] for call in desktop.PostMessageW.call_args_list]
+
+
+@pytest.mark.parametrize("refreshed", [True, False])
+def test_postmessage_fullscreen_skips_click_without_retry(postmessage_window, refreshed):
+    desktop, stamp, send = postmessage_window
+    wx_sender._fullscreen_busy.return_value = True
+    if refreshed:
+        stamp.side_effect = [[1], [2]]
+        assert send() is True
+        assert 42 in wx_sender._PRIMED_HWNDS
+    else:
+        stamp.return_value = [1]
+        with pytest.raises(wx_sender.SendFailure, match="全屏防抢屏"):
+            send()
+        assert 42 not in wx_sender._PRIMED_HWNDS
+    assert posted_messages(desktop) == POST_KEYS
+
+
+def test_postmessage_remembers_focus_until_stamp_stalls(postmessage_window):
+    desktop, stamp, send = postmessage_window
+    stamp.side_effect = [[1], [2], [2], [3]]
+    assert send() is True
+    assert 42 in wx_sender._PRIMED_HWNDS
+    assert send() is True
+    assert posted_messages(desktop) == POST_CLICK + POST_KEYS + POST_KEYS
+
+    desktop.PostMessageW.reset_mock()
+    stamp.side_effect = None
+    stamp.return_value = [3]
+    with pytest.raises(wx_sender.SendFailure, match="下次非全屏时自动重聚"):
+        send()
+    assert posted_messages(desktop) == POST_KEYS
+    assert 42 not in wx_sender._PRIMED_HWNDS
+
+    desktop.PostMessageW.reset_mock()
+    assert send() is True
+    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+
+
+@pytest.mark.parametrize("raises_on", [0x0201, 0x0101])
+def test_postmessage_sinks_window_when_it_rises(postmessage_window, raises_on):
+    desktop, stamp, send = postmessage_window
+    chain = {24: 9}
+    stamp.side_effect = [[1], [2]]
+
+    def post(_, message, value, coordinates):
+        if message == raises_on:
+            chain[9] = 42
+        return True
+
+    desktop.PostMessageW.side_effect = post
+    desktop.GetWindow.side_effect = lambda hwnd, direction: chain.get(hwnd)
+    desktop.SetWindowPos.side_effect = lambda *args: chain.pop(9) == 42
+
+    assert send() is True
+    desktop.SetWindowPos.assert_called_once()
+    hwnd, bottom, x, y, width, height, flags = desktop.SetWindowPos.call_args.args
+    assert (hwnd, bottom.value, x, y, width, height, flags) == (42, 1, 0, 0, 0, 0, 0x0413)
+    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
