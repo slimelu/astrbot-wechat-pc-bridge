@@ -39,7 +39,7 @@ class ClickableURLTests(unittest.TestCase):
         self.assertEqual(deliver(text), text)
 
     def test_redaction(self):
-        dirty = "https://fixture-user:fixture-value@example.org/@channel?token=fixture"
+        dirty = "https://fixture-user:fixture-value@example.org/@channel?pass_ticket=fixture"
         clean = "https://example.org/@channel"
         self.assertEqual(redact_links(dirty), clean)
         self.assertEqual(deliver(f"[{dirty}]({dirty})!"), f"{clean} !")
@@ -48,7 +48,7 @@ class ClickableURLTests(unittest.TestCase):
     def test_redaction_covers_malformed_query(self):
         url = "https://example.org/path"
         for value in ("(fixture", "fixture)tail"):
-            self.assertEqual(redact_links(f"{url}?token={value}"), url)
+            self.assertEqual(redact_links(f"{url}?pass_ticket={value}"), url)
 
     def test_adjacent_links_do_not_swallow_credentials(self):
         first = "https://example.org/path_"
@@ -57,7 +57,7 @@ class ClickableURLTests(unittest.TestCase):
 
     def test_onebot_mention_is_outside_url(self):
         chain = [
-            {"type": "text", "data": {"text": "https://example.org/path?token=fixture"}},
+            {"type": "text", "data": {"text": "https://example.org/path?pass_ticket=fixture"}},
             {"type": "at", "data": {"qq": "all"}},
             {"type": "text", "data": {"text": "后文"}},
         ]
@@ -121,3 +121,33 @@ def test_article_card_source_and_summary():
                f"</appmsg><appinfo><appname>{fallback}</appname></appinfo></msg>")
         text, *_ = reader.trigger("fixture", xml, None, base=49)
         assert text == f"[分享: {label}] {url} " + ("内容 " * 120)[:300].rstrip()
+
+def test_outbound_wechat_article_keeps_public_locators():
+    base = "https://mp.weixin.qq.com/s?__biz=example&mid=123&idx=1&sn=example&chksm=" + "ab" * 8
+    dirty = base + "&pass_ticket=fixture&uin=fixture&exportkey=fixture#private"
+    assert deliver(dirty) == base
+    assert redact_links(dirty, inbound=True) == base
+    assert deliver("https://other.weixin.qq.com/s?pass_ticket=fixture&sn=example") == "https://other.weixin.qq.com/s"
+
+
+def test_other_hosts_keep_query_locators_and_encoding():
+    url = "https://www.xiaohongshu.com/explore/example?xsec_token=example%3D&my_sig=sample&key=example&sn=xyz"
+    assert deliver(url) == url
+    assert redact_links(url, inbound=True) == url
+    assert redact_links(url + "&%70ass_ticket=fixture&exportkey=fixture") == url
+    assert redact_links(url.replace("https://", "https://fixture-user:fixture-value@")) == url
+
+
+def test_reader_shares_unrecognized_appmsg_only_with_title_and_http_url():
+    from wx_reader import Reader
+
+    reader = Reader.__new__(Reader)
+    reader.config = {"trigger_prefix": "", "bot_wxid": "fixture-bot"}
+    def card(title, url):
+        return f"<msg><appmsg><title>{title}</title><type>80</type><url>{url}</url></appmsg></msg>"
+
+    assert reader.trigger("fixture", card("Music", "https://example.org/music"), None, base=49) == (
+        "[\u5206\u4eab: Music] https://example.org/music", (), "")
+    for title, url in (("", "https://example.org/music"), ("Music", ""), ("Music", "https://"),
+                       ("Music", "file:///sample")):
+        assert reader.trigger("fixture", card(title, url), None, base=49) is None

@@ -12,7 +12,7 @@ def clean(text):
     text = re.sub(r'(?:(?:https?:)?//)[^\s<>"\]\)]+', lambda m: "[链接]" if len(m[0]) > 70
                   or re.search(r"(?:qpic|qlogo|weixin|wxapp|wechat)", m[0], re.I) else m[0], text)
     text = re.sub(r"(?i)(?<![A-Za-z0-9_])(?:wxid_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+@chatroom)(?![A-Za-z0-9_])", "[微信标识]", text)
-    text = re.sub(r"(?<![0-9])[0-9]{5,}(?![0-9])", "[数字标识]", text)
+    text = re.sub(r"(?<![0-9])[0-9]{7,}(?![0-9])", "[数字标识]", text)
     text = re.sub(r"(?i)(?:[A-Z]:[\\/]|file://)[^\r\n<>\"|]+", "[本机路径]", text)
     text = re.sub(r"(?i)(?:bearer\s+|(?:token|api[_ -]?key|password|密码|密钥)\s*[:=：]\s*)[^\s,;，；]+",
                   "[凭据]", text)
@@ -97,8 +97,7 @@ def summarize(row, names):
             filter(None, [app.findtext("title"), app.findtext("des")]))
     else:
         text = prefix.sub("", next(filter(None, payloads), ""))
-    text = clean(text)[:1000]
-    return (created, name or "群友", text) if text else None
+    return created, name or "群友", text
 
 
 def group_history(reader, group, hours, limit, keyword=None, *, now=None):
@@ -130,8 +129,14 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
                         if key in target:
                             continue
                         entry = summarize(row, names)
-                        if entry and (not match or needle in entry[2].casefold()):
-                            target[key] = (entry[0], row[1], shard, entry[1], entry[2])
+                        if entry is None:
+                            continue
+                        stamp, name, raw = entry
+                        matched = bool(needle and needle in raw.casefold())
+                        if match and not matched:
+                            continue
+                        if text := clean(raw)[:1000]:
+                            target[key] = (stamp, row[1], shard, name, text, matched)
 
     if needle:
         collect([(start, end, None)], 12_000, hits, match=True)
@@ -157,7 +162,7 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
         collect([(start, end, None)], limit * 5, found)
         chosen = sorted(found.values(), reverse=True)[:limit]
     lines = []
-    for stamp, _, _, name, body in sorted(chosen):
-        tag = "【命中】" if needle and needle in body.casefold() else ""
+    for stamp, _, _, name, body, matched in sorted(chosen):
+        tag = "【命中】" if matched else ""
         lines.append(f"{datetime.fromtimestamp(stamp):%m-%d %H:%M} {name}：{tag}{body}")
     return "\n".join(lines)[:10000] or "所选时间内暂无可读的群消息。"

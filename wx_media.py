@@ -36,7 +36,9 @@ MAX_VIDEO_COVER = 1024 * 1024
 MAX_EMOTICON_PNG = 1024 * 1024
 MAX_EMOTICON_CACHE = 256 * 1024 * 1024
 MAX_EMOTICON_FILES = 3000
-EMOTICON_HOSTS = {"mmbiz.qpic.cn", "vweixinf.tc.qq.com", "wxapp.tc.qq.com"}
+_FAKE_IP_EMOTICON_HOSTS = {"mmbiz.qpic.cn", "emoji.qpic.cn"}
+_EMOTICON_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+EMOTICON_HOSTS = _FAKE_IP_EMOTICON_HOSTS | {"vweixinf.tc.qq.com", "wxapp.tc.qq.com"}
 MAX_PIXELS = 25_000_000
 WXGF_UNAVAILABLE = object()
 DAT_V1 = b"\x07\x08V1\x08\x07"
@@ -305,10 +307,12 @@ def cached_emoticon_path(digest):
 class _EmoticonResolver(ThreadedResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
         results = await super().resolve(host, port, family)
+        allow_fake_ip = host.lower() in _FAKE_IP_EMOTICON_HOSTS
         public = []
         for item in results:
             address = ipaddress.ip_address(item["host"])
-            if address.is_global and not address.is_multicast:
+            if (address.is_global and not address.is_multicast
+                    or allow_fake_ip and address in _EMOTICON_FAKE_IP):
                 public.append(item)
         if not public:
             raise OSError("no public CDN address")

@@ -5,6 +5,7 @@ import logging
 import re
 import sqlite3
 import time
+from urllib.parse import urlsplit
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as MediaTimeout
 from io import BytesIO
@@ -119,18 +120,27 @@ def location_text(candidates):
 
 
 
-def share(app, title, kind, appinfo=None):
-    title = title.strip() or "未命名"
+def share(app, title, kind, appinfo=None, *, require_link=False):
+    title = title.strip()
+    if require_link and not title:
+        return None
+    title = title or "未命名"
     for field in ("url", "dataurl"):
         url = (app.findtext(field) or "").strip()
         if url.lower().startswith(("http://", "https://")):
+            if require_link:
+                try:
+                    if not urlsplit(url).hostname or any(char.isspace() for char in url):
+                        continue
+                except ValueError:
+                    continue
             source = (app.findtext("sourcedisplayname") or "").strip()
             if not source and appinfo is not None:
                 source = (appinfo.findtext("appname") or "").strip()
             label = f"{source}｜{title}" if source and source != title else title
             description = " ".join((app.findtext("des") or "").split())[:300]
             return f"[分享: {label}] {url} {description}".rstrip()
-    return f"[{'小程序' if kind in (33, 36) else '分享卡片'}：{title}]"
+    return None if require_link else f"[{'小程序' if kind in (33, 36) else '分享卡片'}：{title}]"
 
 
 def file_label(title):
@@ -924,3 +934,5 @@ class Reader:
             return (*result, None, finder[0]) if include_finder and finder else result
         if kind in (4, 5, 33, 36):
             return share(app, text, kind, parsed.node("appinfo")), mentions, ""
+        if fallback := share(app, text, kind, parsed.node("appinfo"), require_link=True):
+            return fallback, mentions, ""

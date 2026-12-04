@@ -3,6 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import logging
 import random
+import re
 import threading
 import time
 
@@ -11,6 +12,9 @@ import uiautomation as auto
 from comtypes import COMError
 from onebot_text import sanitize_outbound as sanitize_outbound
 from wx_windows import dpi_context, window_matches
+
+
+_CHAT_WINDOW_CLASS = re.compile(r"Qt\d+QWindowIcon")
 
 
 class RestartProcess(c.Structure):
@@ -372,7 +376,7 @@ def find_group_window(root, group, title, *, visible_only=False):
         holders, family = account_pids(root, full_scan=True)
         if selected := _scan_group_window(holders, family, group, title, visible_only):
             return selected
-    matches = _native_chat_windows(family, {title}, class_name="Qt51514QWindowIcon") if title else []
+    matches = _native_chat_windows(family, {title}, chat_class=True) if title else []
     if sum(visible for _, _, _, visible in matches) == 1:
         time.sleep(0.08)
         if selected := _scan_group_window(holders, family, group, title, visible_only):
@@ -397,7 +401,7 @@ def _scan_group_window(holders, family, group, title, visible_only):
             aid = window.AutomationId
             if window.ProcessId in holders and aid == "ChatSingleWindow" + group:
                 exact.append((hwnd, window))
-            elif (title and not aid and getattr(window, "ClassName", "") == "Qt51514QWindowIcon"
+            elif (title and not aid and _CHAT_WINDOW_CLASS.fullmatch(getattr(window, "ClassName", "") or "")
                   and window.Name == title):
                 titled.append((hwnd, window))
         except COMError:
@@ -419,7 +423,7 @@ def _scan_group_window(holders, family, group, title, visible_only):
     return hwnd, window, bool(exact)
 
 
-def _native_chat_windows(family, titles, *, hidden_only=False, class_name=None, strict=False):
+def _native_chat_windows(family, titles, *, hidden_only=False, chat_class=False, strict=False):
     handles = []
 
     @_ENUM_WINDOW
@@ -434,9 +438,10 @@ def _native_chat_windows(family, titles, *, hidden_only=False, class_name=None, 
         name = c.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
         user32.GetWindowTextW(hwnd, name, len(name))
         if name.value in titles:
-            if class_name:
+            if chat_class:
                 native_class = c.create_unicode_buffer(256)
-                if not user32.GetClassNameW(hwnd, native_class, len(native_class)) or native_class.value != class_name:
+                if (not user32.GetClassNameW(hwnd, native_class, len(native_class))
+                        or not _CHAT_WINDOW_CLASS.fullmatch(native_class.value)):
                     return True
             handles.append((hwnd, pid.value, name.value, visible))
         return True
@@ -455,7 +460,7 @@ def status_windows(root, titles, *, include_pids=False):
     holders, family = account_pids(root)
     matches = {}
     if holders and titles:
-        for _, _, title, visible in _native_chat_windows(family, titles, class_name="Qt51514QWindowIcon"):
+        for _, _, title, visible in _native_chat_windows(family, titles, chat_class=True):
             matches.setdefault(title, []).append(visible)
     return (bool(holders), matches, sorted(holders)) if include_pids else (bool(holders), matches)
 
@@ -474,7 +479,8 @@ def _matching_restorable_windows(holders, family, chat, title):
                 continue
             if window.AutomationId == "ChatSingleWindow" + chat:
                 exact.append((hwnd, pid))
-            elif len(windows) == 1 and not window.AutomationId and window.ClassName == "Qt51514QWindowIcon":
+            elif (len(windows) == 1 and not window.AutomationId
+                  and _CHAT_WINDOW_CLASS.fullmatch(window.ClassName or "")):
                 fallback.append((hwnd, pid))
         except (COMError, OSError):
             continue
@@ -535,7 +541,8 @@ def reopen_chat(root, chat, title, min_idle_sec, active):
 def check_restored(selected, restored, title):
     hwnd, window, exact = selected
     return (bool(title) and (hwnd, window.ProcessId) == restored and window.Name == title
-            and (exact or (not window.AutomationId and window.ClassName == "Qt51514QWindowIcon")))
+            and (exact or (not window.AutomationId
+                           and _CHAT_WINDOW_CLASS.fullmatch(window.ClassName or "") is not None)))
 
 
 def send_uia(root, group, title, text, active, *, restored=None):

@@ -20,7 +20,6 @@ _IPV6 = r"\[[0-9a-f:.]+\]"
 # case from a link followed by a closing parenthesis and a text mention.
 _USERINFO = r"""(?:[^\s:/?#@<>"'\x60()[\]（）【】「」《》，。！？、；＠]+:[^\s/?#@<>"'\x60[\]（）【】「」《》，。！？、；＠]*@)?"""
 _DESTINATION = rf"{_USERINFO}(?:{_LINK_CHAR}|\({_LINK_CHAR}*\)|{_IPV6})+"
-# Inspect the whole raw query for credentials, including malformed URLs.
 _URL_CHAR = r"""[^\s<>"'\x60（）【】「」《》，。！？、；]"""
 _URL = re.compile(rf"(?:{_HTTP}|www\.){_URL_CHAR}+", re.I)
 _HTTP_OR_AT = re.compile(rf"{_HTTP}{_DESTINATION}|@", re.I)
@@ -39,7 +38,7 @@ def _inbound_query(parsed):
     if (parsed.scheme != "https" or not host or parsed.netloc.lower() not in {host, host + ":443"}
             or len(parsed.query) > 8192):
         return ""
-    if host == "mp.weixin.qq.com" and parsed.path == "/s":
+    if host == "mp.weixin.qq.com" and parsed.path in {"/s", "/s/"}:
         formats = {"__biz": r"[A-Za-z0-9_+/=-]{1,256}", "mid": r"[0-9]{1,24}",
                    "idx": r"[0-9]{1,6}", "sn": r"[A-Za-z0-9_-]{1,128}"}
     elif host == "channels.weixin.qq.com" and parsed.path in {"/finder-preview/pages/feed", "/finder-preview/pages/feed/"}:
@@ -65,6 +64,19 @@ def _inbound_query(parsed):
     return urlencode(kept).replace(".", "%2E")
 
 
+def _without_wechat_tickets(fields):
+    parts = re.split(r"(&amp;|[&;])", fields, flags=re.I)
+    kept = []
+    for index in range(0, len(parts), 2):
+        key, sep, _ = parts[index].partition("=")
+        if sep and unquote_plus(key).strip().lower() in {"pass_ticket", "exportkey"}:
+            continue
+        if kept:
+            kept.append(parts[index - 1])
+        kept.append(parts[index])
+    return "".join(kept)
+
+
 def redact_links(text, *, inbound=False):
     def redact(match):
         original = match[0]
@@ -81,16 +93,16 @@ def redact_links(text, *, inbound=False):
                 "weixin.qq.com", "weixinbridge.com", "qpic.cn", "weixin.qq.com.cn",
                 "wechat.com", "wx.qq.com", "tc.qq.com", "wxapp.tc.qq.com",
             ))
-            fields = unquote_plus((parsed.query + "&" + parsed.fragment).replace("&amp;", "&"))
-            sensitive = re.search(r"(?:^|[?&;#])(?:[\w.-]*(?:sig(?:n(?:ature)?)?|token|secret|ticket|credential)|"
-                                  r"key|pass_ticket|auth|auth_key|authkey|sessionid|sn|uin|wxtoken)=", fields, re.I)
-            if not (private or sensitive or "@" in parsed.netloc):
+            if private:
+                query = _inbound_query(parsed) if inbound or host == "mp.weixin.qq.com" else ""
+                fragment = ""
+            else:
+                query = _without_wechat_tickets(parsed.query)
+                fragment = _without_wechat_tickets(parsed.fragment)
+            if not (private or query != parsed.query or fragment != parsed.fragment or "@" in parsed.netloc):
                 return match[0]
             safe = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1],
-                                   query="" if private or sensitive else parsed.query,
-                                   fragment="" if private or sensitive else parsed.fragment)
-            if inbound and private:
-                safe = safe._replace(query=_inbound_query(parsed))
+                                   query=query, fragment=fragment)
             return urlunsplit(safe).removeprefix(prefix) + suffix
         except ValueError:
             return "[链接]" + suffix

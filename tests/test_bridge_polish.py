@@ -264,7 +264,7 @@ def test_uia_window_retry_and_diagnostics(tmp_path, monkeypatch, caplog, visible
                 wx_sender.find_group_window(tmp_path, "fixture", "fixture-title")
             assert f"minimized={not visible} matched={matches}" in caplog.text
             assert "fixture-title" not in caplog.text
-    native.assert_called_once_with(family, {"fixture-title"}, class_name="Qt51514QWindowIcon")
+    native.assert_called_once_with(family, {"fixture-title"}, chat_class=True)
     if visible and matches == 1:
         pause.assert_called_once_with(0.08)
         assert get_window.call_count == 2
@@ -421,3 +421,54 @@ def test_postmessage_sensor_outage_remains_alertable(postmessage_window, monkeyp
         send()
     assert not isinstance(error.value, wx_sender.SendDeferred)
     desktop.PostMessageW.assert_not_called()
+
+def test_group_history_matches_raw_body_then_redacts(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import wx_history
+    from wx_crypto import reader_snapshot
+
+    group = "10000012@chatroom"
+    hidden = "1234567"
+    readable = "123456"
+    row = (1, 1, 60, "fixture-member", 1, f"Price {readable}, reference {hidden}", None)
+    reader = SimpleNamespace(config={"allowed_groups": [group]}, shards=lambda: ["test"],
+                             nicknames={}, cards={})
+    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: {"test": object()})
+    monkeypatch.setattr(wx_history, "group_table", lambda *_: nullcontext((object(), "test")))
+    monkeypatch.setattr(wx_history, "rows", lambda *args: [row])
+
+    output = wx_history.group_history(reader, group, 1, 6, hidden, now=60)
+    assert "\u3010\u547d\u4e2d\u3011" in output and readable in output
+    assert hidden not in output and "[\u6570\u5b57\u6807\u8bc6]" in output
+
+
+@pytest.mark.asyncio
+async def test_emoticon_fake_ip_only_for_fixed_qpic_hosts(monkeypatch):
+    from aiohttp.resolver import ThreadedResolver
+    from wx_media import _EmoticonResolver
+
+    async def fake_dns(*_):
+        return [{"host": address} for address in ("198.18.1.1", "127.0.0.1", "198.20.1.1", "224.0.0.1")]
+
+    monkeypatch.setattr(ThreadedResolver, "resolve", fake_dns)
+    resolver = _EmoticonResolver()
+    try:
+        allowed = await resolver.resolve("emoji.qpic.cn")
+        assert [record["host"] for record in allowed] == ["198.18.1.1", "198.20.1.1"]
+        for host in ("example.org", "emoji.qpic.cn.example.org", "unlisted.qpic.cn"):
+            assert await resolver.resolve(host) == [{"host": "198.20.1.1"}]
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.parametrize("cls,expected", [("Qt611QWindowIcon", True), ("Qt611QWindow", False),
+                                          ("QtQQWindowIcon", False), ("Qt611QWindowIconShadow", False)])
+def test_restored_window_class_accepts_only_qt_icon_variants(cls, expected):
+    from types import SimpleNamespace
+
+    window = SimpleNamespace(ProcessId=2, Name="fixture-title", AutomationId="", ClassName=cls)
+    assert wx_sender.check_restored((12, window, False), (12, 2), "fixture-title") is expected
+    assert not wx_sender.check_restored((12, window, False), (12, 3), "fixture-title")
+    assert not wx_sender.check_restored((12, window, False), (12, 2), "other-title")
