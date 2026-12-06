@@ -69,7 +69,7 @@ user32.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_i
 user32.SetWindowPos.restype = w.BOOL
 
 MISSING = "请打开目标会话的独立窗口"
-_PRIMED_HWNDS = set()
+_UNFOCUSED_HWNDS: set[int] = set()
 _ACCOUNT_PIDS_TTL = 45.0
 _account_pid_cache = {}
 _account_pid_lock = threading.Lock()
@@ -254,8 +254,11 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
     import wx_desktop
 
     wait_until = time.monotonic() + 3.2
+    need_click = hwnd in _UNFOCUSED_HWNDS
 
     def defer_input(reason):
+        logging.info("%s hwnd=%s fg=%s need_click=%s",
+                     reason, hwnd, user32.GetForegroundWindow(), need_click)
         monitor = wx_desktop._INPUT_MONITOR
         if monitor is None or not monitor.monitor_ready or not monitor.thread.is_alive():
             raise SendFailure("微信输入监测不可用")
@@ -277,7 +280,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
             time.sleep(min(0.05, remaining))
             waited = True
 
-    if wait_for_input() is None:
+    if not need_click and wait_for_input() is None:
         return False
     with dpi_context(user32):
         rect = w.RECT()
@@ -296,22 +299,30 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
         before = _db_stamp(root)
         if not active() or not target_valid():
             return False
+        if need_click:
+            break
         waited = wait_for_input(late=True)
         if waited is None:
             return False
         if not waited:
             break
-    fg = user32.GetForegroundWindow()
-    was_behind = bool(fg and fg != hwnd and not _window_above(hwnd, fg))
-    fullscreen = _fullscreen_busy()
-    need_click = not fullscreen and hwnd not in _PRIMED_HWNDS
     if need_click:
+        fullscreen = _fullscreen_busy()
+        idle = not fullscreen and wx_desktop._keyboard_idle(120.0)
+        fg = user32.GetForegroundWindow()
+        if not idle or fg == hwnd:
+            logging.info("后台输入框重聚已暂缓 hwnd=%s fg=%s need_click=%s fullscreen=%s idle=%s",
+                         hwnd, fg, need_click, fullscreen, idle)
+            raise SendDeferred("微信输入框重聚需电脑空闲且目标窗在后台", "input_busy")
         x = max(60, min(width - 60, width // 2 + random.randint(-20, 20)))
         y = max(40, min(height - 35, height - int((68 + random.randint(-5, 5)) * scale)))
         _post_click(hwnd, x, y)
-        if was_behind:
+        time.sleep(0.12)  # Let Qt process the queued click and raise the window.
+        if fg:
             _sink_below_foreground(hwnd, fg)
-        time.sleep(0.10)
+    else:
+        fg = user32.GetForegroundWindow()
+    sink_after_return = bool(fg and fg != hwnd and (need_click or not _window_above(hwnd, fg)))
     raw = clean.encode("utf-16-le")
     delay = min(0.020, 1.6 / len(clean))
     typing_deadline = time.monotonic() + 1.6
@@ -331,7 +342,8 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
             logging.warning("后台输入期间发送窗口已过期，已停止输入")
             return False
         if not 0xDC00 <= unit <= 0xDFFF and not _idle_for_post(hwnd):
-            raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed}")
+            raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed} "
+                              f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
         if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
             rollback_typed()
             raise SendFailure("WM_CHAR 投递失败")
@@ -347,23 +359,25 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
         logging.warning("后台输入后发送窗口已过期，已跳过回车")
         return False
     if not _idle_for_post(hwnd):
-        raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed}")
+        raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed} "
+                          f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
     if not user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001):
         rollback_typed()
         raise SendFailure("回车按下投递失败")
     if not target_valid() or not user32.PostMessageW(hwnd, 0x0101, 0x0D, c.c_int32(0xC01C0001).value):
         logging.warning("回车抬起投递返回异常")
-    if was_behind:
+    if sink_after_return:
         _sink_below_foreground(hwnd, fg)
     for _ in range(8):
         time.sleep(0.10)
         if _db_stamp(root) != before:
-            _PRIMED_HWNDS.add(hwnd)
+            _UNFOCUSED_HWNDS.discard(hwnd)
             return True
-    _PRIMED_HWNDS.discard(hwnd)
-    if not need_click and before:
-        raise SendFailure("全屏防抢屏已跳过点击，微信输入框未聚焦" if fullscreen
-                          else "微信输入框焦点已移开，下次非全屏时自动重聚")
+    if before:
+        if not need_click:
+            _UNFOCUSED_HWNDS.add(hwnd)
+        raise SendFailure("后台回车后 0.8s 内消息库未刷新 "
+                          f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
     logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
     return True
 

@@ -649,10 +649,10 @@ class UiaTests(unittest.TestCase):
             self.assertEqual(sender.find_group_window(TMP, GROUP, "")[0], 91)
             self.assertEqual(find.call_count, 3)
 
-    def test_postmessage_types_surrogate_pair_together_and_clicks_once(self):
+    def test_postmessage_types_surrogate_pair_together_without_clicking(self):
         import wx_sender
 
-        trace, clicks = [], []
+        trace = []
 
         def client_rect(_, rect):
             rect._obj.right, rect._obj.bottom = 500, 400
@@ -660,8 +660,6 @@ class UiaTests(unittest.TestCase):
 
         def post(_, message, value, coordinates):
             trace.append((message, value))
-            if message == 0x0201:
-                clicks.append((coordinates & 0xFFFF, coordinates >> 16))
             return True
 
         with (patch.object(wx_sender, "_idle_for_post", return_value=True),
@@ -684,9 +682,7 @@ class UiaTests(unittest.TestCase):
         self.assertTrue(0.18 <= trace[enter - 1][1] <= 0.40)
         self.assertEqual(trace.count((0x0100, 13)), 1)
         self.assertEqual(trace.count((0x0101, 13)), 1)
-        self.assertEqual(trace.count((0x0201, 1)), 1)
-        x, y = clicks[0]
-        self.assertTrue(230 <= x <= 270 and 327 <= y <= 337)
+        self.assertFalse(any(msg in (0x0200, 0x0201, 0x0202) for msg, _ in trace))
 
     def test_target_account_has_priority_and_draft_is_never_overwritten(self):
         from contextlib import nullcontext

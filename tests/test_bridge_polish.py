@@ -156,7 +156,7 @@ def postmessage_window(monkeypatch, tmp_path):
     desktop.SetThreadDpiAwarenessContext.return_value = None
     desktop.PostMessageW.return_value = True
     monkeypatch.setattr(wx_sender, "user32", desktop)
-    monkeypatch.setattr(wx_sender, "_PRIMED_HWNDS", set(), raising=False)
+    monkeypatch.setattr(wx_sender, "_UNFOCUSED_HWNDS", set())
     monkeypatch.setattr(wx_sender, "_fullscreen_busy", Mock(return_value=False), raising=False)
     monkeypatch.setattr(wx_sender.time, "sleep", lambda _: None)
     stamp = Mock()
@@ -233,13 +233,13 @@ def test_foreground_text_activity(postmessage_window, monkeypatch, tmp_path, act
     desktop.PostMessageW.side_effect = post
     if typed is None:
         assert send()
-        assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+        assert posted_messages(desktop) == POST_KEYS
         assert first_char[0] >= 103.0
         assert wx_desktop._typing_or_click_idle(3.0)
     else:
         with pytest.raises(wx_sender.SendFailure, match=f"typed={typed}"):
             send()
-        assert posted_messages(desktop) == POST_CLICK + POST_KEYS[:typed]
+        assert posted_messages(desktop) == POST_KEYS[:typed]
 
 
 @pytest.mark.parametrize("visible, matches, recovered", [(True, 1, True), (False, 1, False),
@@ -273,63 +273,86 @@ def test_uia_window_retry_and_diagnostics(tmp_path, monkeypatch, caplog, visible
         get_window.assert_called_once()
 
 
-@pytest.mark.parametrize("refreshed", [True, False])
-def test_postmessage_fullscreen_skips_click_without_retry(postmessage_window, refreshed):
+@pytest.mark.parametrize("fullscreen", [False, True])
+def test_postmessage_first_send_skips_click(postmessage_window, fullscreen):
     desktop, stamp, send = postmessage_window
-    wx_sender._fullscreen_busy.return_value = True
-    if refreshed:
-        stamp.side_effect = [[1], [2]]
-        assert send() is True
-        assert 42 in wx_sender._PRIMED_HWNDS
-    else:
-        stamp.return_value = [1]
-        with pytest.raises(wx_sender.SendFailure, match="全屏防抢屏"):
-            send()
-        assert 42 not in wx_sender._PRIMED_HWNDS
-    assert posted_messages(desktop) == POST_KEYS
-
-
-def test_postmessage_remembers_focus_until_stamp_stalls(postmessage_window):
-    desktop, stamp, send = postmessage_window
-    stamp.side_effect = [[1], [2], [2], [3]]
-    assert send() is True
-    assert 42 in wx_sender._PRIMED_HWNDS
-    assert send() is True
-    assert posted_messages(desktop) == POST_CLICK + POST_KEYS + POST_KEYS
-
-    desktop.PostMessageW.reset_mock()
-    stamp.side_effect = None
-    stamp.return_value = [3]
-    with pytest.raises(wx_sender.SendFailure, match="下次非全屏时自动重聚"):
-        send()
-    assert posted_messages(desktop) == POST_KEYS
-    assert 42 not in wx_sender._PRIMED_HWNDS
-
-    desktop.PostMessageW.reset_mock()
-    assert send() is True
-    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
-
-
-@pytest.mark.parametrize("raises_on", [0x0201, 0x0101])
-def test_postmessage_sinks_window_when_it_rises(postmessage_window, raises_on):
-    desktop, stamp, send = postmessage_window
-    chain = {24: 9}
+    wx_sender._fullscreen_busy.return_value = fullscreen
     stamp.side_effect = [[1], [2]]
 
+    assert send() is True
+    assert posted_messages(desktop) == POST_KEYS
+
+
+@pytest.mark.parametrize("idle_seconds, fullscreen, foreground", [
+    (119.99, False, 24), (120.0, True, 24), (120.0, False, 42),
+])
+def test_postmessage_focus_recovery_defers_when_unsafe(
+        postmessage_window, monkeypatch, idle_seconds, fullscreen, foreground):
+    import wx_desktop
+
+    desktop, stamp, send = postmessage_window
+    stamp.return_value = [1]
+    with pytest.raises(wx_sender.SendFailure) as failure:
+        send()
+    assert not isinstance(failure.value, wx_sender.SendDeferred)
+    assert stamp.call_count == 9
+    assert posted_messages(desktop) == POST_KEYS
+
+    desktop.PostMessageW.reset_mock()
+    desktop.GetForegroundWindow.return_value = foreground
+    wx_sender._fullscreen_busy.return_value = fullscreen
+    monkeypatch.setattr(wx_desktop, "_keyboard_idle", lambda minimum: idle_seconds >= minimum)
+    with pytest.raises(wx_sender.SendDeferred) as deferred:
+        send()
+    assert deferred.value.code == "input_busy"
+    desktop.PostMessageW.assert_not_called()
+
+
+def test_postmessage_focus_recovery_waits_for_raise_before_sinking(postmessage_window, monkeypatch):
+    import wx_desktop
+
+    desktop, stamp, send = postmessage_window
+    stamp.return_value = [1]
+    with pytest.raises(wx_sender.SendFailure):
+        send()
+
+    desktop.PostMessageW.reset_mock()
+    stamp.side_effect = [[1], [2], [2], [3]]
+    monkeypatch.setattr(wx_desktop, "_keyboard_idle", lambda minimum: 120.0 >= minimum)
+    events = []
+    chain = {24: 9}
+
     def post(_, message, value, coordinates):
-        if message == raises_on:
+        if message == 0x0201:
+            events.append("click")
+        if message == 0x0101 and value == 13:
+            events.append("return")
             chain[9] = 42
         return True
 
+    def sleep(seconds):
+        if seconds == 0.12:
+            events.append("settle")
+            chain[9] = 42
+
+    def sink(*args):
+        events.append("sink")
+        return chain.pop(9) == 42
+
     desktop.PostMessageW.side_effect = post
     desktop.GetWindow.side_effect = lambda hwnd, direction: chain.get(hwnd)
-    desktop.SetWindowPos.side_effect = lambda *args: chain.pop(9) == 42
+    desktop.SetWindowPos.side_effect = sink
+    monkeypatch.setattr(wx_sender.time, "sleep", sleep)
 
     assert send() is True
-    desktop.SetWindowPos.assert_called_once()
+    assert events == ["click", "settle", "sink", "return", "sink"]
+    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
     hwnd, bottom, x, y, width, height, flags = desktop.SetWindowPos.call_args.args
     assert (hwnd, bottom.value, x, y, width, height, flags) == (42, 1, 0, 0, 0, 0, 0x0413)
-    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+
+    desktop.PostMessageW.reset_mock()
+    assert send() is True
+    assert posted_messages(desktop) == POST_KEYS
 
 
 def test_postmessage_waits_if_activity_starts_during_preparation(postmessage_window, monkeypatch):
@@ -348,7 +371,7 @@ def test_postmessage_waits_if_activity_starts_during_preparation(postmessage_win
 
     assert send()
     assert first_post[0] >= 100.2
-    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+    assert posted_messages(desktop) == POST_KEYS
 
 
 def test_postmessage_does_not_wait_out_recent_editing(postmessage_window, monkeypatch):
