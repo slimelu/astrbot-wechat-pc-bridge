@@ -162,8 +162,8 @@ def postmessage_window(monkeypatch, tmp_path):
     stamp = Mock()
     monkeypatch.setattr(wx_sender, "_db_stamp", stamp)
 
-    def send():
-        return wx_sender.send_postmessage(tmp_path, 42, "AB", lambda: True)
+    def send(**kwargs):
+        return wx_sender.send_postmessage(tmp_path, 42, "AB", lambda: True, **kwargs)
 
     return desktop, stamp, send
 
@@ -283,11 +283,35 @@ def test_postmessage_first_send_skips_click(postmessage_window, fullscreen):
     assert posted_messages(desktop) == POST_KEYS
 
 
-@pytest.mark.parametrize("idle_seconds, fullscreen, foreground", [
-    (119.99, False, 24), (120.0, True, 24), (120.0, False, 42),
+@pytest.fixture
+def refocus_clock(postmessage_window, monkeypatch, tmp_path):
+    import wx_desktop
+
+    desktop, _, _ = postmessage_window
+    now = [100.0]
+    monkeypatch.setattr(wx_sender.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wx_sender.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(wx_desktop, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wx_desktop, "DATA", tmp_path)
+    monkeypatch.setattr(wx_desktop, "user32", desktop)
+    monitor = wx_desktop._InputMonitor()
+    monitor.monitor_ready = True
+    monitor.last_action_mono = 96.0
+    monkeypatch.setattr(monitor.thread, "is_alive", lambda: True)
+    monkeypatch.setattr(monitor, "_publish", lambda: None)
+    monkeypatch.setattr(wx_desktop, "_INPUT_MONITOR", monitor)
+    desktop.GetAsyncKeyState.return_value = 0
+    desktop.GetWindowThreadProcessId.return_value = 8
+    desktop.GetGUIThreadInfo.return_value = True
+    return now, monitor
+
+
+@pytest.mark.parametrize("activity", [
+    "fullscreen", "foreground", "recent_key", "recent_click", "left_held", "right_held",
+    "move_size", "popup_menu", "mouse_capture",
 ])
 def test_postmessage_focus_recovery_defers_when_unsafe(
-        postmessage_window, monkeypatch, idle_seconds, fullscreen, foreground):
+        postmessage_window, monkeypatch, refocus_clock, activity):
     import wx_desktop
 
     desktop, stamp, send = postmessage_window
@@ -299,16 +323,103 @@ def test_postmessage_focus_recovery_defers_when_unsafe(
     assert posted_messages(desktop) == POST_KEYS
 
     desktop.PostMessageW.reset_mock()
-    desktop.GetForegroundWindow.return_value = foreground
-    wx_sender._fullscreen_busy.return_value = fullscreen
-    monkeypatch.setattr(wx_desktop, "_keyboard_idle", lambda minimum: idle_seconds >= minimum)
+    now, monitor = refocus_clock
+    started = now[0]
+    desktop.GetForegroundWindow.return_value = 42 if activity == "foreground" else 24
+    wx_sender._fullscreen_busy.return_value = activity == "fullscreen"
+
+    def sleep(seconds):
+        now[0] += seconds
+        if activity == "recent_key":
+            record_action(wx_desktop.RIM_TYPEKEYBOARD, wx_desktop.RAWKEYBOARD(VKey=0x41))
+        elif activity == "recent_click":
+            mouse = wx_desktop.RAWMOUSE()
+            mouse.usButtonFlags = 1
+            record_action(wx_desktop.RIM_TYPEMOUSE, mouse)
+
+    def record_action(kind, payload):
+        header = wx_desktop.RAWINPUTHEADER(dwType=kind, hDevice=1,
+                                           dwSize=wx_desktop.c.sizeof(wx_desktop.RAWINPUTHEADER)
+                                           + wx_desktop.c.sizeof(payload))
+        monitor._raw_packet(bytes(header) + bytes(payload), sniffing=False)
+
+    def gui_info(_, info):
+        info._obj.flags = {"move_size": 0x02, "popup_menu": 0x10}.get(activity, 0)
+        if activity == "mouse_capture":
+            info._obj.capture = 24
+        return True
+
+    if activity in {"recent_key", "recent_click"}:
+        monitor.last_action_mono = started - 2.0
+    held_button = {"left_held": 1, "right_held": 2}.get(activity)
+    desktop.GetAsyncKeyState.side_effect = lambda vk: 0x8000 if vk == held_button else 0
+    desktop.GetGUIThreadInfo.side_effect = gui_info
+    monkeypatch.setattr(wx_sender.time, "sleep", sleep)
     with pytest.raises(wx_sender.SendDeferred) as deferred:
         send()
+    assert deferred.value.code == "input_busy"
+    assert now[0] - started == pytest.approx(0.0 if activity == "fullscreen" else 3.2)
+    assert 42 in wx_sender._UNFOCUSED_HWNDS
+    desktop.PostMessageW.assert_not_called()
+
+
+def test_postmessage_focus_recovery_respects_deadline_after_preparation(postmessage_window, refocus_clock):
+    desktop, stamp, send = postmessage_window
+    now, _ = refocus_clock
+    wx_sender._UNFOCUSED_HWNDS.add(42)
+    stamp.return_value = [1]
+
+    def prepare():
+        now[0] += 3.3
+        return True
+
+    with pytest.raises(wx_sender.SendDeferred) as deferred:
+        send(target_ready=prepare)
+
     assert deferred.value.code == "input_busy"
     desktop.PostMessageW.assert_not_called()
 
 
-def test_postmessage_focus_recovery_waits_for_raise_before_sinking(postmessage_window, monkeypatch):
+def test_postmessage_focus_recovery_waits_for_quiet(postmessage_window, refocus_clock):
+    desktop, stamp, send = postmessage_window
+    now, monitor = refocus_clock
+    wx_sender._UNFOCUSED_HWNDS.add(42)
+    stamp.side_effect = [[1], [2]]
+    monitor.last_action_mono = 97.2
+    clicked_at = []
+
+    def post(_, message, value, coordinates):
+        if message == 0x0201:
+            clicked_at.append(now[0])
+        return True
+
+    desktop.PostMessageW.side_effect = post
+    assert send() is True
+    assert len(clicked_at) == 1
+    assert 100.2 <= clicked_at[0] <= 100.25
+    assert posted_messages(desktop) == POST_CLICK + POST_KEYS
+
+
+def test_postmessage_focus_recovery_stops_if_target_becomes_foreground(postmessage_window, refocus_clock):
+    desktop, _, send = postmessage_window
+    wx_sender._UNFOCUSED_HWNDS.add(42)
+
+    def post(_, message, value, coordinates):
+        if message == 0x0202:
+            desktop.GetForegroundWindow.return_value = 42
+        return True
+
+    desktop.PostMessageW.side_effect = post
+    with pytest.raises(wx_sender.SendDeferred) as deferred:
+        send()
+
+    assert deferred.value.code == "input_busy"
+    assert posted_messages(desktop) == POST_CLICK
+    assert 42 in wx_sender._UNFOCUSED_HWNDS
+
+
+def test_postmessage_focus_recovery_sinks_each_raise_during_mouse_motion(
+        postmessage_window, monkeypatch, refocus_clock):
     import wx_desktop
 
     desktop, stamp, send = postmessage_window
@@ -318,37 +429,62 @@ def test_postmessage_focus_recovery_waits_for_raise_before_sinking(postmessage_w
 
     desktop.PostMessageW.reset_mock()
     stamp.side_effect = [[1], [2], [2], [3]]
-    monkeypatch.setattr(wx_desktop, "_keyboard_idle", lambda minimum: 120.0 >= minimum)
+    now, monitor = refocus_clock
+    started = now[0]
+    position = [0]
+    raise_at = iter([0.012, 0.112])
+    next_raise = next(raise_at)
     events = []
     chain = {24: 9}
 
+    def cursor(point):
+        point._obj.x = position[0]
+        return True
+
     def post(_, message, value, coordinates):
         if message == 0x0201:
-            events.append("click")
+            events.append(("click", now[0] - started))
+        if message == 0x0102 and value == ord("A"):
+            events.append(("type", now[0] - started))
         if message == 0x0101 and value == 13:
-            events.append("return")
+            events.append(("return", now[0] - started))
             chain[9] = 42
         return True
 
     def sleep(seconds):
-        if seconds == 0.12:
-            events.append("settle")
+        nonlocal next_raise
+        now[0] += seconds
+        position[0] += 3
+        monitor._poll_cursor()
+        if next_raise is not None and now[0] - started >= next_raise:
+            events.append(("raise", next_raise))
             chain[9] = 42
+            next_raise = next(raise_at, None)
 
     def sink(*args):
-        events.append("sink")
+        events.append(("sink", now[0] - started))
         return chain.pop(9) == 42
 
     desktop.PostMessageW.side_effect = post
+    desktop.GetCursorPos.side_effect = cursor
+    monitor._poll_cursor()
+    position[0] += 3
+    assert not wx_desktop._keyboard_idle(3.0)
+    monitor.last_action_mono = started - 3.1
     desktop.GetWindow.side_effect = lambda hwnd, direction: chain.get(hwnd)
     desktop.SetWindowPos.side_effect = sink
     monkeypatch.setattr(wx_sender.time, "sleep", sleep)
 
     assert send() is True
-    assert events == ["click", "settle", "sink", "return", "sink"]
+    assert [event for event, _ in events] == ["click", "raise", "sink", "raise", "sink", "type", "return", "sink"]
+    for raised, sunk in [(events[1][1], events[2][1]), (events[3][1], events[4][1])]:
+        assert 0 <= sunk - raised <= 0.005
+    assert events[5][1] == pytest.approx(0.12)
+    assert 42 not in wx_sender._UNFOCUSED_HWNDS
     assert posted_messages(desktop) == POST_CLICK + POST_KEYS
-    hwnd, bottom, x, y, width, height, flags = desktop.SetWindowPos.call_args.args
-    assert (hwnd, bottom.value, x, y, width, height, flags) == (42, 1, 0, 0, 0, 0, 0x0413)
+    for call in desktop.SetWindowPos.call_args_list:
+        hwnd, bottom, x, y, width, height, flags = call.args
+        assert (hwnd, bottom.value, x, y, width, height, flags) == (42, 1, 0, 0, 0, 0, 0x4413)
 
     desktop.PostMessageW.reset_mock()
     assert send() is True
