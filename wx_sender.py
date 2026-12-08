@@ -47,6 +47,8 @@ class _GuiThreadInfo(c.Structure):
 
 
 user32 = c.WinDLL("user32", use_last_error=True)
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = w.HWND
 user32.IsIconic.argtypes = user32.IsWindowVisible.argtypes = [w.HWND]
 user32.IsIconic.restype = user32.IsWindowVisible.restype = w.BOOL
 user32.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
@@ -69,7 +71,9 @@ user32.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_i
 user32.SetWindowPos.restype = w.BOOL
 
 MISSING = "请打开目标会话的独立窗口"
-_UNFOCUSED_HWNDS: set[int] = set()
+_FOCUSED_HWNDS: dict[int, tuple | int | None] = {}
+_focus_lock = threading.Lock()
+_focus_attempts: dict[int, dict[threading.Event, tuple | int | None]] = {}
 _ACCOUNT_PIDS_TTL = 45.0
 _account_pid_cache = {}
 _account_pid_lock = threading.Lock()
@@ -194,11 +198,33 @@ def _gui_thread_info(hwnd):
     return None
 
 
+def _observe_foreground_locked():
+    import wx_desktop
+
+    fg = user32.GetForegroundWindow()
+    attempts = _focus_attempts.get(fg)
+    if fg in _FOCUSED_HWNDS or attempts:
+        stamp = wx_desktop.human_input_stamp()
+        if _FOCUSED_HWNDS.get(fg, stamp) != stamp:
+            _FOCUSED_HWNDS.pop(fg, None)
+        for touched, started in (attempts or {}).items():
+            if stamp != started:
+                touched.set()
+    return fg
+
+
+def observe_foreground():
+    with _focus_lock:
+        return _observe_foreground_locked()
+
+
 def _idle_for_post(hwnd):
-    if user32.GetForegroundWindow() != hwnd:
+    if observe_foreground() != hwnd:
         return True
     import wx_desktop
 
+    if wx_desktop._desktop_locked(confirmed=True):
+        return wx_desktop._typing_or_click_idle(3.0, locked=True)
     if not wx_desktop._typing_or_click_idle(3.0):
         return False
     info = _gui_thread_info(hwnd)
@@ -215,6 +241,8 @@ def _db_stamp(root):
         return []
     stamps = []
     for p in sorted(msg_dir.glob("message_*.db*")):
+        if not re.fullmatch(r"message_\d+\.db(?:-wal)?", p.name):
+            continue
         try:
             stat = p.stat()
             stamps.append((p.name, stat.st_mtime_ns, stat.st_size))
@@ -230,13 +258,14 @@ def _post_click(hwnd, x, y):
             raise SendFailure("PostMessageW 点击失败")
 
 
-def _fullscreen_busy():
-    if hasattr(user32.PostMessageW, "_mock_name"):
-        return False
+def _fullscreen_busy(target=None):
     import wx_desktop
 
     try:
-        return bool(wx_desktop._notification_blocked() or wx_desktop._foreground_blocked(None))
+        blocked = wx_desktop._notification_blocked()
+        if blocked == "screen_locked":  # QUNS_NOT_PRESENT also covers screen savers and display sleep.
+            return False
+        return bool(blocked or wx_desktop._foreground_blocked(target))
     except OSError:
         return True
 
@@ -263,8 +292,26 @@ def _sink_below_foreground(hwnd, fg, *, asynchronous=False):
 def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, target_ready=lambda: True):
     import wx_desktop
 
+    touched = threading.Event()
+    with _focus_lock:
+        _focus_attempts.setdefault(hwnd, {})[touched] = wx_desktop.human_input_stamp()
+        _observe_foreground_locked()
+        need_click = hwnd not in _FOCUSED_HWNDS
+        _FOCUSED_HWNDS.pop(hwnd, None)
+    try:
+        return _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need_click, touched)
+    finally:
+        with _focus_lock:
+            attempts = _focus_attempts[hwnd]
+            del attempts[touched]
+            if not attempts:
+                del _focus_attempts[hwnd]
+
+
+def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need_click, touched):
+    import wx_desktop
+
     wait_until = time.monotonic() + 3.2
-    need_click = hwnd in _UNFOCUSED_HWNDS
 
     def defer_input(reason):
         logging.info("%s hwnd=%s fg=%s need_click=%s",
@@ -295,23 +342,30 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
                      reason, hwnd, user32.GetForegroundWindow())
         raise SendDeferred(reason, "input_busy")
 
-    def can_refocus():
-        if _fullscreen_busy():
+    def can_refocus() -> int | None:
+        fg = observe_foreground()
+        busy = bool(fg and _fullscreen_busy(hwnd))
+        if observe_foreground() != fg:
+            return None
+        if busy:
             defer_refocus("全屏或免打扰中，暂缓后台输入框重聚")
-        fg = user32.GetForegroundWindow()
-        if not fg or fg == hwnd or not wx_desktop._typing_or_click_idle(3.0):
-            return False
+        if wx_desktop._desktop_locked(confirmed=True):
+            if wx_desktop._typing_or_click_idle(3.0, locked=True) and observe_foreground() == fg:
+                return fg
+            return None
+        if not fg or not wx_desktop._typing_or_click_idle(3.0):
+            return None
+        if fg == hwnd and not wx_desktop._keyboard_idle(3.0):
+            return None
         info = _gui_thread_info(fg)
         # GUI_INMOVESIZE and all three menu modes.
         if info is None or info.flags & 0x1E or info.capture:
-            return False
+            return None
         if any(user32.GetAsyncKeyState(key) & 0x8000
                for key in (1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5B, 0x5C)):
-            return False
-        return user32.GetForegroundWindow() == fg
+            return None
+        return fg if observe_foreground() == fg else None
 
-    if need_click and _fullscreen_busy():
-        defer_refocus("全屏或免打扰中，暂缓后台输入框重聚")
     if not need_click and wait_for_input() is None:
         return False
     with dpi_context(user32):
@@ -329,7 +383,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
         x = max(60, min(width - 60, width // 2 + random.randint(-20, 20)))
         y = max(40, min(height - 35, height - int((68 + random.randint(-5, 5)) * scale)))
     while True:
-        if not need_click or can_refocus():
+        if not need_click or can_refocus() is not None:
             if not target_ready():
                 return False
             before = _db_stamp(root)
@@ -342,37 +396,55 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
                 if not waited:
                     break
                 continue
-            if can_refocus() and time.monotonic() <= wait_until:
+            prev_fg = can_refocus()
+            if prev_fg is not None and time.monotonic() <= wait_until:
                 break
         if not active() or not target_valid():
             return False
         remaining = wait_until - time.monotonic()
         if remaining <= 0:
-            defer_refocus("键鼠正在操作或目标窗在前台，暂缓后台输入框重聚")
+            defer_refocus("键鼠正在操作或窗口状态不允许后台输入框重聚")
         time.sleep(min(0.05, remaining))
     if need_click:
+        if not active():
+            return False
+        with _focus_lock:
+            click_stamp = wx_desktop.human_input_stamp()
+            can_click = _observe_foreground_locked() == prev_fg and not touched.is_set()
+            if can_click:
+                # Input elsewhere during the idle wait predates the actual refocus.
+                _focus_attempts[hwnd][touched] = click_stamp
+        if not can_click:
+            defer_refocus("键鼠正忙或菜单打开，暂缓后台发送")
         _post_click(hwnd, x, y)
         settle_until = time.monotonic() + 0.12
         while True:
-            fg = user32.GetForegroundWindow()
-            if fg and fg != hwnd:
-                _sink_below_foreground(hwnd, fg, asynchronous=True)
+            observe_foreground()
+            if touched.is_set():
+                break
+            if prev_fg and prev_fg != hwnd:
+                _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
             remaining = settle_until - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(0.005, remaining))
-    fg = user32.GetForegroundWindow()
-    if need_click and fg == hwnd:
-        defer_refocus("目标窗已进入前台，暂缓后台发送")
+    fg = observe_foreground()
+    if need_click and (not _idle_for_post(hwnd) or touched.is_set()):
+        defer_refocus("键鼠正忙或菜单打开，暂缓后台发送")
+    if not need_click and touched.is_set():
+        defer_input("目标窗已进入前台，暂缓后台发送")
     sink_after_return = not need_click and bool(fg and fg != hwnd and not _window_above(hwnd, fg))
     raw = clean.encode("utf-16-le")
     delay = min(0.020, 1.6 / len(clean))
     typing_deadline = time.monotonic() + 1.6
     typed = 0
 
+    def input_still_safe():
+        return _idle_for_post(hwnd) and not (need_click and touched.is_set())
+
     def rollback_typed():
         for _ in range(typed):
-            if not target_valid() or not _idle_for_post(hwnd):
+            if not target_valid() or not input_still_safe():
                 return
             user32.PostMessageW(hwnd, 0x0100, 0x08, 0x000E0001)
             user32.PostMessageW(hwnd, 0x0101, 0x08, c.c_int32(0xC00E0001).value)
@@ -383,7 +455,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
             rollback_typed()
             logging.warning("后台输入期间发送窗口已过期，已停止输入")
             return False
-        if not 0xDC00 <= unit <= 0xDFFF and not _idle_for_post(hwnd):
+        if not 0xDC00 <= unit <= 0xDFFF and not input_still_safe():
             raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed} "
                               f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
         if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
@@ -400,7 +472,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
         rollback_typed()
         logging.warning("后台输入后发送窗口已过期，已跳过回车")
         return False
-    if not _idle_for_post(hwnd):
+    if not input_still_safe():
         raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed} "
                           f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
     if not user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001):
@@ -409,19 +481,23 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
     if not target_valid() or not user32.PostMessageW(hwnd, 0x0101, 0x0D, c.c_int32(0xC01C0001).value):
         logging.warning("回车抬起投递返回异常")
     if need_click:
-        fg = user32.GetForegroundWindow()
-        if fg and fg != hwnd:
-            _sink_below_foreground(hwnd, fg, asynchronous=True)
+        observe_foreground()
+        if prev_fg and prev_fg != hwnd and not touched.is_set():
+            _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
     elif sink_after_return:
         _sink_below_foreground(hwnd, fg)
     for _ in range(8):
         time.sleep(0.10)
         if _db_stamp(root) != before:
-            _UNFOCUSED_HWNDS.discard(hwnd)
+            valid = target_valid()
+            with _focus_lock:
+                confirmed_fg = _observe_foreground_locked()
+                if valid and not touched.is_set():
+                    _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched]
+            if need_click and valid and confirmed_fg == hwnd and prev_fg and prev_fg != hwnd and not touched.is_set():
+                _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
             return True
     if before:
-        if not need_click:
-            _UNFOCUSED_HWNDS.add(hwnd)
         raise SendFailure("后台回车后 0.8s 内消息库未刷新 "
                           f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
     logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")

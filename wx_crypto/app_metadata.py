@@ -47,7 +47,7 @@ def finder_url(value):
 
 
 def finder_details(feed):
-    media = feed.findall("mediaList/media")[:12]
+    media = (feed.findall("mediaList/media") + feed.findall("media"))[:12]
     media_type = xml_int(feed, "mediaType") or next((kind for item in media
                                                     if (kind := xml_int(item, "mediaType"))), 0)
     duration = next((duration for item in [feed, *media] for field in ("videoPlayDuration", "duration")

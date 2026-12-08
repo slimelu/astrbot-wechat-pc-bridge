@@ -14,6 +14,8 @@ from zipfile import ZipFile
 
 
 SUFFIXES = set(".txt .md .csv .tsv .json .yaml .yml .log .ini .py .js .ts .html .xml .pdf .docx .xlsx".split())
+OWNER_DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".xlsx", ".xls", ".txt", ".md", ".csv", ".pptx"})
+SUFFIXES.update(OWNER_DOCUMENT_SUFFIXES)
 MAX_BYTES = 20 * 1024**2
 MAX_CHARS = 10_000
 NOT_DOWNLOADED = "微信本地暂未落盘该附件"
@@ -119,6 +121,8 @@ def _office_text(suffix, raw):
 
 def extract_text(title, raw):
     suffix = Path(title).suffix.lower()
+    if suffix in {".xls", ".pptx"}:
+        return "请通过文档阅读工具读取该附件。"
     if suffix == ".pdf":
         from pypdf import PdfReader
 

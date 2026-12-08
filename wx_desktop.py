@@ -15,7 +15,10 @@ from wx_files import atomic_write
 from comtypes import COMMETHOD, GUID, HRESULT, IUnknown, COMError, CoCreateInstance, CoInitializeEx, CoUninitialize
 
 from runtime import DATA
-from wx_sender import WindowMissing, auto, check_restored, find_group_window, controls, _post_click, _db_stamp
+from wx_sender import (
+    WindowMissing, auto, check_restored, find_group_window, controls,
+    _post_click, _db_stamp, observe_foreground,
+)
 from wx_windows import dpi_context, window_matches
 
 IMAGE_GATE_REASONS = frozenset("""
@@ -163,6 +166,7 @@ class Input(c.Structure):
 
 user32 = c.WinDLL("user32", use_last_error=True)
 kernel = c.WinDLL("kernel32", use_last_error=True)
+wts = c.WinDLL("wtsapi32", use_last_error=True)
 power = c.WinDLL("powrprof")
 try:
     xinput = c.WinDLL("xinput1_4")
@@ -176,6 +180,10 @@ def _signature(dll, name, result, *args):
 
 
 _signature(kernel, "GetCurrentThreadId", w.DWORD)
+_signature(kernel, "GetTickCount", w.DWORD)
+_signature(wts, "WTSQuerySessionInformationW", w.BOOL, w.HANDLE, w.DWORD, c.c_int,
+           c.POINTER(c.c_void_p), c.POINTER(w.DWORD))
+_signature(wts, "WTSFreeMemory", None, c.c_void_p)
 _signature(kernel, "GlobalAlloc", w.HGLOBAL, w.UINT, c.c_size_t)
 _signature(kernel, "GlobalFree", w.HGLOBAL, w.HGLOBAL)
 _signature(kernel, "GlobalLock", c.c_void_p, w.HGLOBAL)
@@ -313,6 +321,7 @@ class _InputMonitor:
         point = w.POINT()
         if not user32.GetCursorPos(c.byref(point)):
             self.anchor = None
+            observe_foreground()
             return False
         position = (point.x, point.y)
         moved = False
@@ -328,6 +337,7 @@ class _InputMonitor:
             self.last_action_mono = monotonic()
         if moved or pressed:
             self._mark_human()
+        observe_foreground()
         return True
 
     def _report_changed(self, kind, device, report, baseline=None):
@@ -367,6 +377,7 @@ class _InputMonitor:
         if human:
             self.last_action_mono = monotonic()
             self._mark_human()
+            observe_foreground()
         if sniffing:
             category = {RIM_TYPEMOUSE: "mouse", RIM_TYPEKEYBOARD: "keyboard", RIM_TYPEHID: "hid"}.get(kind, "other")
             counts = self.sources.setdefault(category, {"zero_noop": 0, "real_input": 0})
@@ -480,6 +491,17 @@ def stop_input_monitor():
             _INPUT_MONITOR = None
 
 
+def human_input_stamp():
+    monitor = _INPUT_MONITOR
+    if monitor is not None and monitor.monitor_ready and monitor.thread.is_alive():
+        return monitor.last_human_mono, monitor.last_action_mono
+    try:
+        tick, valid = _raw_input_tick()
+        return tick if valid else None
+    except OSError:
+        return None
+
+
 def _keyboard_idle(min_idle_sec):
     monitor = _INPUT_MONITOR
     if monitor is not None and not monitor.thread.is_alive():
@@ -490,7 +512,14 @@ def _keyboard_idle(min_idle_sec):
     return monotonic() - monitor.last_human_mono >= min_idle_sec
 
 
-def _typing_or_click_idle(min_idle_sec):
+def _typing_or_click_idle(min_idle_sec, *, locked=False):
+    if locked:
+        # The cursor monitor may be stale or lose access on the lock screen.
+        try:
+            tick, valid = _raw_input_tick()
+            return valid and (kernel.GetTickCount() - tick) % (1 << 32) >= min_idle_sec * 1000
+        except OSError:
+            return False
     monitor = _INPUT_MONITOR
     if monitor is None or not monitor.monitor_ready or not monitor.thread.is_alive():
         return _keyboard_idle(min_idle_sec)
@@ -562,7 +591,24 @@ def _notification_blocked():
     return {1: "screen_locked", 2: "fullscreen_window", 3: "fullscreen_d3d", 4: "presentation_mode"}.get(state.value)
 
 
-def _desktop_locked():
+def _session_locked():
+    buffer, size = c.c_void_p(), w.DWORD()
+    # WTS_CURRENT_SESSION, WTSSessionInfoEx.
+    if not wts.WTSQuerySessionInformationW(None, 0xFFFFFFFF, 25, c.byref(buffer), c.byref(size)):
+        return False
+    try:
+        # The level-1 union is 8-byte aligned. Read only its numeric prefix.
+        if not buffer or size.value < 20:
+            return False
+        level, session_flags = struct.unpack("<I12xi", c.string_at(buffer, 20))
+        return level == 1 and session_flags == 0
+    finally:
+        wts.WTSFreeMemory(buffer)
+
+
+def _desktop_locked(*, confirmed=False):
+    if confirmed:
+        return _session_locked()
     # The Windows lock screen can own a nonzero foreground HWND.
     try:
         return not user32.GetForegroundWindow() or _notification_blocked() == "screen_locked"

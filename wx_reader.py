@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as MediaTimeout
 from io import BytesIO
+from pathlib import Path
 from typing import NamedTuple
 from wx_files import atomic_write
 
@@ -26,6 +27,8 @@ GROUP_MEDIA_WORKERS = 4
 GROUP_MEDIA_QUEUE = 24
 RECALL_WINDOW = 300
 RECALL = object()
+MAX_RECORD_ITEMS = 30
+MAX_FORWARD_VIDEOS = 2
 IMAGE_HASH = re.compile(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
 QUOTED_MEDIA = {
     3: "[图片]", 34: "[语音]", 42: "[名片]", 43: "[视频]", 47: "[动画表情]",
@@ -53,6 +56,10 @@ class MessageRow(NamedTuple):
     video: dict | None = None
     finder_meta: tuple | None = None
     attachment: dict | None = None
+    forward_videos: dict[int, str] | None = None
+    forward_cards: dict[int, dict[str, str]] | None = None
+    share_card: dict[str, str] | None = None
+    ref_share_card: dict[str, str] | None = None
 
 
 class Pat(NamedTuple):
@@ -120,26 +127,34 @@ def location_text(candidates):
 
 
 
+def app_share_card(app, title, appinfo=None):
+    for field in ("url", "dataurl"):
+        url = (app.findtext(field) or "").strip()
+        if len(url) > 8192 or any(char.isspace() for char in url):
+            continue
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+            continue
+        source = (app.findtext("sourcedisplayname") or "").strip()
+        if not source and appinfo is not None:
+            source = (appinfo.findtext("appname") or "").strip()
+        title = title.strip() or "未命名"
+        label = f"{source}｜{title}" if source and source != title else title
+        description = " ".join((app.findtext("des") or "").split())[:300]
+        return {"title": label[:300], "desc": description, "url": url}
+    return None
+
+
 def share(app, title, kind, appinfo=None, *, require_link=False):
     title = title.strip()
     if require_link and not title:
         return None
+    if card := app_share_card(app, title, appinfo):
+        return f"[分享: {card['title']}] {card['url']} {card['desc']}".rstrip()
     title = title or "未命名"
-    for field in ("url", "dataurl"):
-        url = (app.findtext(field) or "").strip()
-        if url.lower().startswith(("http://", "https://")):
-            if require_link:
-                try:
-                    if not urlsplit(url).hostname or any(char.isspace() for char in url):
-                        continue
-                except ValueError:
-                    continue
-            source = (app.findtext("sourcedisplayname") or "").strip()
-            if not source and appinfo is not None:
-                source = (appinfo.findtext("appname") or "").strip()
-            label = f"{source}｜{title}" if source and source != title else title
-            description = " ".join((app.findtext("des") or "").split())[:300]
-            return f"[分享: {label}] {url} {description}".rstrip()
     return None if require_link else f"[{'小程序' if kind in (33, 36) else '分享卡片'}：{title}]"
 
 
@@ -148,17 +163,53 @@ def file_label(title):
     return f"[文件: {title}]" if valid_title(title) else "[文件]"
 
 
-def chat_record(app, title, limit_items=30, limit_chars=2000):
+def record_items(app, limit_items):
+    record = app.find("./recorditem/recordinfo")
+    if record is None:
+        record = xml_node(app.findtext("recorditem") or "", "recordinfo")
+    if record is None:
+        return []
+    return record.findall("./datalist/dataitem")[:limit_items]
+
+
+def record_item_kind(item):
+    try:
+        return int(item.get("datatype") or item.findtext("datatype") or 0)
+    except ValueError:
+        return 0
+
+
+def chat_record_cards(app, *, limit_items=MAX_RECORD_ITEMS):
+    """Keep the share fields needed by the upstream media parser."""
+    cards = {}
+    for index, item in enumerate(record_items(app, limit_items)):
+        if record_item_kind(item) not in {5, 33, 36, 51}:
+            continue
+        card = {}
+        for key, paths in {
+            "title": ("datatitle", "weburlitem/title", "appmsg/title"),
+            "desc": ("datadesc", "weburlitem/desc", "appmsg/des"),
+            "url": ("weburlitem/link", "weburlitem/url", "appmsg/url", "link", "url", "dataurl"),
+        }.items():
+            value = next((text for path in paths if (text := (item.findtext(path) or "").strip())), "")
+            if value and len(value) <= (8192 if key == "url" else 800):
+                card[key] = value
+        if card.get("url", "").startswith(("https://", "http://")):
+            cards[index] = card
+    return cards
+
+
+def chat_record(app, title, limit_items=MAX_RECORD_ITEMS, limit_chars=2000):
     clean_title = " ".join((title or "").split())[:120] or "聊天记录"
     header = f"[合并转发：{clean_title}]"
-    record = xml_node(app.findtext("recorditem") or "", "recordinfo")
-    if record is None:
-        return header[:limit_chars]
     labels = {2: "[图片]", 3: "[语音]", 4: "[视频]", 5: "[链接]", 8: "[文件]", 17: "[聊天记录]"}
     lines = [header]
-    for item in record.findall("./datalist/dataitem")[:limit_items]:
-        who = (item.findtext("sourcename") or "").strip() or "群友"
-        kind = xml_int(item, "datatype")
+    items = record_items(app, limit_items)
+    if not items:
+        return header[:limit_chars]
+    for item in items:
+        who = " ".join((item.findtext("sourcename") or "").split()).replace("：", ":") or "群友"
+        kind = record_item_kind(item)
         content = labels.get(kind)
         if content is None:
             content = " ".join((item.findtext("datadesc") or "").split())
@@ -167,6 +218,33 @@ def chat_record(app, title, limit_items=30, limit_chars=2000):
         lines.append(f"{who}：{content}")
     result = "\n".join(lines)
     return result[:limit_chars - 1] + "…" if len(result) > limit_chars else result
+
+
+def _forward_video_ref(item):
+    # Forward hashes and timestamps do not identify a row in this chat.
+    # The account-wide msg/video cache cannot attest ownership of a forward child.
+    for field in ("dataurl", "streamweburl", "url"):
+        value = (item.findtext(field) or "").strip()
+        if len(value) > 2048 or any(char.isspace() for char in value):
+            continue
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            continue
+        if (parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None
+                and parsed.password is None and not parsed.fragment and parsed.path.lower().endswith(".mp4")):
+            return value
+    return None
+
+
+def chat_record_video_refs(app, *, limit_items=MAX_RECORD_ITEMS):
+    refs = {}
+    for index, item in enumerate(record_items(app, limit_items)):
+        if record_item_kind(item) == 4 and (locator := _forward_video_ref(item)):
+            refs[index] = locator
+            if len(refs) == MAX_FORWARD_VIDEOS:
+                break
+    return refs
 
 
 def emoji_markup(text):
@@ -181,13 +259,7 @@ def emoji_label(emoji):
     return f"[动画表情：{label}]" if label else "[动画表情]"
 
 
-def quote(ref, question, display_name):
-    if ref is None:
-        return question, "", None, False
-    packed_type = xml_int(ref, "type")
-    kind, subtype = packed_type & 0xFFFFFFFF, packed_type >> 32
-    sender = next((user for field in ("chatusr", "fromusr")
-                   if (user := (ref.findtext(field) or "").strip()) and not user.endswith("@chatroom")), "")
+def quoted_app(ref, kind):
     raw = strip_sender_prefix((ref.findtext("content") or "").strip())
     inner = ref.find("content/msg/appmsg")
     if inner is None:
@@ -195,6 +267,17 @@ def quote(ref, question, display_name):
     embedded = Payloads(raw)
     if inner is None and (kind == 49 or "<appmsg" in raw):
         inner = embedded.node("appmsg")
+    return raw, inner, embedded
+
+
+def quote(ref, question, display_name):
+    if ref is None:
+        return question, "", None, False
+    packed_type = xml_int(ref, "type")
+    kind, subtype = packed_type & 0xFFFFFFFF, packed_type >> 32
+    sender = next((user for field in ("chatusr", "fromusr")
+                   if (user := (ref.findtext(field) or "").strip()) and not user.endswith("@chatroom")), "")
+    raw, inner, embedded = quoted_app(ref, kind)
     feed = inner.find("finderFeed") if inner is not None else None
     if feed is None:
         feed = ref.find("content/finderFeed")
@@ -550,7 +633,8 @@ class Reader:
                 allow_media = not private or self.media_private is None or group in self.media_private
                 result = self.trigger(sender, body, source, base, sub, compressed, group=group,
                                       packed=packed if allow_media else None,
-                                      created=created if allow_media else None, include_finder=allow_media, parsed=parsed)
+                                      created=created if allow_media else None, include_finder=allow_media,
+                                      include_forward_video=allow_media, parsed=parsed)
                 if result is None:
                     cursor = next_cursor
                     continue
@@ -566,7 +650,18 @@ class Reader:
                     attachment = document_metadata(sender, created, sub, parsed=parsed)
                 quote_meta, ref_media = None, False
                 video = result[3] if base == 43 else None
-                finder, ref_finder = result[5:] if len(result) > 5 else (None, None)
+                finder, ref_finder = result[5:7] if len(result) > 5 else (None, None)
+                forward_videos = result[7] if len(result) > 7 else None
+                forward_cards = None
+                share_card = ref_share_card = None
+                if allow_media and base == 49 and text.startswith("[合并转发："):
+                    app = parsed.node("appmsg")
+                    if app is not None:
+                        forward_cards = chat_record_cards(app, limit_items=len(text.splitlines()) - 1)
+                elif allow_media and base == 49 and not reply_id and text.startswith("[分享: "):
+                    app = parsed.node("appmsg")
+                    if app is not None:
+                        share_card = app_share_card(app, app.findtext("title") or "", parsed.node("appinfo"))
                 picture = (created, parsed, None, packed) if base == 3 and allow_media else None
                 emoji = parsed.node("emoji") if base == 47 and allow_media else None
                 ref_emoji = None
@@ -609,6 +704,14 @@ class Reader:
                                 if stored and len(stored) > 5 and stored[5] is not None:
                                     ref_finder = stored[5]
                                     quote_meta = (*quote_meta[:2], stored[0])
+                    if allow_media and quote_meta and quote_meta[2].startswith("[分享: "):
+                        app = parsed.node("appmsg")
+                        refer = app.find("refermsg") if app is not None else None
+                        if refer is not None:
+                            _, inner, embedded = quoted_app(refer, xml_int(refer, "type") & 0xFFFFFFFF)
+                            if inner is not None:
+                                ref_share_card = app_share_card(inner, inner.findtext("title") or "",
+                                                               embedded.node("appinfo"))
                 image = None
                 wxgf_unavailable = False
                 if picture:
@@ -634,7 +737,8 @@ class Reader:
                 event_key = f"{group}:{shard}:{local}:{seq}"
                 event = MessageRow(event_key, group, sender, created, text, mentions, server, reply_id,
                                    video=video, finder_meta=(finder, ref_finder) if finder or ref_finder else None,
-                                   attachment=attachment)
+                                   attachment=attachment, forward_videos=forward_videos, forward_cards=forward_cards,
+                                   share_card=share_card, ref_share_card=ref_share_card)
                 if any(isinstance(job, Future) for job in (image, ref_image)) and len(self.group_media_pending) < 128:
                     self.group_media_pending[source_key] = time.monotonic() + 20, event, base, image, quote_meta, ref_image
                 else:
@@ -863,7 +967,7 @@ class Reader:
         return re.sub(pattern, spacing, text).lstrip()
 
     def trigger(self, sender, body, source, base=1, sub=0, compressed=None, *, group=None,
-                packed=None, created=None, include_finder=False, parsed=None):
+                packed=None, created=None, include_finder=False, include_forward_video=False, parsed=None):
         parsed = parsed if parsed is not None else Payloads(body, compressed, sender=sender)
         candidates = parsed.texts
         if not candidates and base not in (1, 3, 34, 43, 47, 48) and (base, sub) != (49, 6):
@@ -921,7 +1025,13 @@ class Reader:
         if base == 1:
             return (text, mentions, "") if text or mentions else None
         if kind == 19:
-            return chat_record(app, text), mentions, ""
+            summary = chat_record(app, text)
+            result = summary, mentions, ""
+            if include_forward_video:
+                refs = chat_record_video_refs(app, limit_items=len(summary.splitlines()) - 1)
+                if refs:
+                    return (*result, None, False, None, None, refs)
+            return result
         if kind == 51 or app.find("finderFeed") is not None:
             feed = app.find("finderFeed")
             details = finder_details(feed) if feed is not None else None

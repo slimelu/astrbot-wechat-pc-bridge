@@ -25,10 +25,11 @@ import wx_media
 from wx_reader import RECALL, Pat, Reader
 from wx_crypto.reader_snapshot import read_keys
 from wx_crypto.sqlcipher_snapshot import PAGE_SIZE, decrypt_page
+from wx_document import OWNER_DOCUMENT_SUFFIXES, find_document, is_supported_document
 from wx_history import group_history, quoted_document
 from wx_voice import find_voice
 from status_exporter import StatusExporter
-from wx_sender import SendDeferred, Sender, status_windows
+from wx_sender import SendDeferred, Sender, observe_foreground, status_windows
 from onebot_text import redact_links
 
 MAX_MESSAGE_ID = 2_147_483_647
@@ -56,6 +57,11 @@ def image_segment(path):
 def pack_images(image):
     paths = image if isinstance(image, (list, tuple)) else ([image] if image is not None else [])
     return [image_segment(path) for path in paths]
+
+
+def card_segment(card):
+    payload = {key: redact_links(value, inbound=True) for key, value in card.items()}
+    return {"type": "json", "data": {"data": json.dumps(payload, ensure_ascii=False)}}
 
 
 def public_message(event):
@@ -333,9 +339,14 @@ class Bridge:
         return message_id
 
     def message(self, message_id, group, user, created, text, mention=False, post_type="message", reply_svrid="",
-                image=None, quote_meta=None, ref_image=None, wx_video=None, finder_meta=None, *, image_parts=None, ref_image_part=None):
+                image=None, quote_meta=None, ref_image=None, wx_video=None, finder_meta=None, *, image_parts=None,
+                ref_image_part=None, forward_videos=None, forward_cards=None, share_card=None, ref_share_card=None):
         me = self.c["bot_self_id"]
+        if share_card:
+            label = re.sub(r"https?://[^\s<>]+", "", share_card["title"], flags=re.I).strip() or "未命名"
+            text = f"[分享卡片：{label}]"
         text = redact_links(text, inbound=True)
+        forward_text = text if forward_videos or forward_cards else None
         parts = []
         if mention is True:
             mention = (self.c["bot_wxid"],)
@@ -346,6 +357,11 @@ class Bridge:
         raw += text.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
         if text or (not parts and image is None and not reply_svrid):
             parts.append(dict(type="text", data=dict(text=text)))
+        if share_card:
+            card = card_segment(share_card)
+            parts.append(card)
+            data = card["data"]["data"].replace("&", "&amp;").replace(",", "&#44;")
+            raw += "[CQ:json,data=" + data.replace("[", "&#91;").replace("]", "&#93;") + "]"
         # A quote may contain copied images and signed metadata from its original.
         # Serve that material only through the live original message.
         if not reply_svrid:
@@ -364,7 +380,8 @@ class Bridge:
                 original = self.message(reply_id, group, ref_sender, ref_created,
                                         "" if ref_image else summary, image=ref_image,
                                         wx_video=ref_videos[0] if ref_videos else None,
-                                        finder_meta=(reply_finder, None), image_parts=ref_image_part)
+                                        finder_meta=(reply_finder, None), image_parts=ref_image_part,
+                                        share_card=ref_share_card)
                 self.remember(original, group, reply_svrid)
             elif original is not None and ref_image and not any(s["type"] == "image" for s in original["message"]):
                 original["message"] = [*(ref_image_part or [image_segment(ref_image)]), *original["message"]]
@@ -384,6 +401,10 @@ class Bridge:
                      sub_type="normal" if group_chat else "friend",
                      message_id=message_id, user_id=sender["user_id"],
                      sender=sender, message=parts, font=0, raw_message=raw)
+        if forward_text:
+            parts.append({"type": "forward", "data": {"id": str(message_id)}})
+            event["raw_message"] += f"[CQ:forward,id={message_id}]"
+            event["_wx_forward"] = forward_text, forward_videos or {}, forward_cards or {}
         if wx_video is not None:
             event["wx_video"] = wx_video
             path = next((Path(v) for v in wx_video.get("paths", ()) if Path(v).is_file()), None)
@@ -504,9 +525,29 @@ class Bridge:
             if (cached.get("_wx_attachment") or {}).get("type") == "document"
         )
 
+    async def owner_document_path(self, chat, user, created, attachment, reply_svrid):
+        """Resolve only the current private owner's upload from the account cache."""
+        if (
+            chat != user or chat in self.c["allowed_groups"]
+            or user not in self.c["owner_wxids"] or reply_svrid
+            or not attachment or attachment.get("type") != "document"
+            or attachment.get("created") != created
+        ):
+            return None
+        title, size, digest = (attachment.get(key) for key in ("title", "size", "md5"))
+        if not is_supported_document(title, size, digest) or Path(title).suffix.lower() not in OWNER_DOCUMENT_SUFFIXES:
+            return None
+        args = self.reader.root.parent, title, created, size, digest
+        if path := await asyncio.to_thread(find_document, *args):
+            return path
+        # The DB row can arrive just before the local attachment is written.
+        await asyncio.sleep(0.35)
+        return await asyncio.to_thread(find_document, *args)
+
     async def poll(self):
         next_cleanup = float("-inf")
         while True:
+            observe_foreground()
             if monotonic() >= next_cleanup:
                 await asyncio.to_thread(wx_media.cleanup_media)
                 next_cleanup = monotonic() + 60
@@ -622,6 +663,7 @@ class Bridge:
                     mention = (*mention, self.c["bot_wxid"])
                 was_group = group in self.c["allowed_groups"]
                 generation = self.private_generation.get(group, 0)
+                owner_document = await self.owner_document_path(group, user, created, attachment, reply_svrid)
                 image, ref_image = row.image, row.ref_image
                 prepared, prepared_ref = await asyncio.to_thread(
                     lambda: (pack_images(image), pack_images(ref_image))
@@ -634,7 +676,9 @@ class Bridge:
                 event = self.message(message_id, group, user, created, text, mention, reply_svrid=reply_svrid,
                                      image_parts=prepared, ref_image_part=prepared_ref,
                                      image=image, quote_meta=ref, ref_image=ref_image,
-                                     wx_video=row.video, finder_meta=row.finder_meta)
+                                     wx_video=row.video, finder_meta=row.finder_meta, forward_videos=row.forward_videos,
+                                     forward_cards=row.forward_cards, share_card=row.share_card,
+                                     ref_share_card=row.ref_share_card)
                 if attachment:
                     event["_wx_attachment"] = attachment
                 if wav:
@@ -644,7 +688,7 @@ class Bridge:
                 self.reporting_id = message_id
                 self._reporting_message = event
                 try:
-                    with self.reporting(event) as public:
+                    with self.reporting(event, owner_document_path=owner_document) as public:
                         await ws.send_json(public)
                 except (ClientError, OSError):
                     self.record_flow("in", flow_kind, started, 1500)
@@ -686,12 +730,15 @@ class Bridge:
         await ws.send_json(response)
 
     @contextmanager
-    def reporting(self, event):
+    def reporting(self, event, *, owner_document_path=None):
         key = (event["message_type"], event.get("group_id", event["user_id"]))
         if not self.allowed_peer(*key):
             raise PermissionError("unauthorized event")
         with self.reply_window(key):
-            yield public_message(event)
+            payload = public_message(event)
+            if owner_document_path is not None:
+                payload["wx_document_path"] = str(owner_document_path)
+            yield payload
 
     @contextmanager
     def reply_window(self, key):
@@ -740,6 +787,20 @@ class Bridge:
         if action == "get_wx_finder":
             return self.query(action, params, None)
         if action == "get_forward_msg":
+            if (forward := event.get("_wx_forward")) is not None:
+                text, refs, cards = forward
+                messages = []
+                for index, line in enumerate(text.splitlines()[1:]):
+                    who, _, body = line.partition("：")
+                    if locator := refs.get(index):
+                        field = "file" if locator.startswith("file:///") else "url"
+                        content = [{"type": "video", "data": {field: locator}}]
+                    else:
+                        content = segments(body, True)
+                    if card := cards.get(index):
+                        content.append(card_segment(card))
+                    messages.append({"type": "node", "data": {"nickname": who, "content": content}})
+                return {"messages": messages}
             for item in event["message"]:
                 if item["type"] == "text" and item["data"]["text"].startswith("[合并转发"):
                     return {"messages": [{"type": "node", "data": {"content": segments(line, True)}}
@@ -1042,6 +1103,11 @@ class Bridge:
                     and self.recalled_ids.isdisjoint(replies)
                     and self.recalled_ids.isdisjoint(trigger_ids))
 
+        def text_guard():
+            return guard() and not (self.c.get("pause_on_lock")
+                                    and not wx_desktop.user32.GetForegroundWindow()
+                                    and wx_desktop._desktop_locked(confirmed=True))
+
         def nickname(qq):
             user = self.ids.to_wxid("user", int(qq)) if qq.isascii() and qq.isdecimal() else None
             return self.reader.display_name(user, chat) if user and kind == "group" else None
@@ -1115,7 +1181,7 @@ class Bridge:
                     real_sender = isinstance(self.sender, Sender)
                     send = self.sender.send_locked if real_sender else self.sender.send
                     title = (lambda: self.group_title(chat)) if real_sender else self.group_title(chat)
-                    sent = await send(chat, title, text, deadline, sanitized=True, guard=guard)
+                    sent = await send(chat, title, text, deadline, sanitized=True, guard=text_guard)
                     self.health.changed.set()
                     if not sent:
                         if real_sender and self.sender.last_deferral:

@@ -21,7 +21,7 @@ import struct
 from time import monotonic, time
 from uuid import uuid4
 from urllib.parse import urljoin, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, build_opener, url2pathname
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener, url2pathname
 
 import runtime
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector
@@ -235,7 +235,7 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
     return WXGF_UNAVAILABLE if wxgf_failed else None
 
 
-def video_files(account, hashes, created):
+def video_files(account, hashes, created, *, include_cover=True):
     """Locate the local cache by message month without opening the video."""
     try:
         month = datetime.fromtimestamp(created).strftime("%Y-%m")
@@ -245,7 +245,7 @@ def video_files(account, hashes, created):
     paths, cover = [], None
     for digest in hashes:
         paths.extend(str(folder / (digest + suffix)) for suffix in (".mp4", "_raw.mp4"))
-        if cover is not None:
+        if not include_cover or cover is not None:
             continue
         source = folder / (digest + "_thumb.jpg")
         try:
@@ -438,7 +438,7 @@ def _download(url):
     _check_public_url(url)
     end = monotonic() + 5
     raw = bytearray()
-    opener = build_opener(_SafeRedirect)
+    opener = build_opener(ProxyHandler({}), _SafeRedirect)
     with opener.open(url, timeout=3) as response:
         while len(raw) <= MAX_IMAGE:
             if monotonic() >= end:

@@ -662,7 +662,9 @@ class UiaTests(unittest.TestCase):
             trace.append((message, value))
             return True
 
-        with (patch.object(wx_sender, "_idle_for_post", return_value=True),
+        with (patch.object(wx_sender, "_FOCUSED_HWNDS", {123: None}),
+              patch.object(wx_sender.user32, "GetForegroundWindow", return_value=0),
+              patch.object(wx_sender, "_idle_for_post", return_value=True),
               patch.object(wx_sender, "_db_stamp", return_value=[]),
               patch.object(wx_sender.user32, "GetClientRect", side_effect=client_rect),
               patch.object(wx_sender.user32, "GetDpiForWindow", return_value=96),
@@ -1295,7 +1297,9 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
 
         posted = []
         active_seq = iter([True, True, False])
-        with (patch.object(wx_sender, "_idle_for_post", return_value=True),
+        with (patch.object(wx_sender, "_FOCUSED_HWNDS", {123: None}),
+              patch.object(wx_sender.user32, "GetForegroundWindow", return_value=0),
+              patch.object(wx_sender, "_idle_for_post", return_value=True),
               patch.object(wx_sender, "_db_stamp", return_value=[]),
               patch.object(wx_sender.user32, "GetClientRect",
                            side_effect=lambda _, r: setattr(r._obj, "right", 500) or setattr(r._obj, "bottom", 400) or True),
