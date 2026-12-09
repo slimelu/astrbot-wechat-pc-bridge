@@ -3,7 +3,9 @@
 from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
+import hashlib
 import json
+import sqlite3
 import logging
 import math
 import struct
@@ -20,6 +22,8 @@ from wx_sender import (
     _post_click, _db_stamp, observe_foreground,
 )
 from wx_windows import dpi_context, window_matches
+from wx_voice import VoiceGateDeferred, play_voice_pcm, virtual_mic_status, voice_device
+from wx_crypto.reader_snapshot import fingerprint, snapshot
 
 IMAGE_GATE_REASONS = frozenset("""
     screen_locked input_active display_required gamepad_active audio_playing fullscreen_window
@@ -209,6 +213,10 @@ _signature(user32, "SetThreadDpiAwarenessContext", c.c_void_p, c.c_void_p)
 _signature(user32, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
 _signature(user32, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
 _signature(user32, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+_signature(user32, "GetWindow", w.HWND, w.HWND, w.UINT)
+_signature(user32, "SetWindowPos", w.BOOL, w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
+_signature(user32, "PrintWindow", w.BOOL, w.HWND, w.HDC, w.UINT)
+_signature(user32, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 _signature(user32, "GetDpiForWindow", w.UINT, w.HWND)
 _signature(user32, "MonitorFromWindow", w.HMONITOR, w.HWND, w.DWORD)
 _signature(user32, "GetMonitorInfoW", w.BOOL, w.HMONITOR, c.POINTER(MonitorInfo))
@@ -533,32 +541,32 @@ def _display_required():
     return bool(state.value & 2)
 
 
-def _gamepad_active():
+def _gamepad_packets():
+    packets = {}
     if xinput is None:
-        return False
-
-    def read():
-        packets = {}
-        for index in range(4):
-            state = XInputState()
-            result = xinput.XInputGetState(index, c.byref(state))
-            if result == 1167:  # ERROR_DEVICE_NOT_CONNECTED
-                continue
-            if result:
-                raise OSError(result, "XInputGetState")
-            pad = state.pad
-            if pad.buttons or max(pad.left, pad.right) > 30 or max(map(abs, (pad.lx, pad.ly, pad.rx, pad.ry))) > 8000:
-                return None
-            packets[index] = state.packet
         return packets
+    for index in range(4):
+        state = XInputState()
+        result = xinput.XInputGetState(index, c.byref(state))
+        if result == 1167:  # ERROR_DEVICE_NOT_CONNECTED
+            continue
+        if result:
+            raise OSError(result, "XInputGetState")
+        pad = state.pad
+        if pad.buttons or max(pad.left, pad.right) > 30 or max(map(abs, (pad.lx, pad.ly, pad.rx, pad.ry))) > 8000:
+            return None
+        packets[index] = state.packet
+    return packets
 
-    first = read()
+
+def _gamepad_active():
+    first = _gamepad_packets()
     if first is None:
         return True
     if not first:
         return False
     sleep(0.04)
-    return read() != first
+    return _gamepad_packets() != first
 
 
 def _foreground_blocked(target):
@@ -750,7 +758,7 @@ def _send_keys(events, pressed):
     global _KEY_SUPPRESS_UNTIL
     _KEY_SUPPRESS_UNTIL = float("inf")
     try:
-        arr = (Input * len(events))(*(Input(1, InputData(keyboard=KeyboardInput(key, 0, flags))) for key, flags in events))
+        arr = (Input * len(events))(*(Input(1, InputData(keyboard=KeyboardInput(key, 0x38 if key == 0xA5 else 0, flags))) for key, flags in events))
         inserted = user32.SendInput(len(arr), arr, c.sizeof(Input))
         count = inserted if isinstance(inserted, int) else 0
         for key, flags in events[:max(0, min(count, len(events)))]:
@@ -977,3 +985,309 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
                     logging.debug("微信群图片投递后无法恢复前台窗口 (%s)", type(exc).__name__)
                 finally:
                     user32.DestroyWindow(owner)
+
+
+
+def status_voice(min_idle_sec, pids, config, *, paused=False):
+    if paused:
+        return False, "manual_pause"
+    ready, reason = virtual_mic_status(pids, config)
+    if not ready:
+        return False, reason
+    if _desktop_locked():
+        return False, "screen_locked"
+    return pc_is_truly_idle(max(30, min_idle_sec))
+
+
+_VOICE_CAPTURE_LOCK = Lock()
+
+
+def _recording_capsule(hwnd):
+    if not _VOICE_CAPTURE_LOCK.acquire(blocking=False):
+        raise OSError("voice window capture is still pending")
+    result = []
+    done = Event()
+
+    def capture():
+        try:
+            with dpi_context(user32):
+                result.append(_capture_capsule(hwnd))
+        except Exception:
+            pass
+        finally:
+            _VOICE_CAPTURE_LOCK.release()
+            done.set()
+
+    worker = Thread(target=capture, name="wx-voice-capture", daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        _VOICE_CAPTURE_LOCK.release()
+        raise
+    if not done.wait(0.15) or not result:
+        raise OSError("voice window capture unavailable")
+    return result[0]
+
+
+def _capture_capsule(hwnd):
+    # Print only the verified independent chat client, never the desktop.
+    from PIL import Image
+    import win32gui
+    import win32ui
+
+    bounds = w.RECT()
+    if not user32.GetClientRect(hwnd, c.byref(bounds)):
+        raise OSError("voice client unavailable")
+    width, height = bounds.right, bounds.bottom
+    if width < 280 or height < 240 or width * height > 10_000_000:
+        raise OSError("voice client size unsupported")
+    window_dc = win32gui.GetDC(hwnd)
+    if not window_dc:
+        raise OSError("voice client DC unavailable")
+    try:
+        source = win32ui.CreateDCFromHandle(window_dc)
+        capture = source.CreateCompatibleDC()
+        bitmap = None
+        try:
+            try:
+                bitmap = win32ui.CreateBitmap()
+                bitmap.CreateCompatibleBitmap(source, width, height)
+                previous = capture.SelectObject(bitmap)
+                try:
+                    if not user32.PrintWindow(hwnd, capture.GetSafeHdc(), 3):
+                        raise OSError("voice client capture failed")
+                    image = Image.frombytes("RGB", (width, height), bitmap.GetBitmapBits(True), "raw", "BGRX", 0, -1)
+                finally:
+                    capture.SelectObject(previous)
+            finally:
+                capture.DeleteDC()
+        finally:
+            if bitmap is not None and (handle := bitmap.GetHandle()):
+                win32gui.DeleteObject(handle)
+    finally:
+        win32gui.ReleaseDC(hwnd, window_dc)
+    if max(hi for _, hi in image.getextrema()) - min(lo for lo, _ in image.getextrema()) < 20:
+        raise OSError("blank voice window capture")
+    # Require the green pill across the central bottom area on adjacent rows.
+    pixels = image.load()
+    dpi = user32.GetDpiForWindow(hwnd) or 96
+    band = max(80, 154 * dpi // 96)
+    rows = []
+    for y in range(max(0, height - band), height - 5, 3):
+        green = [x for x in range(width // 4, 3 * width // 4, 3)
+                 if (rgb := pixels[x, y])[1] >= 105 and rgb[1] - rgb[0] >= 38 and rgb[1] - rgb[2] >= 15]
+        if len(green) * 3 >= max(66 * dpi // 96, (width // 6)):
+            rows.append(y)
+            if len(rows) >= max(5, 7 * dpi // 96):
+                return width // 5, rows[len(rows) // 2]
+        else:
+            rows.clear()
+    return None
+
+
+def _voice_db_state(reader, chat, own, baseline=None, checked=None):
+    table = "Msg_" + hashlib.md5(chat.encode()).hexdigest()
+    shards = reader.shards()
+    if "message/message_0.db" not in shards or baseline is not None and set(shards) != baseline.keys():
+        raise ValueError("voice database shards changed")
+    root = reader.root
+    current = {}
+    unresolved = False
+    for name in shards:
+        stamp = fingerprint(root / name), fingerprint(root / (name + "-wal"))
+        if stamp[0] is None or name not in reader.keys:
+            raise ValueError("voice database shard unavailable")
+        if baseline is not None:
+            initial, previous = baseline[name]
+            if stamp[0][2:] != initial[0][2:]:
+                raise ValueError("voice database shard replaced")
+            if stamp == initial or checked.get(name) == stamp:
+                continue
+        with snapshot(root, name, reader.keys, stamp) as db:
+            exists = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+            if baseline is None:
+                row = db.execute(f"SELECT MAX(local_id) FROM {table}").fetchone() if exists else None
+                current[name] = stamp, (row[0] or 0) if row else 0
+            else:
+                if exists:
+                    state, = db.execute(f"""SELECT MAX(CASE WHEN n.user_name=? THEN 2
+                            WHEN n.user_name IS NULL OR n.user_name='' THEN 1 ELSE 0 END)
+                            FROM {table} m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
+                            WHERE m.local_id>? AND (m.local_type & 4294967295)=34""",
+                            (own, previous)).fetchone()
+                    if state == 2:
+                        return True
+                    if state == 1:
+                        unresolved = True
+                        continue
+                checked[name] = stamp
+    return current if baseline is None else None if unresolved else False
+
+
+def _wait_for_voice_row(reader, chat, own, baseline):
+    deadline = monotonic() + 3.0
+    checked = {}
+    last = None
+    while monotonic() < deadline:
+        try:
+            last = _voice_db_state(reader, chat, own, baseline, checked)
+        except (OSError, ValueError, sqlite3.Error):
+            last = None
+        if last is True:
+            return True
+        sleep(0.10)
+    return last
+
+
+def send_voice(reader, chat, title, own, pcm, config, min_idle_sec, active):
+    """Record in the verified chat and confirm the new outgoing voice row."""
+    root = reader.root
+    if not active():
+        raise VoiceGateDeferred("manual_pause")
+    if _desktop_locked():
+        raise VoiceGateDeferred("screen_locked")
+    idle, reason = check_send_idle(max(30, min_idle_sec), root, chat, title)
+    if not idle:
+        raise VoiceGateDeferred(reason)
+    try:
+        with auto.UIAutomationInitializerInThread(), dpi_context(user32):
+            hwnd, window, exact = find_group_window(root, chat, title, visible_only=True)
+            pid, native_title = window.ProcessId, window.Name
+            device, reason = voice_device((pid,), config)
+            if device is None:
+                raise VoiceGateDeferred(reason)
+            try:
+                baseline = _voice_db_state(reader, chat, own)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise VoiceGateDeferred("voice_database_unavailable") from exc
+            return _record_voice(reader, chat, own, hwnd, window, exact, pid, native_title,
+                                 device, pcm, baseline, max(30, min_idle_sec), active)
+    except WindowMissing as exc:
+        raise VoiceGateDeferred("window_missing") from exc
+
+
+def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pcm, baseline, threshold, active):
+    original = user32.GetForegroundWindow()
+    above = user32.GetWindow(hwnd, 3)  # GW_HWNDPREV
+    stamps = human_input_stamp()
+    pressed = []
+    key = 0xA5  # Right Alt extended, scan 0x38.
+    reason = "voice_interrupted"
+    capsule = None
+    started = released = cancelled = False
+    baseline_pads = _gamepad_packets()
+
+    def target_valid():
+        return window_matches(user32, hwnd, pid, title)
+
+    def idle():
+        return (stamps is not None and human_input_stamp() == stamps and active()
+                and target_valid() and _keyboard_idle(threshold))
+
+    def recording_allowed():
+        return (user32.GetForegroundWindow() == hwnd and idle() and not _desktop_locked()
+                and not _notification_blocked() and not _foreground_blocked(hwnd)
+                and not _display_required() and baseline_pads is not None and _gamepad_packets() == baseline_pads)
+
+    def cancel_recording():
+        if not target_valid():
+            return False
+        # Targeted posts leave the user's new foreground window alone.
+        down = user32.PostMessageW(hwnd, 0x0100, 0x1B, 0x00010001)
+        up = user32.PostMessageW(hwnd, 0x0101, 0x1B, c.c_int32(0xC0010001).value)
+        if capsule is not None:
+            _post_click(hwnd, *capsule)
+        if not (down and up):
+            return False
+        clear_frames = 0
+        for _ in range(4):
+            sleep(0.04)
+            if not target_valid():
+                return False
+            clear_frames = clear_frames + 1 if _recording_capsule(hwnd) is None else 0
+            if clear_frames >= 2:
+                return True
+        return False
+
+    try:
+        if not original or not idle() or not _activate_window(hwnd, original, idle, window):
+            raise VoiceGateDeferred("foreground_denied")
+        edits, _ = controls(window)
+        if len(edits) > 1 or exact and not edits:
+            raise VoiceGateDeferred("editor_unavailable")
+        if edits:
+            edit = edits[0]
+            value = edit.GetValuePattern()
+            if not edit.IsEnabled or edit.IsOffscreen or value is None or value.IsReadOnly or value.Value:
+                raise VoiceGateDeferred("draft_or_unavailable")
+            if edit.SetFocus() is False or not edit.HasKeyboardFocus:
+                raise VoiceGateDeferred("editor_unavailable")
+        else:
+            bounds = w.RECT()
+            if not user32.GetClientRect(hwnd, c.byref(bounds)) or bounds.right < 280 or bounds.bottom < 240:
+                raise VoiceGateDeferred("editor_unavailable")
+            dpi = user32.GetDpiForWindow(hwnd) or 96
+            _post_click(hwnd, bounds.right // 2, bounds.bottom - max(35, 68 * dpi // 96))
+            sleep(0.05)
+        if not recording_allowed() or user32.GetAsyncKeyState(key) & 0x8000:
+            raise VoiceGateDeferred("input_active")
+        if _recording_capsule(hwnd) is not None:
+            raise VoiceGateDeferred("voice_interrupted")
+        if not idle() or user32.GetForegroundWindow() != hwnd or user32.GetAsyncKeyState(key) & 0x8000:
+            raise VoiceGateDeferred("input_active")
+        if not _send_keys([(key, 1)], pressed):
+            raise VoiceGateDeferred("capsule_missing")
+        started = True
+        deadline = monotonic() + 1.2
+        while monotonic() < deadline and recording_allowed():
+            capsule = _recording_capsule(hwnd)
+            if capsule is not None:
+                break
+            sleep(0.03)
+        if capsule is None:
+            reason = "capsule_missing" if recording_allowed() else "voice_interrupted"
+        elif play_voice_pcm(device, pcm, recording_allowed):
+            end = monotonic() + 0.45
+            while monotonic() < end and recording_allowed():
+                sleep(0.025)
+            if recording_allowed():
+                released = True
+                if not _send_keys([(key, 3)], pressed):
+                    raise RuntimeError("voice release outcome unknown")
+    except (OSError, ValueError, COMError) as exc:
+        if not started:
+            raise VoiceGateDeferred("editor_unavailable") from exc
+    finally:
+        try:
+            if pressed:
+                try:
+                    if not released:
+                        try:
+                            cancelled = cancel_recording()
+                        except (OSError, RuntimeError, COMError):
+                            cancelled = False
+                finally:
+                    for _ in range(3):
+                        if _send_keys([(key, 3)], pressed):
+                            break
+                    else:
+                        if not released:
+                            raise VoiceGateDeferred("voice_cancel_unconfirmed", allow_text_fallback=False)
+                        raise RuntimeError("voice key release outcome unknown")
+        finally:
+            if (original != hwnd and user32.GetForegroundWindow() == hwnd and target_valid()
+                    and human_input_stamp() == stamps and restorable_foreground(user32, original)
+                    and _activate_window(original, hwnd, lambda: human_input_stamp() == stamps, restoring=True)):
+                # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE.
+                if not above or user32.IsWindow(above):
+                    user32.SetWindowPos(hwnd, above, 0, 0, 0, 0, 0x13)
+
+    if released or cancelled:
+        confirmation = _wait_for_voice_row(reader, chat, own, baseline)
+        if released and confirmation is True:
+            return True
+        if cancelled and confirmation is False:
+            raise VoiceGateDeferred(reason)
+    if not released:
+        raise VoiceGateDeferred("voice_cancel_unconfirmed", allow_text_fallback=False)
+    raise RuntimeError("voice send outcome unknown")

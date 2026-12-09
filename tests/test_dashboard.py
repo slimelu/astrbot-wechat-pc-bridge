@@ -76,6 +76,34 @@ def test_missing_input_sensor_reports_unavailable_unless_locked(monkeypatch):
         assert status["media_gate_reason"] == expected and not status["can_send_media"]
 
 
+@pytest.mark.asyncio
+async def test_status_throttles_probes_and_reports_four_virtual_mic_states():
+    from dashboard import DashboardState, dashboard_app
+
+    probes = []
+    health = SimpleNamespace(changed=SimpleNamespace(set=lambda: probes.append(1)),
+                             snapshot_at=time.monotonic(), snapshot={})
+    bridge = SimpleNamespace(dashboard=DashboardState(), health=health)
+    headers = {"X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token"),
+               "Host": "127.0.0.1:24561"}
+    async with TestClient(TestServer(dashboard_app(bridge, 24561))) as client:
+        for ready, reason, expected, detail in (
+            (None, None, "unknown", "待检测"),
+            (True, "idle", "ok", "就绪 · 闲时可发私聊与点播群语音"),
+            (False, "virtual_mic_unbound", "warn", "未绑定 · 请在系统声音设置将微信输入设为虚拟麦"),
+            (False, "virtual_mic_unavailable", "fail", "未就绪 · 语音将自动改发文字"),
+        ):
+            health.snapshot.update(virtual_mic=ready, wx_voice_gate_reason=reason)
+            response = await client.get("/api/status", headers=headers)
+            assert response.status == 200
+            assert (await response.json())["readiness"]["virtual_mic"] == {"state": expected, "detail": detail}
+        assert len(probes) == 1
+        health.snapshot_at -= 3
+        response = await client.get("/api/status", headers=headers)
+        assert response.status == 200
+        assert len(probes) == 2
+
+
 def test_pause_and_restore_preserve_base_gate_and_sanitize_status():
     from dashboard import DashboardState, dashboard_app
 

@@ -27,6 +27,7 @@ def snapshot(root, name, keys, stamp):
     plain = decrypt_snapshot(raw, bytes.fromhex(keys[name]), tail or None).data
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(plain[:18] + b"\x01\x01" + plain[20:])
+        del raw, tail, plain
         db.executescript("PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;")
         yield db
 

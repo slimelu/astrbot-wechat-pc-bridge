@@ -73,9 +73,13 @@ def test_session_cookie_origin_header_and_csp(model):
             index = await get("/")
             html = await index.text()
             for tag in ("script", "style"):
+                assert len(re.findall(fr"<{tag}\b", html)) == 1
                 body = re.search(fr"<{tag}>(.*?)</{tag}>", html, re.S)[1]
                 digest = base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
                 assert f"{tag}-src 'sha256-{digest}'" in index.headers["Content-Security-Policy"]
+            for copy in ("闲时媒体与语音门禁", "已授权会话", "还没有授权任何会话",
+                         "可在桥接日志的「未授权会话」提示中找到；授权后请在微信双击该会话打开独立小窗。"):
+                assert copy in html
             assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write\(|\beval\(", html)
             assert UNTRUSTED not in html
     asyncio.run(check())

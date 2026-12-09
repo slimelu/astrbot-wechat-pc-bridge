@@ -15,6 +15,11 @@ import time
 ROOT = Path(__file__).resolve().parent
 PREFIX = "window.WECHAT_BRIDGE_STATUS = "
 ALERTS = (
+    ("微信语音发送结果待确认", "语音发送结果待确认（未补发防双发）"),
+    ("微信图片已延迟", "电脑忙碌，图片已延后发送"),
+    ("微信安全门禁跳过随附媒体", "闲时门禁未满，已跳过随附媒体"),
+    ("微信发送避让", "检测到键鼠操作，文本发送已避让"),
+    ("微信语音已避让", "语音已避让，自动改发文字"),
     ("OneBot WebSocket 已断开", "OneBot WebSocket 已断开"),
     ("OneBot 上报中断", "OneBot 上报中断"),
     ("微信发送失败", "微信发送失败（会话 wxid_***）"),
@@ -22,13 +27,14 @@ ALERTS = (
     ("微信独立窗恢复失败", "微信独立窗恢复失败"),
     ("微信独立窗无法恢复", "请手动打开独立会话窗"),
     ("微信独立窗缺失，空闲门禁已跳过", "电脑使用中，已跳过窗口恢复"),
-    ("剪贴板受保护，已跳过图片发送", "剪贴板受保护，已跳过图片发送"),
-    ("电脑使用中 (%s)，已静默跳过", "电脑使用中，已跳过图片发送"),
     ("数据库密钥暂不可用", "数据库密钥暂不可用"),
-    ("%s 快照暂不可用", "微信数据库暂不可读"),
     ("真人输入监测已停止", "键鼠空闲传感器已停止"),
-    ("触发微信防风控限流", "微信发送已限流"),
 )
+
+
+def alert_label(message):
+    label = next((label for prefix, label in ALERTS if message.startswith(prefix)), None)
+    return label or ("微信数据库暂不可读" if "快照暂不可用" in message else None)
 
 
 class RecentAlerts(logging.Handler):
@@ -39,7 +45,7 @@ class RecentAlerts(logging.Handler):
     def emit(self, record):
         # Log arguments and tracebacks can contain chat data. Only the sender sets the safe reason.
         template = record.msg if isinstance(record.msg, str) else ""
-        description = next((label for prefix, label in ALERTS if template.startswith(prefix)), None)
+        description = alert_label(template)
         for prefix in ("微信发送失败", "微信连续发送失败"):
             if template.startswith(prefix) and (reason := getattr(record, "wechat_send_failure_reason", None)):
                 description = f"{prefix}：{reason}"

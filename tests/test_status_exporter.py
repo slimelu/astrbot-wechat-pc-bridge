@@ -86,6 +86,25 @@ def test_alerts_do_not_format_untrusted_messages(exporter):
     assert "wxid_example_13" not in data and "chat body" not in data
 
 
+@pytest.mark.parametrize(("template", "label"), [
+    ("微信图片已延迟 (%s)", "电脑忙碌，图片已延后发送"),
+    ("微信安全门禁跳过随附媒体 reason=%s", "闲时门禁未满，已跳过随附媒体"),
+    ("微信发送避让 (%s)", "检测到键鼠操作，文本发送已避让"),
+    ("微信语音已避让 (%s)", "语音已避让，自动改发文字"),
+    ("%s 快照暂不可用，下轮再读", "微信数据库暂不可读"),
+])
+def test_alert_and_log_tail_share_redaction(exporter, tmp_path, template, label):
+    from dashboard_data import logs
+
+    alerts = exporter.RecentAlerts()
+    record = logging.LogRecord("root", logging.INFO, "", 0, template, ("private fixture",), None)
+    alerts.handle(record)
+    path = tmp_path / "bridge.log"
+    path.write_text(logging.Formatter("%(asctime)s %(levelname)s %(message)s").format(record), encoding="utf-8")
+    assert [row["message"] for row in alerts.snapshot()] == [label]
+    assert [row["message"] for row in logs(path, "")] == [label]
+
+
 @pytest.mark.parametrize("failure", ["collector", "disk", "locked_acl"])
 def test_snapshot_failure_does_not_end_task_group(exporter, tmp_path, monkeypatch, failure):
     path = tmp_path / "status.js"

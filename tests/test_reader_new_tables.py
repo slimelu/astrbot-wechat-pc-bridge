@@ -135,3 +135,123 @@ def test_replacement_with_absent_old_table_can_recreate_it(setup, restart_before
     assert poll(instance) == ["first on replacement"]
     add(path, FIRST, "next")
     assert poll(reader(root)) == ["next"]
+
+
+def test_group_history_reuses_each_snapshot_for_transcript_context(setup, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from wx_crypto import reader_snapshot
+    from wx_history import group_history
+
+    root, first = setup
+    second = first.with_name("message_1.db")
+    other_shard = "message/message_1.db"
+    database(second)
+    group = "10000010@chatroom"
+    for path in (first, second):
+        add(path, group, "seed")
+    table = "Msg_" + hashlib.md5(group.encode()).hexdigest()
+    messages = {
+        first: [(90, 1, 98, "Earlier"), (91, 3, 99, ""),
+                (92, 34, 100, '<voicetrans transtext="keyword transcript"/>'),
+                (95, 10000, 103, '<sysmsg type="revokemsg"><revokemsg>'
+                                 '<content>fixture</content></revokemsg></sysmsg>')],
+        second: [(93, 47, 101, ""),
+                 (94, 49, 102, "<appmsg><type>57</type><title>Reply</title>"
+                  "<refermsg><svrid>90</svrid><content>stale</content></refermsg></appmsg>"),
+                 (96, 49, 103, "<appmsg><type>57</type><title>Reply again</title>"
+                  "<refermsg><svrid>95</svrid><content>recalled phrase</content></refermsg></appmsg>")],
+    }
+    for path, records in messages.items():
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(f"DELETE FROM {table}")
+            db.executemany(f"INSERT INTO {table} VALUES(NULL, 1, ?, ?, ?, 1, ?, '', '')", records)
+
+    snapshot_reads = []
+
+    @contextmanager
+    def snapshot(snapshot_root, name, *_):
+        snapshot_reads.append(name)
+        with closing(sqlite3.connect((snapshot_root / name).as_uri() + "?mode=ro", uri=True)) as db:
+            yield db
+
+    instance = SimpleNamespace(root=root, config={"allowed_groups": [group]},
+                               shards=lambda: [SHARD, other_shard], nicknames={}, cards={})
+    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: dict.fromkeys(instance.shards()))
+    monkeypatch.setattr(reader_snapshot, "snapshot", snapshot)
+    output = group_history(instance, group, 1, 6, "keyword", now=104)
+    assert "【命中】[语音：keyword transcript]" in output
+    assert "[图片]" in output and "[动画表情]" in output
+    assert "Reply (回复: Earlier)" in output
+    assert "stale" not in output and "recalled phrase" not in output
+    assert snapshot_reads == [SHARD, other_shard]
+    assert group_history(instance, group, 1, 6, "recalled phrase", now=104) == "所选时间内未找到该关键词。"
+
+
+def test_forward_shows_titles_only_for_supported_attachment_kinds():
+    from xml.etree import ElementTree
+
+    app = ElementTree.fromstring("""<appmsg><recorditem><recordinfo><datalist>
+        <dataitem datatype="5"><datatitle>Link title</datatitle></dataitem>
+        <dataitem datatype="8"><datatitle>File name</datatitle></dataitem>
+        <dataitem datatype="17"><datatitle>Nested chat</datatitle></dataitem>
+        <dataitem datatype="5"><datatitle> </datatitle></dataitem>
+        <dataitem datatype="4"><datatitle>Ignored</datatitle></dataitem>
+        </datalist></recordinfo></recorditem></appmsg>""")
+    assert wx_reader.chat_record(app, "Fixture").splitlines() == [
+        "[合并转发：Fixture]", "群友：[链接] Link title", "群友：[文件] File name",
+        "群友：[聊天记录] Nested chat", "群友：[链接]", "群友：[视频]",
+    ]
+
+
+def test_quote_reuses_share_card_metadata_and_location_details():
+    from xml.etree import ElementTree
+
+    share_ref = ElementTree.fromstring("""<refermsg><type>49</type><svrid>81</svrid>
+        <content><msg><appmsg><type>5</type><title>Fixture</title>
+        <url>https://example.org/item</url><des>Details</des></appmsg>
+        <appinfo><appname>Example</appname></appinfo></msg></content></refermsg>""")
+    _, _, quote_meta, _, _, ref_share_card = wx_reader.quote(share_ref, "Reply", lambda name: name)
+    assert quote_meta[2] == "[分享: Example｜Fixture] https://example.org/item Details"
+    assert ref_share_card == {"title": "Example｜Fixture", "desc": "Details", "url": "https://example.org/item"}
+
+    location_ref = ElementTree.fromstring("""<refermsg><type>48</type><svrid>82</svrid>
+        <content><![CDATA[<location poiname="Park" label="Main Road"/>]]></content></refermsg>""")
+    quote_meta = wx_reader.quote(location_ref, "Reply", lambda name: name)[2]
+    assert quote_meta[2] == "[位置分享: Park | 地址: Main Road]"
+
+
+def test_wxgf_reuses_existing_output_and_invalidates_on_source_change(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    import wx_media
+
+    monkeypatch.setattr(wx_media, "DATA", tmp_path)
+    now = time.time()
+    folder = tmp_path / "msg/attach/fixture" / datetime.fromtimestamp(now).strftime("%Y-%m") / "Img"
+    folder.mkdir(parents=True)
+    digest = "a" * 32
+    source = folder / (digest + ".dat")
+    source.write_bytes(b"wxgffirst")
+    conversions = []
+
+    def convert(raw):
+        conversions.append(raw)
+        return b"\x89PNG\r\n\x1a\n" + raw
+
+    monkeypatch.setattr(wx_media, "_wxgf_png", convert)
+
+    def cache():
+        return wx_media.cache_image(tmp_path, "fixture", [digest], now, {})
+
+    output = cache()
+    assert output.read_bytes().endswith(b"wxgffirst")
+    assert cache() == output
+    assert conversions == [b"wxgffirst"]
+    source.write_bytes(b"wxgfsecond")
+    output = cache()
+    assert output.read_bytes().endswith(b"wxgfsecond")
+    output.unlink()
+    assert cache().is_file()
+    assert conversions == [b"wxgffirst", b"wxgfsecond", b"wxgfsecond"]

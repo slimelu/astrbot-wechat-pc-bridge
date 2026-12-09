@@ -3,8 +3,11 @@ import base64
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import struct
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
@@ -15,22 +18,98 @@ from contextlib import contextmanager
 from time import monotonic
 from typing import NamedTuple
 
-from onebot_protocol import FORWARD, ImageGateDeferred, SEND, delivery_plan, response, segments, send_target
-from runtime import DATA, db_root, startup
+from onebot_protocol import FORWARD, QUERY, ImageGateDeferred, SEND, delivery_plan, response, segments, send_target
+from runtime import DATA, ROOT, db_root, startup
 from aiohttp import ClientError, ClientSession, WSMsgType
 from dashboard import DashboardState, SNAPSHOT_TTL, serve_dashboard
 from id_map import IdMap
 import wx_desktop
 import wx_media
 from wx_reader import RECALL, Pat, Reader
-from wx_crypto.reader_snapshot import read_keys
-from wx_crypto.sqlcipher_snapshot import PAGE_SIZE, decrypt_page
 from wx_document import OWNER_DOCUMENT_SUFFIXES, find_document, is_supported_document
 from wx_history import group_history, quoted_document
-from wx_voice import find_voice
+from wx_voice import MAX_VOICE_BYTES, VoiceGateDeferred, find_voice, load_voice_pcm, virtual_mic_status, voice_source
 from status_exporter import StatusExporter
-from wx_sender import SendDeferred, Sender, observe_foreground, status_windows
+from wx_sender import SendDeferred, Sender, account_pids, observe_foreground, status_windows
 from onebot_text import redact_links
+
+VOICE_TEMP = Path(os.environ.get("ASTRBOT_ROOT") or ROOT.parent / "AstrBot") / "data" / "temp"
+STELLA_WAV = re.compile(r"deepseek-[a-z0-9_]{8}\.wav")
+
+
+def voice_local_file(path, limit):
+    if path.resolve() != path:
+        return None
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    if info.st_size > limit:
+        return None
+    with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+            return None
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def voice_wav_name(raw):
+    # The OneBot adapter transports the WAV as Base64, without its filename.
+    if len(raw) < 60 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return None
+    if raw[-16:-8] != b"WXFB" + struct.pack("<I", 8):
+        return None
+    ident = raw[-8:].decode("ascii", errors="replace")
+    name = f"deepseek-{ident}.wav"
+    return name if STELLA_WAV.fullmatch(name) else None
+
+
+@contextmanager
+def voice_input(source):
+    sidecar = None
+    try:
+        root = VOICE_TEMP.resolve()
+        if source.startswith("base64://"):
+            raw = voice_source(source)
+            if (name := voice_wav_name(raw)) is not None:
+                try:
+                    wav = root / name
+                    if voice_local_file(wav, MAX_VOICE_BYTES) == raw:
+                        sidecar = wav.with_suffix(".wav.txt")
+                except OSError:
+                    pass
+        else:
+            wav = Path(source)
+            try:
+                raw = (voice_local_file(wav, MAX_VOICE_BYTES)
+                       if wav.parent == root and STELLA_WAV.fullmatch(wav.name) else None)
+            except (OSError, ValueError):
+                raw = None
+            if not raw or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+                raise VoiceGateDeferred("voice_source_unavailable")
+            sidecar = wav.with_suffix(".wav.txt")
+        fallback = ""
+        if sidecar is not None:
+            try:
+                text = voice_local_file(sidecar, 64 * 1024)
+            except OSError:
+                text = None
+            if text is None:
+                sidecar = None
+            else:
+                try:
+                    fallback = text.decode("utf-8").strip()
+                except UnicodeError:
+                    pass
+        yield raw, fallback
+    finally:
+        if sidecar is not None:
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                logging.warning("微信语音旁路文件清理失败")
+
 
 MAX_MESSAGE_ID = 2_147_483_647
 RECALL_INDEX_TTL = 600
@@ -301,7 +380,7 @@ class Bridge:
         if action == "get_version_info":
             return dict(app_name="WeChatBridge", app_version="1.6.0", protocol_version="v11")
         if action == "get_status":
-            return dict(online=True, good=True)
+            return self.voice_status()
         if action == "get_friend_list":
             return []
         if action == "get_group_list":
@@ -553,12 +632,13 @@ class Bridge:
                 next_cleanup = monotonic() + 60
             ws = self.ws
             if isinstance(self.reader, Reader):
-                approved = {row[0] for row in self.ids.db.execute(
-                    "SELECT wxid FROM private_acl WHERE status='approved'")}
-                approved.update(self.c["owner_wxids"])
-                approved.update(self.c.get("allowed_private_wxids", ()))
-                self.reader.media_private = {user for user in approved if self.private_status(user) == "approved"}
-            if isinstance(self.reader, Reader):
+                acl = dict(self.ids.db.execute("SELECT wxid, status FROM private_acl "
+                                               "WHERE status IN ('approved', 'ignored')"))
+                self.reader.media_private = (
+                    set(self.c["owner_wxids"])
+                    | {user for user in self.c.get("allowed_private_wxids", ()) if acl.get(user) != "ignored"}
+                    | {user for user, status in acl.items() if status == "approved"}
+                )
                 self.reader.config = self.c
             names_before = self.reader.names if isinstance(self.reader, Reader) else None
             rows, commit = await asyncio.to_thread(self.reader.poll)
@@ -683,8 +763,11 @@ class Bridge:
                     event["_wx_attachment"] = attachment
                 if wav:
                     event["message"].append({"type": "record", "data": {"file": Path(wav).resolve().as_uri()}})
-                flow_kind = ("voice" if wav else "image" if image or ref_image else "video" if row.video
-                             else "file" if attachment else "card" if row.finder_meta else "text")
+                flow_kind = ("voice" if attachment and attachment["type"] == "voice" else
+                             "forward" if "_wx_forward" in event else
+                             "image" if image or ref_image else "video" if row.video else
+                             "file" if attachment else
+                             "card" if row.finder_meta or row.share_card or row.ref_share_card else "text")
                 self.reporting_id = message_id
                 self._reporting_message = event
                 try:
@@ -942,8 +1025,21 @@ class Bridge:
                 if action in {"wx_get_group_history", "wx_read_attachment", "wx_read_voice"}:
                     await self.start_read(ws, echo, action, params, group)
                     continue
-                if action in {"get_msg", "get_wx_finder", "get_forward_msg", "get_group_msg_history"}:
+                if action in QUERY:
                     data = self.query_events(action, params)
+                elif action == "get_status":
+                    kind = "group" if params.get("group_id") else "private"
+                    ident = params.get("group_id") if kind == "group" else params.get("user_id")
+                    target = None
+                    if ident:
+                        chat = group if kind == "group" else self.peer(kind, int(ident))
+                        targets = self.c["allowed_groups"] if kind == "group" else self.c["owner_wxids"]
+                        target = chat, self.group_title(chat) if chat in targets else None
+                    try:
+                        data = await asyncio.wait_for(asyncio.to_thread(self.voice_status, target), 0.65)
+                    except TimeoutError:
+                        data = dict(online=True, good=True, wx_voice_ready=False,
+                                    wx_voice_gate_reason="idle_probe_timeout")
                 else:
                     data = self.query(action, params, group)
                 if data is None:
@@ -1062,19 +1158,100 @@ class Bridge:
     def images_paused(self):
         return self.dashboard is not None and self.dashboard.pause_remaining() > 0
 
+    def voice_status(self, target=None):
+        sender = self.sender
+        if not isinstance(sender, Sender):
+            ready, reason = False, "virtual_mic_unavailable"
+        elif self.images_paused():
+            ready, reason = False, "manual_pause"
+        elif self.send_lock.locked() or sender.pending and not sender.pending.done():
+            ready, reason = False, "worker_busy"
+        else:
+            try:
+                _, pids = account_pids(sender.root)
+                ready, reason = wx_desktop.status_voice(sender.media_idle_sec, pids, self.c)
+                if ready and target is not None:
+                    chat, title = target
+                    if not title or wx_desktop._target(sender.root, chat, title) is None:
+                        ready, reason = False, "window_missing"
+            except (OSError, RuntimeError, ValueError):
+                ready, reason = False, "virtual_mic_unavailable"
+        return dict(online=True, good=True, wx_voice_ready=ready, wx_voice_gate_reason=reason)
+
+    async def deliver_voice(self, chat, raw, until, guard):
+        sender = self.sender
+        if self.images_paused():
+            raise VoiceGateDeferred("manual_pause")
+        if not isinstance(sender, Sender):
+            raise VoiceGateDeferred("virtual_mic_unavailable")
+        if sender.worker_busy():
+            raise VoiceGateDeferred("worker_busy")
+        title = self.group_title(chat)
+        if not title:
+            raise VoiceGateDeferred("window_missing")
+
+        def active():
+            return (guard() and not self.images_paused() and self.group_title(chat) == title
+                    and (chat in self.c["owner_wxids"] or chat in self.c["allowed_groups"]))
+
+        await sender.pace(chat)
+        try:
+            pcm, duration = await asyncio.wait_for(
+                asyncio.to_thread(load_voice_pcm, raw, self.c, rate=48000, channels=2), 12)
+        except TimeoutError as exc:
+            raise VoiceGateDeferred("voice_source_unavailable") from exc
+        timeout = min(75.0, max(25.0, duration + 18.0))
+        if not active() or monotonic() >= until:
+            raise VoiceGateDeferred("voice_interrupted")
+        try:
+            sent = await sender.run_worker(wx_desktop.send_voice, until, self.reader, chat, title,
+                                           self.c["bot_wxid"], pcm, self.c, sender.media_idle_sec,
+                                           guard=active, timeout=timeout)
+            if sent is not True:
+                raise RuntimeError("voice outcome unknown")
+            sender.record_send_result(True)
+        finally:
+            sender.last[chat] = monotonic()
+            self.health.changed.set()
+
+    def _prepend_reply_mention(self, chain, replies, kind):
+        if kind != "group" or not replies or any(item["type"] == "at" for item in chain):
+            return chain
+        original = self.event(replies[0])
+        if original is None or original["user_id"] == self.c["bot_self_id"]:
+            return chain
+        name = original["sender"].get("card") or original["sender"]["nickname"]
+        text = "".join(item["data"]["text"] for item in chain if item["type"] == "text").lstrip()
+        if name and text and not re.match(rf"^[@＠]{re.escape(name)}(?!\w)", text):
+            return [*segments(f"＠{name} ", True), *chain]
+        return chain
+
     async def send_chain(self, queued):
         request, arrived, inbound, generation = queued
         action, params, echo = request["action"], request["params"], request.get("echo")
         key = kind, peer = send_target(action, params)
-        if not self.allowed_peer(*key):
-            raise PermissionError
         chat = self.peer(*key)
-        chain = self.outbound_chain(action, params, key)
+        chain = self.outbound_chain(action, params, key) if chat is not None else segments(
+            params.get("message", ""), params.get("auto_escape") in (True, "true", "1"))
+        if not self.allowed_peer(*key):
+            if any(s["type"] == "record" for s in chain):
+                raise ValueError("unauthorized voice target")
+            raise PermissionError
         forward_ids = tuple(int(node["data"]["id"]) for node in params["messages"]
                             if "content" not in node["data"]) if action in FORWARD else ()
         replies = [int(s["data"]["id"]) for s in chain if s["type"] == "reply"]
-        if any(s["type"] not in {"text", "at", "reply", "face", "image"} for s in chain):
+        if any(s["type"] not in {"text", "at", "reply", "face", "image", "record"} for s in chain):
             raise ValueError("unsupported outbound segment")
+        records = [s for s in chain if s["type"] == "record"]
+        source = (records[0]["data"].get("file") or records[0]["data"].get("url")) if records else None
+        if records and (not isinstance(source, str)
+                        or not (source.startswith("base64://") or Path(source).is_absolute())
+                        or len(records) != 1 or action in FORWARD
+                        or (kind == "private" and chat not in self.c["owner_wxids"])
+                        or (kind == "group" and chat not in self.c["allowed_groups"])
+                        or any(s["type"] not in {"record", "reply", "at", "text"} for s in chain)
+                        or any(s["type"] == "text" and s["data"]["text"].strip() for s in chain)):
+            raise ValueError("unsupported voice message")
         raw_triggers = params.get("wx_trigger_message_ids", [])
         if not isinstance(raw_triggers, list) or len(raw_triggers) > 32:
             raise ValueError("invalid trigger message IDs")
@@ -1129,14 +1306,41 @@ class Bridge:
                     or any((event := self.event(mid)) is None or self.event_peer(event) != key
                            for mid in (*replies, *trigger_ids))):
                 raise PermissionError
+            if records:
+                self.rate_check(now)
+                fallback = ""
+                try:
+                    with voice_input(source) as (raw, fallback):
+                        await self.deliver_voice(chat, raw, until, guard)
+                except VoiceGateDeferred as exc:
+                    reason = str(exc)
+                    if not exc.allow_text_fallback:
+                        logging.warning("微信语音发送结果待确认 (%s)", reason)
+                        self.record_flow("out", "voice", arrived, 1500)
+                        return response(echo, 1500, {"wx_voice_deferred": reason}, "voice outcome unknown")
+                    if fallback and records[0]["data"].get("wx_voice_fallback") is False:
+                        logging.info("微信语音发送已跳过 (%s)", reason)
+                        self.record_flow("out", "voice", arrived, 1500)
+                        return response(echo, 0, {"message_id": self.message_id(time.time_ns())})
+                    if fallback:
+                        logging.info("微信语音已避让 (%s)", reason)
+                        chain = [segments(fallback, True)[0] if item["type"] == "record" else item
+                                 for item in chain if item["type"] != "text"]
+                    else:
+                        logging.info("微信语音发送已跳过 (%s)", reason)
+                        self.record_flow("out", "voice", arrived, 1500)
+                        return response(echo, 1500, {"wx_voice_deferred": reason}, "voice deferred")
+                except (TimeoutError, OSError, RuntimeError):
+                    logging.warning("微信语音发送结果待确认")
+                    self.record_flow("out", "voice", arrived, 1500)
+                    return response(echo, 1500, message="voice outcome unknown")
+                else:
+                    self.sends.append(monotonic())
+                    self.record_flow("out", "voice", arrived, 0)
+                    return response(echo, 0, {"message_id": self.message_id(time.time_ns())})
             if part is not None:
                 self.reply_parts.pop(part_key, None)
-            if kind == "group" and replies and not any(s["type"] == "at" for s in chain):
-                original = self.event(replies[0])
-                name = original["sender"].get("card") or original["sender"]["nickname"]
-                text = "".join(s["data"]["text"] for s in chain if s["type"] == "text")
-                if name and text.strip() and not re.match(rf"^[@＠]{re.escape(name)}(?!\w)", text.lstrip()):
-                    chain = [*segments(f"＠{name} ", True), *chain]
+            chain = self._prepend_reply_mention(chain, replies, kind)
 
             if any(self.c.get(key) for key in ("quiet_text_input", "quiet_text_fullscreen", "pause_on_lock")):
                 if await asyncio.to_thread(wx_desktop.text_quiet, self.c):
@@ -1295,33 +1499,48 @@ class Bridge:
 
     def status_probe(self, titles, threshold):
         if self.dashboard is not None and self.dashboard.watching():
-            alive, windows, pids = status_windows(self.sender.root, titles, include_pids=True)
-            return {"wechat_alive": alive, "account_pids": pids, "screen_locked": wx_desktop._desktop_locked(),
-                    **wx_desktop.status_input(threshold, include_gate_reason=True)}, windows
+            account = account_pids(self.sender.root)
+            alive, windows, pids = status_windows(self.sender.root, titles, include_pids=True, account=account)
+            family = account[1] if alive else ()
+            virtual_mic, voice_reason = virtual_mic_status(family, self.c)
+            input_status = wx_desktop.status_input(threshold, include_gate_reason=True)
+            locked = wx_desktop._desktop_locked()
+            visible_chat = any(any(found) for found in windows.values())
+            if virtual_mic:
+                voice_reason = ("screen_locked" if locked else "window_missing" if not visible_chat else
+                                input_status["media_gate_reason"])
+            return {"wechat_alive": alive, "account_pids": pids, "screen_locked": locked,
+                    "virtual_mic": virtual_mic, "wx_voice_gate_reason": voice_reason,
+                    "can_send_voice": virtual_mic and not locked and visible_chat and input_status["can_send_media"],
+                    **input_status}, windows
         wechat_alive, windows = status_windows(self.sender.root, titles)
         return {"wechat_alive": wechat_alive, **wx_desktop.status_input(threshold)}, windows
 
     def dashboard_selfcheck(self):
+        from dashboard import virtual_mic_readiness
+        from dashboard_data import media_health
+
         snapshot_at = self.health.snapshot_at
         window = (any(row["state"] == "open" for row in self.health.snapshot.get("windows", ()))
                   if snapshot_at is not None and monotonic() - snapshot_at <= SNAPSHOT_TTL else None)
-        result = {"database": False, "key": False, "ffmpeg": False,
-                  "ws": self.ws is not None and not self.ws.closed,
+        result = {"ffmpeg": False, "ws": self.ws is not None and not self.ws.closed,
                   "window": window}
+        _, pids = account_pids(self.reader.root)
+        result["weixin"] = bool(pids)
+        ready, reason = virtual_mic_status(pids, self.c, force_refresh=True)
+        result["virtual_mic"] = {"ok": ready, "detail": virtual_mic_readiness(ready, reason)["detail"]}
         try:
-            shard = next(iter(self.reader.shards()), None)
-            if shard is not None:
-                with (self.reader.root / shard).open("rb") as stream:
-                    page = stream.read(PAGE_SIZE)
-                result["database"] = len(page) == PAGE_SIZE
-                if result["database"]:
-                    key = self.reader.keys.get(shard) or read_keys()[shard]
-                    decrypt_page(page, bytes.fromhex(key), 1)
-                    result["key"] = True
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            pass
+            executable = wx_media.ffmpeg_executable()
+        except OSError:
+            executable = None
+        result.update(media_health(getattr(self.reader, "root", None), executable))
+        message_shard = result["shards"].get("message_0.db", {})
+        result["database"] = message_shard.get("readable", False)
+        result["key"] = message_shard.get("matched", False)
+        result["voice_key"] = result["voice"]
+        result["ffmpeg"] = result["wxgf"]
         try:
-            if executable := wx_media.ffmpeg_executable():
+            if executable and not result["ffmpeg"]:
                 result["ffmpeg"] = subprocess.run(
                     [executable, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, timeout=4,
@@ -1329,8 +1548,6 @@ class Bridge:
                 ).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             pass
-        from dashboard_data import media_health
-        result.update(media_health(getattr(self.reader, "root", None), executable if result["ffmpeg"] else None))
         return result
 
     async def run(self):

@@ -14,6 +14,8 @@
   "min_send_interval_sec": 3.0,
   "trigger_prefix": "/wx ",
   "media_idle_sec": 120.0,
+  "voice_output_device": "",
+  "voice_input_device": "",
   "allowed_private_wxids": [],
   "group_ids": {},
   "quiet_text_fullscreen": false,

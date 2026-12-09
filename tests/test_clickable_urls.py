@@ -12,6 +12,24 @@ def deliver(text):
     return "".join(part["data"]["text"] for part in delivery_plan(chain, idle=True))
 
 
+def test_outbound_removes_headings_and_rules_outside_fences():
+    text = "  ## **标题**\n---\n正文\n* * *\n~~~text\n# 保留\n---\n~~~\n#### 结尾"
+    assert deliver(text) == "标题\n正文\n~~~text\n# 保留\n---\n~~~\n结尾"
+
+
+def test_outbound_table_omits_empty_cells():
+    table = "| 城市 | 温度 | 天气 |\n| --- | --- | --- |\n| 海口 | 26℃ | |\n| 广州 | | 晴 |"
+    assert deliver(table) == "• 海口：温度 26℃\n• 广州：天气 晴"
+
+
+def test_onebot_mention_spaces_following_text_only_when_needed():
+    tag = {"type": "at", "data": {"qq": "all"}}
+    for suffix, expected in (("，你好", "，你好"), (", hello", ", hello"), ("!hello", "!hello"),
+                             ("  请确认", "  请确认"), ("请确认", " 请确认")):
+        text = {"type": "text", "data": {"text": suffix}}
+        assert delivery_plan([tag, text], True)[0]["data"]["text"] == "＠全体成员" + expected
+
+
 class ClickableURLTests(unittest.TestCase):
     def test_bold_markers_are_removed_only_from_prose(self):
         prose = "**Gemini Robotics** and **another**"

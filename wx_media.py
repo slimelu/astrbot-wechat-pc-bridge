@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime, timedelta
 import hashlib
@@ -18,6 +19,7 @@ import subprocess
 from pathlib import Path
 import socket
 import struct
+from threading import Lock
 from time import monotonic, time
 from uuid import uuid4
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -41,6 +43,8 @@ _EMOTICON_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 EMOTICON_HOSTS = _FAKE_IP_EMOTICON_HOSTS | {"vweixinf.tc.qq.com", "wxapp.tc.qq.com"}
 MAX_PIXELS = 25_000_000
 WXGF_UNAVAILABLE = object()
+_WXGF_CACHE = OrderedDict()
+_WXGF_CACHE_LOCK = Lock()
 DAT_V1 = b"\x07\x08V1\x08\x07"
 DAT_V2 = b"\x07\x08V2\x08\x07"
 IMAGE_MAGIC = {
@@ -203,11 +207,30 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
             path = account / "msg/attach" / digest / date / "Img" / (md5 + suffix)
             try:
                 with path.open("rb") as src:
+                    stat = os.fstat(src.fileno())
+                    stamp = stat.st_size, stat.st_mtime_ns
+                    cache_key = path, DATA, aes, xor
+                    with _WXGF_CACHE_LOCK:
+                        cached = _WXGF_CACHE.get(cache_key)
+                        if cached is not None:
+                            _WXGF_CACHE.move_to_end(cache_key)
+                    if cached is not None and cached[0] == stamp and cached[1].is_file():
+                        try:
+                            os.utime(cached[1])
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            return cached[1]
                     raw = src.read(MAX_IMAGE + 1)
-                if len(raw) > MAX_IMAGE or not (decoded := _decrypt_dat(raw, aes, xor)):
-                    continue
-                plain, ext = decoded
-                if ext == "wxgf":
+                    if len(raw) > MAX_IMAGE or not (decoded := _decrypt_dat(raw, aes, xor)):
+                        continue
+                    plain, ext = decoded
+                    if ext == "wxgf":
+                        latest = os.fstat(src.fileno())
+                        if stamp != (latest.st_size, latest.st_mtime_ns):
+                            continue
+                transcoded = ext == "wxgf"
+                if transcoded:
                     if wxgf_failed and variant != "thumb":
                         continue
                     if not (plain := _wxgf_png(plain)):
@@ -220,6 +243,12 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
                 if not out.exists():
                     atomic_write(out, plain)
                 os.utime(out)
+                if transcoded:
+                    with _WXGF_CACHE_LOCK:
+                        _WXGF_CACHE[cache_key] = stamp, out
+                        _WXGF_CACHE.move_to_end(cache_key)
+                        if len(_WXGF_CACHE) > 256:
+                            _WXGF_CACHE.popitem(last=False)
                 if logging.getLogger().isEnabledFor(logging.INFO):
                     try:
                         from PIL import Image

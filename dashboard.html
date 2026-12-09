@@ -225,6 +225,7 @@ mark{background:rgba(232,163,23,.28);color:inherit;border-radius:3px;padding:0 1
 .meter{height:4px;border-radius:99px;background:var(--sunken);margin-top:8px;overflow:hidden}
 .meter i{display:block;height:100%;width:var(--p,0%);background:var(--warn);border-radius:inherit;transition:width .6s var(--ease),background .3s}
 .meter[data-full="1"] i{background:var(--accent)}
+  .meter[data-paused="1"] i{background:var(--warn)}
 .ready-row{display:flex;align-items:center;gap:14px;margin:16px 0 18px;flex-wrap:wrap}
 .ready-label{font-size:12px;color:var(--text-3);font-weight:600;letter-spacing:.04em}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
@@ -540,6 +541,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const pad = (n) => String(n).padStart(2, '0');
   function clock(at) { if (at == null) return '—'; const d = new Date(at * 1000); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }
   function dur(sec) { sec = Math.max(0, Math.round(sec || 0)); const hh = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60; return hh ? hh + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s); }
+  const pauseClock = () => pad(Math.floor(S.pauseLeft / 60)) + ':' + pad(S.pauseLeft % 60);
   function ms(v) { if (v == null || !Number.isFinite(v)) return '—'; return v < 1000 ? Math.round(v) + ' ms' : (v / 1000).toFixed(v < 10000 ? 2 : 1) + ' s'; }
   const fmtInt = (n) => Number(n || 0).toLocaleString('zh-CN');
   function ago(at) { if (!at) return '—'; const s = Math.max(0, Math.round(Date.now() / 1000 - at)); if (s < 5) return '刚刚'; if (s < 60) return s + ' 秒前'; if (s < 3600) return Math.floor(s / 60) + ' 分钟前'; if (s < 86400) return Math.floor(s / 3600) + ' 小时前'; return Math.floor(s / 86400) + ' 天前'; }
@@ -565,12 +567,26 @@ document.addEventListener('DOMContentLoaded', () => {
   function pressSeg(seg, btn) { for (const b of qa('button', seg)) b.setAttribute('aria-pressed', String(b === btn)); }
 
   /* ===== 字典 ===== */
-  const REASONS = { idle: '就绪', manual_pause: '手动暂停', screen_locked: '锁屏待命', input_active: '未满闲置门槛', sensor_unavailable: '闲置传感器不可用', fullscreen_window: '全屏窗口', fullscreen_d3d: '全屏游戏', presentation_mode: '演示模式', audio_playing: '音频播放中', display_required: '应用要求常亮', gamepad_active: '手柄活动中', unknown: '等待门禁状态' };
+  const REASONS = {
+    idle: '就绪', manual_pause: '手动暂停', screen_locked: '锁屏待命', input_active: '未满闲置门槛',
+    sensor_unavailable: '闲置传感器不可用', fullscreen_window: '全屏窗口', fullscreen_d3d: '全屏游戏',
+    presentation_mode: '演示模式', audio_playing: '音频播放中', display_required: '应用要求常亮',
+    gamepad_active: '手柄活动中', virtual_mic_unavailable: '虚拟麦克风未就绪',
+    virtual_mic_unbound: '微信未绑定虚拟麦克风', voice_too_long: '语音超长已改文字',
+    voice_interrupted: '检测到键鼠操作，已取消录音', capsule_missing: '录音未触发已改文字',
+    window_missing: '独立小窗未打开', worker_busy: '发送队列忙碌', idle_probe_timeout: '门禁检测超时',
+    voice_source_unavailable: '音频源不可用', voice_database_unavailable: '消息库暂不可读',
+    foreground_denied: '无法切入聊天窗', editor_unavailable: '输入框暂不可用', draft_or_unavailable: '输入框有草稿已避让',
+    unknown: '等待门禁状态'
+  };
+  const reasonText = (reason) => (typeof reason === 'string' && reason.endsWith('_check_error'))
+    ? '门禁检测异常' : Object.hasOwn(REASONS, reason) ? REASONS[reason] : REASONS.unknown;
+  const MIC_OK = '就绪 · 闲时可发私聊与点播群语音';
   const KINDS = { text: '文本', image: '图片', voice: '语音', video: '视频', file: '文件', card: '卡片', pat: '拍一拍', recall: '撤回', message: '消息', forward: '合并转发', notice: '内部通知' };
   const WIN = { open: ['ok', '独立小窗已弹出'], minimized: ['warn', '小窗已最小化'], missing: ['idle', '未检测到小窗'], unknown: ['idle', '检测中…'] };
-  const READY = [['weixin', 'Weixin.exe', 'msg'], ['sqlite', 'SQLite 分片', 'db'], ['ffmpeg', 'FFmpeg / wxgf 高清图', 'image'], ['voice_key', '语音密钥', 'mic'], ['media_gate', '空闲发图门禁', 'hourglass']];
+  const READY = [['weixin', 'Weixin.exe', 'msg'], ['sqlite', 'SQLite 分片', 'db'], ['ffmpeg', 'FFmpeg / wxgf 高清图', 'image'], ['voice_key', '语音密钥', 'key'], ['virtual_mic', '虚拟麦克风', 'mic'], ['media_gate', '闲时媒体与语音门禁', 'hourglass']];
   const RSTATE = { ok: '就绪', warn: '需关注', fail: '不可用', unknown: '待检测' };
-  const CHECKS = { weixin: 'Weixin.exe 进程', database: '消息库 SQLite', key: '数据库密钥', ffmpeg: 'FFmpeg / wxgf 解码', voice_key: '语音密钥', ws: 'OneBot 反向 WS', window: '可见聊天窗' };
+  const CHECKS = { weixin: 'Weixin.exe 进程', database: '消息库 SQLite', key: '数据库密钥', ffmpeg: 'FFmpeg / wxgf 解码', wxgf: '高清图解码（wxgf）', voice_key: '语音密钥', virtual_mic: '虚拟麦克风', ws: 'OneBot 反向 WS', window: '可见聊天窗' };
   const LV = { debug: 'debug', info: 'info', warning: 'warn', warn: 'warn', error: 'error', critical: 'error' };
   const LVL_TAG = { debug: 'DBG', info: 'INF', warn: 'WRN', error: 'ERR' };
   const VIEWS = ['overview', 'bind', 'whitelist', 'settings'];
@@ -578,7 +594,7 @@ document.addEventListener('DOMContentLoaded', () => {
     { group: 'onebot', key: 'ws_url', label: '反向 WebSocket 地址', type: 'text', apply: 'restart', def: '', hint: 'AstrBot 等 OneBot v11 实现提供的反向 WS 入口', validate: (v) => /^wss?:\/\/\S+$/.test(v.trim()) || '需以 ws:// 或 wss:// 开头' },
     { group: 'onebot', key: 'self_id', label: '机器人 self_id', type: 'text', apply: 'restart', def: '', hint: '桥接上报给 OneBot 的机器人账号，仅数字', validate: (v) => /^\d{1,20}$/.test(v.trim()) || '仅限 1–20 位数字' },
     { group: 'onebot', key: 'token', label: 'Access Token', type: 'secret', apply: 'restart', hint: '与 OneBot 端一致；留空表示保持原密钥不变' },
-    { group: 'quiet', key: 'media_idle_sec', label: '空闲发图门槛', type: 'stepper', min: 30, max: 3600, step: 30, unit: '秒', apply: 'hot', def: 180, hint: '键鼠闲置达到该时长后，才允许发送图片 / 视频' },
+    { group: 'quiet', key: 'media_idle_sec', label: '空闲媒体门槛', type: 'stepper', min: 30, max: 3600, step: 30, unit: '秒', apply: 'hot', def: 180, hint: '键鼠闲置达到该时长后，才允许发送图片或语音' },
     { group: 'quiet', key: 'avoid_fullscreen', label: '前台全屏游戏避让', type: 'switch', apply: 'hot', def: true, hint: '全屏时也暂停普通回复，媒体继续遵循独立的空闲门槛' },
     { group: 'quiet', key: 'pause_on_lock', label: '锁屏时暂停发送', type: 'switch', apply: 'hot', def: true, hint: '屏幕锁定期间仅收不发，解锁后自动恢复' },
     { group: 'quiet', key: 'send_interval_ms', label: '发送最小间隔', type: 'stepper', min: 300, max: 10000, step: 100, unit: '毫秒', apply: 'hot', def: 1200, hint: '出站消息单队列串行，两条之间至少间隔这么久' }
@@ -675,10 +691,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function pulseState(st) {
     if (S.mode === 'probe' || !st) return { tone: 'idle', title: '连接中…', detail: '' };
     if (S.offline) return { tone: 'fail', title: '后端无响应', detail: '最后采集 ' + ago(S.statusAt / 1000) };
-    if (S.pauseLeft > 0) return { tone: 'warn', title: '发图已暂停', detail: dur(S.pauseLeft) + ' 后自动恢复' };
+    if (S.pauseLeft > 0) return { tone: 'warn', title: '媒体已暂停', detail: pauseClock() + ' 后自动恢复' };
     if (st.ws_connected === false) return { tone: 'fail', title: 'OneBot 未连接', detail: '自动重连中 · 第 ' + (st.ws_reconnects == null ? 0 : st.ws_reconnects) + ' 次' };
     if (st.media_gate_reason === 'screen_locked') return { tone: 'info', title: '锁屏待命', detail: '解锁后恢复发送媒体' };
-    return { tone: 'ok', title: '运行中', detail: st.can_send_media ? '发图门禁就绪' : '媒体延后 · ' + (REASONS[st.media_gate_reason] || '等待门禁') };
+    return { tone: 'ok', title: '运行中', detail: st.can_send_media ? '媒体门禁就绪' : '媒体延后 · ' + reasonText(st.media_gate_reason) };
   }
   function renderPulse() {
     const st = S.status; const p = pulseState(st);
@@ -693,9 +709,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } else $('acct').hidden = true;
     const paused = S.pauseLeft > 0;
     setIcon($('pause-ic'), paused ? 'play' : 'pause');
-    txt('pause-l', paused ? '恢复 · ' + dur(S.pauseLeft) : '暂停 15m');
+    txt('pause-l', paused ? '恢复媒体 · ' + pauseClock() : '暂停 15m');
     $('btn-pause').classList.toggle('warm', paused);
-    $('btn-pause').title = paused ? '立即恢复默认发图门禁' : '暂停发送图片 / 视频 15 分钟（文本照常）';
+    $('btn-pause').title = paused ? '立即恢复默认媒体门禁' : '暂停发送图片 / 语音 15 分钟（文本照常）';
     txt('sf-age', S.statusAt ? ago(S.statusAt / 1000) : '—');
   }
 
@@ -707,10 +723,11 @@ document.addEventListener('DOMContentLoaded', () => {
     statusBusy = true;
     try {
       const d = await call('GET', '/api/status');
+      if (document.hidden || S.locked) return;
       S.offline = false; applyStatus(d);
       if (S.view === 'whitelist' && ++S.wlTick % 4 === 0) loadWhitelist(true);
-    } catch (e) { if (e.status !== 401) { S.offline = true; renderPulse(); } }
-    finally { statusBusy = false; if (!document.hidden && !S.locked) statusTimer = setTimeout(pollStatus, 2000); }
+    } catch (e) { if (e.status !== 401 && !document.hidden) { S.offline = true; renderPulse(); } }
+    finally { statusBusy = false; if (!document.hidden && !S.locked) statusTimer = setTimeout(pollStatus, 3000); }
   }
   function applyStatus(d) {
     S.status = d || {}; S.statusAt = Date.now();
@@ -736,14 +753,19 @@ document.addEventListener('DOMContentLoaded', () => {
       if (typeof v === 'object') return { state: v.state || (v.ok == null ? 'unknown' : v.ok ? 'ok' : 'fail'), detail: v.detail };
       return null;
     };
+    const reported = (v) => {
+      const it = norm(v);
+      return it && it.state !== 'unknown' ? it : null;
+    };
     const t = Date.now() / 1000; const out = {};
     const pids = Array.isArray(st.account_pids) ? st.account_pids : null;
-    out.weixin = norm(r.weixin) || norm(ck.weixin) || (pids ? (pids.length ? { state: 'ok', detail: '检测到 ' + pids.length + ' 个微信进程' } : { state: 'fail', detail: '未发现微信进程' }) : null);
-    out.sqlite = norm(r.sqlite) || norm(ck.database) || (st.last_decrypt_at ? { state: t - st.last_decrypt_at < 600 ? 'ok' : 'warn', detail: '最近解密 ' + ago(st.last_decrypt_at) } : null);
-    out.ffmpeg = norm(r.ffmpeg) || norm(ck.ffmpeg);
-    out.voice_key = norm(r.voice_key) || norm(ck.voice_key);
+    out.weixin = reported(r.weixin) || norm(ck.weixin) || (pids ? (pids.length ? { state: 'ok', detail: '检测到 ' + pids.length + ' 个微信进程' } : { state: 'fail', detail: '未发现微信进程' }) : null);
+    out.sqlite = reported(r.sqlite) || norm(ck.database) || (st.last_decrypt_at ? { state: t - st.last_decrypt_at < 600 ? 'ok' : 'warn', detail: '最近解密 ' + ago(st.last_decrypt_at) } : null);
+    out.ffmpeg = reported(r.ffmpeg) || norm(ck.ffmpeg);
+    out.voice_key = reported(r.voice_key) || norm(ck.voice_key);
+    out.virtual_mic = reported(r.virtual_mic) || norm(ck.virtual_mic);
     const paused = S.pauseLeft > 0; const reason = paused ? 'manual_pause' : (st.media_gate_reason || 'unknown');
-    out.media_gate = { state: st.can_send_media && !paused ? 'ok' : reason === 'unknown' ? 'unknown' : 'warn', detail: REASONS[reason] || reason };
+    out.media_gate = { state: st.can_send_media && !paused ? 'ok' : reason === 'unknown' ? 'unknown' : 'warn', detail: reasonText(reason) };
     for (const k of Object.keys(out)) if (!out[k] || !RSTATE[out[k].state]) out[k] = { state: 'unknown', detail: out[k] && out[k].detail };
     return out;
   }
@@ -751,21 +773,43 @@ document.addEventListener('DOMContentLoaded', () => {
     $(id).dataset.tone = tone; txt(id + '-v', value); txt(id + '-s', sub);
     if (label) txt(id + '-l', label);
   }
+  function renderPauseCountdown() {
+    const left = pauseClock();
+    txt('pause-l', '恢复媒体 · ' + left);
+    if (!S.offline && S.status) txt('pulse-d', left + ' 后自动恢复');
+    if (S.view === 'overview') {
+      txt('m-gate-s', '发图与语音已暂停 · ' + left + ' 后恢复');
+      $('m-gate-bar').style.setProperty('--p', (S.pauseLeft / 900 * 100).toFixed(1) + '%');
+    }
+  }
+  function renderMediaGate(st) {
+    const paused = S.pauseLeft > 0;
+    const bar = $('m-gate-bar');
+    bar.parentElement.dataset.paused = paused ? '1' : '0';
+    if (paused) {
+      setMetric('m-gate', 'warn', reasonText('manual_pause'), '');
+      renderPauseCountdown();
+      return;
+    }
+    const reason = st.media_gate_reason || 'unknown';
+    const ready = !!st.can_send_media;
+    const idle = st.idle_sec, th = st.media_idle_sec;
+    const timing = '已闲置 ' + (idle == null ? '—' : dur(idle)) + ' / ' + (th == null ? '—' : dur(th));
+    const subtitle = !ready ? timing : st.can_send_voice
+      ? timing + ' · 发图/语音就绪'
+      : timing + ' · 仅发图（' + reasonText(st.wx_voice_gate_reason) + '）';
+    setMetric('m-gate', ready ? 'ok' : reason === 'unknown' ? 'idle' : 'warn', ready ? '就绪' : reasonText(reason), subtitle);
+    const pct = idle == null || !th ? 0 : Math.min(100, idle / th * 100);
+    bar.style.setProperty('--p', pct.toFixed(1) + '%');
+    bar.parentElement.dataset.full = pct >= 100 ? '1' : '0';
+  }
   function quant(sorted, q) { return sorted.length ? sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)] : null; }
   function renderOverview() {
     const st = S.status; if (!st) return;
     txt('ov-stamp', st.updated_at ? '采集于 ' + clock(st.updated_at) : '等待首次采集');
     const ws = st.ws_connected;
     setMetric('m-ws', ws == null ? 'idle' : ws ? 'ok' : 'fail', ws == null ? '—' : ws ? '已连接' : '已断开', '重连 ' + (st.ws_reconnects == null ? '—' : st.ws_reconnects) + ' · 尝试 ' + (st.ws_attempts == null ? '—' : st.ws_attempts));
-    const paused = S.pauseLeft > 0;
-    const reason = paused ? 'manual_pause' : (st.media_gate_reason || 'unknown');
-    const ready = !!st.can_send_media && !paused;
-    const idle = st.idle_sec, th = st.media_idle_sec;
-    setMetric('m-gate', ready ? 'ok' : reason === 'unknown' ? 'idle' : 'warn', ready ? '就绪' : (REASONS[reason] || '门禁检查失败'),
-      paused ? '剩余 ' + dur(S.pauseLeft) + ' 自动恢复' : idle == null ? '闲置时长未知' : '已闲置 ' + dur(idle) + ' / 门槛 ' + dur(th));
-    const pct = paused || idle == null || !th ? 0 : Math.min(100, idle / th * 100);
-    $('m-gate-bar').style.setProperty('--p', pct.toFixed(1) + '%');
-    $('m-gate-bar').parentElement.dataset.full = pct >= 100 ? '1' : '0';
+    renderMediaGate(st);
     const ev = Array.isArray(st.events) ? st.events : [];
     const nin = ev.filter((e) => e.direction === 'in').length;
     if (st.stats && st.stats.today_in != null) setMetric('m-tr', 'ok', fmtInt(st.stats.today_in + (st.stats.today_out || 0)), '收 ' + fmtInt(st.stats.today_in) + ' · 发 ' + fmtInt(st.stats.today_out), '今日收发');
@@ -776,7 +820,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const rd = readiness(st);
     for (const k of Object.keys(readyEls)) {
       const it = rd[k] || { state: 'unknown' }; const r = readyEls[k];
-      r.el.dataset.tone = it.state; r.stTxt.textContent = RSTATE[it.state];
+      r.el.dataset.tone = it.state; r.stTxt.textContent = k === 'virtual_mic' && it.state === 'warn' ? '未绑定' : RSTATE[it.state];
       r.el.querySelector('.dot').className = 'dot ' + (it.state === 'unknown' ? '' : it.state);
       r.el.title = r.label + '：' + (it.detail ? mask(it.detail) : RSTATE[it.state]);
     }
@@ -837,12 +881,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ===== 日志 ===== */
-  let logTimer = 0;
+  let logTimer = 0, logBusy = false, renderedLogs = null;
   async function pollLogs(force) {
     clearTimeout(logTimer);
-    if (S.view !== 'overview' || document.hidden || S.locked || S.mode === 'probe' || S.logsAvail === false) { if (force) renderLogs(); return; }
+    if (S.view !== 'overview' || document.hidden || S.locked || S.mode === 'probe') return;
+    if (S.logsAvail === false) { if (force) renderLogs(); return; }
+    if (logBusy) return;
+    logBusy = true;
     try {
       const d = await call('GET', '/api/logs?after=' + S.logSeq);
+      if (document.hidden || S.locked || S.view !== 'overview') return;
       const items = Array.isArray(d.items) ? d.items : [];
       for (const it of items) {
         const seq = Number(it.seq) || 0;
@@ -854,20 +902,42 @@ document.addEventListener('DOMContentLoaded', () => {
       S.logsAvail = true;
       if (items.length || force) renderLogs();
     } catch (e) {
-      if (e.status === 404 || e.status === 405 || e.status === 415) { S.logsAvail = false; renderLogs(); return; }
+      if (e.status === 404 || e.status === 405 || e.status === 415) {
+        S.logsAvail = false;
+        if (!document.hidden && !S.locked && S.view === 'overview') renderLogs();
+      }
+    } finally {
+      logBusy = false;
+      if (!document.hidden && !S.locked && S.view === 'overview' && S.logsAvail !== false) {
+        logTimer = setTimeout(pollLogs, 5000);
+      }
     }
-    logTimer = setTimeout(pollLogs, 3000);
   }
   function renderLogs() {
     const body = $('log-body');
     const counts = { all: S.logs.length, info: 0, warn: 0, error: 0 };
     for (const l of S.logs) if (counts[l.lv] != null) counts[l.lv]++;
     for (const b of qa('button', $('log-level'))) { const c = b.querySelector('.cnt'); if (c) c.textContent = String(counts[b.dataset.v] || 0); }
-    if (S.logsAvail === false) { body.replaceChildren(emptyState('terminal', '后端暂未开放日志接口', '接入 GET /api/logs 后，这里会实时滚动脱敏日志')); return; }
+    if (S.logsAvail === false) {
+      renderedLogs = null;
+      body.replaceChildren(emptyState('terminal', '后端暂未开放日志接口', '接入 GET /api/logs 后，这里会实时滚动脱敏日志'));
+      return;
+    }
     const q = S.logQuery.trim(); const ql = q.toLowerCase(); const lvl = S.logLevel;
     const rows = S.logs.filter((l) => (lvl === 'all' || l.lv === lvl) && (!q || l.msg.toLowerCase().includes(ql))).slice(-300);
-    body.replaceChildren(...(rows.length ? rows.map((l) => h('div', { class: 'll ' + l.lv }, h('span', { class: 'l-t', text: clock(l.at) }), h('span', { class: 'l-v', text: LVL_TAG[l.lv] }), h('span', { class: 'l-m' }, mark(l.msg, q))))
-      : [emptyState('search', S.logsAvail == null ? '正在读取日志…' : (q || lvl !== 'all') ? '没有匹配的日志' : '暂无日志', '')]));
+    const logNode = (l) => h('div', { class: 'll ' + l.lv }, h('span', { class: 'l-t', text: clock(l.at) }), h('span', { class: 'l-v', text: LVL_TAG[l.lv] }), h('span', { class: 'l-m' }, mark(l.msg, q)));
+    const old = renderedLogs && renderedLogs.q === q && renderedLogs.lvl === lvl ? renderedLogs.rows : [];
+    const start = old.indexOf(rows[0]);
+    const kept = start < 0 ? [] : old.slice(start);
+    if (kept.length && kept.every((row, i) => row === rows[i])) {
+      for (let i = 0; i < start; i++) body.firstElementChild.remove();
+      body.append(...rows.slice(kept.length).map(logNode));
+    } else {
+      body.replaceChildren(...(rows.length ? rows.map(logNode) : [
+        emptyState('search', S.logsAvail == null ? '正在读取日志…' : (q || lvl !== 'all') ? '没有匹配的日志' : '暂无日志', '')
+      ]));
+    }
+    renderedLogs = { q, lvl, rows };
     if (S.follow) body.scrollTop = body.scrollHeight;
   }
   function setFollow(on) { S.follow = on; $('log-follow').setAttribute('aria-pressed', String(on)); $('log-jump').hidden = on; if (on) { const b = $('log-body'); b.scrollTop = b.scrollHeight; } }
@@ -882,7 +952,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   function showCheck() {
     const pop = $('pop'); const r = S.check.r;
-    const keys = Object.keys(CHECKS).filter((k) => k in r).concat(Object.keys(r).filter((k) => !(k in CHECKS)));
+    const keys = Object.keys(CHECKS).filter((k) => {
+      if (!Object.hasOwn(r, k)) return false;
+      const v = r[k];
+      return v === null || typeof v === 'boolean' ||
+        (v && typeof v === 'object' && (v.ok === null || typeof v.ok === 'boolean'));
+    });
     let fail = 0, ok = 0;
     const items = keys.map((k) => {
       const raw = r[k]; const v = raw && typeof raw === 'object' ? raw : { ok: raw };
@@ -907,7 +982,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const r = await call('POST', resume ? '/api/resume' : '/api/pause', {});
       S.pauseLeft = Number(r.pause_remaining_sec) || 0; if (S.status) S.status.pause_remaining_sec = S.pauseLeft;
       renderPulse(); if (S.view === 'overview') renderOverview();
-      toast(resume ? '已恢复默认发图门禁' : '已暂停发送图片 / 视频 15 分钟，文本照常', { tone: resume ? 'ok' : 'warn' });
+      toast(resume ? '已恢复默认发图与语音门禁' : '已暂停发图与语音 15 分钟，文本回复照常', { tone: resume ? 'ok' : 'warn' });
+      if (resume) pollStatus();
     } catch (e) { if (e.status !== 401) toast(errText(e), { tone: 'fail' }); }
     busy(b, false);
   }
@@ -1017,7 +1093,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     $('owner-slot').replaceChildren(d.owner ? sessionCard(d.owner, true) : h('div', { class: 'card' }, emptyState('user', '尚未设置主人账号', '在桥接配置中指定主人私聊后，这里会显示专属卡片', true)));
-    $('sessions').replaceChildren(...(d.items.length ? d.items.map((it) => sessionCard(it, false)) : [h('div', { class: 'card span' }, emptyState('users', '还没有授权任何群聊', '从左侧列表点「授权」，或使用「手动录入」'))]));
+    $('sessions').replaceChildren(...(d.items.length ? d.items.map((it) => sessionCard(it, false)) : [h('div', { class: 'card span' }, emptyState('users', '还没有授权任何会话', '从左侧列表点「授权」，或使用「手动录入」'))]));
     txt('wl-n', d.items.length + ' 个');
     renderSum();
   }
@@ -1063,7 +1139,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       await call('POST', '/api/whitelist/add', { id: it.id, type: it.type, name: it.name, onebot_id: it.onebot || '' });
       await loadWhitelist(false);
-      toast(undo ? '已恢复「' + it.name + '」' : '已授权「' + it.name + '」，正在为其弹出独立小窗');
+      toast(undo ? '已恢复「' + it.name + '」' : '已授权「' + it.name + '」，请在电脑端微信双击该会话弹出独立小窗');
       return true;
     } catch (e) { if (e.status !== 401) toast(e.status === 409 ? '该会话已在白名单中' : errText(e), { tone: 'fail' }); renderContacts(); return false; }
   }
@@ -1347,7 +1423,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const wasDemo = retry;
       S.mode = 'live'; setModeUI(); if (wasDemo) resetData();
       if (r.locked) { showLogin(); return; }
-      applyStatus(r.data); statusTimer = setTimeout(pollStatus, 2000); enterView(S.view);
+      applyStatus(r.data); statusTimer = setTimeout(pollStatus, 3000); enterView(S.view);
       if (retry) toast('已连接到桥接后端');
     } else {
       S.mode = 'demo'; setModeUI();
@@ -1397,7 +1473,7 @@ document.addEventListener('DOMContentLoaded', () => {
       [14, 'info', () => '出站 · 私聊「主人（示例）」' + pick(['文本', '图片', '语音']) + ' → 已投递独立小窗（' + rnd(140, 1900) + ' ms）'],
       [18, 'info', () => 'SQLite 增量解密 message_' + rnd(0, 4) + '.db · 新增 ' + rnd(1, 9) + ' 条'],
       [12, 'debug', () => '独立窗巡检 · 可见 ' + rnd(3, 5) + ' / 5 · 耗时 ' + rnd(8, 40) + ' ms'],
-      [5, 'warn', () => '发图门禁 · 检测到全屏 D3D 应用，延后 1 张图片'],
+      [5, 'warn', () => '空闲媒体门禁 · 检测到全屏 D3D 应用，延后 1 张图片'],
       [4, 'warn', () => 'wxgf 高清图解码回退为缩略图（原图分片尚未落盘）'],
       [4, 'info', () => '语音转写跳过：语音密钥未就绪 · 会话 wxid_' + hex(12)],
       [2, 'error', () => 'OneBot WS 心跳超时，2 s 后重连'],
@@ -1426,9 +1502,10 @@ document.addEventListener('DOMContentLoaded', () => {
       return {
         updated_at: tt, ws_connected: true, ws_reconnects: 2, ws_attempts: 5, last_decrypt_at: st.decryptAt, account_pids: [11824],
         idle_sec: st.idle, media_idle_sec: settings.media_idle_sec, can_send_media: reason === 'idle', media_gate_reason: reason, pause_remaining_sec: paused,
+        can_send_voice: reason === 'idle', wx_voice_gate_reason: 'idle',
         windows: allW().map((w) => ({ state: w.window })), events: st.events.slice(),
         account: { masked: acc.label, nickname: acc.nickname }, stats: { today_in: st.tin, today_out: st.tout },
-        readiness: { weixin: { state: 'ok', detail: '进程 1 个 · 已登录' }, sqlite: { state: 'ok', detail: '6 个分片 · 增量解密中' }, ffmpeg: { state: 'ok', detail: 'FFmpeg 可用 · wxgf 高清图解码正常' }, voice_key: { state: 'warn', detail: '未获取 · 语音转文字暂不可用' } }
+        readiness: { weixin: { state: 'ok', detail: '进程 1 个 · 已登录' }, sqlite: { state: 'ok', detail: '6 个分片 · 增量解密中' }, ffmpeg: { state: 'ok', detail: 'FFmpeg 可用 · wxgf 高清图解码正常' }, voice_key: { state: 'warn', detail: '未获取 · 语音转文字暂不可用' }, virtual_mic: { state: 'ok', detail: MIC_OK } }
       };
     }
     const allW = () => [wl.owner].concat(wl.items);
@@ -1440,9 +1517,9 @@ document.addEventListener('DOMContentLoaded', () => {
       switch (method + ' ' + p) {
         case 'GET /api/status': return status();
         case 'GET /api/logs': { const after = Number(u.searchParams.get('after')) || 0; return { items: st.logs.filter((l) => l.seq > after) }; }
-        case 'POST /api/selfcheck': await sleep(500); return { weixin: true, database: true, key: true, ffmpeg: true, voice_key: { ok: false, detail: '未获取 · 保持微信登录后重试' }, ws: true, window: { ok: true, detail: '可见 ' + allW().filter((w) => w.window === 'open').length + ' / ' + allW().length } };
+        case 'POST /api/selfcheck': await sleep(500); return { weixin: true, database: true, key: true, ffmpeg: true, wxgf: true, voice_key: { ok: false, detail: '未获取 · 保持微信登录后重试' }, virtual_mic: { ok: true, detail: MIC_OK }, ws: true, window: { ok: true, detail: '可见 ' + allW().filter((w) => w.window === 'open').length + ' / ' + allW().length } };
         case 'POST /api/pause': st.pausedUntil = now() + 900; pushLog('warn', '手动暂停发送媒体 15 分钟'); return { pause_remaining_sec: 900 };
-        case 'POST /api/resume': st.pausedUntil = 0; pushLog('info', '已恢复默认发图门禁'); return { pause_remaining_sec: 0 };
+        case 'POST /api/resume': st.pausedUntil = 0; pushLog('info', '已恢复默认媒体门禁'); return { pause_remaining_sec: 0 };
         case 'GET /api/accounts': return accResp();
         case 'POST /api/accounts/scan': await sleep(600); activeAcc().last_seen = now(); return accResp();
         case 'POST /api/accounts/bind': {
@@ -1458,8 +1535,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (body.id === wl.owner.id || wl.items.some((x) => x.id === body.id)) throw new HttpError(409);
           const c = contacts.find((x) => x.id === body.id);
           wl.items.push({ id: body.id, name: body.name || body.id, type: body.type === 'private' ? 'private' : 'group', members: c && c.members ? c.members : null, onebot_id: body.onebot_id || '', window: 'missing', window_checked_at: now() });
-          setTimeout(() => { const it = wl.items.find((x) => x.id === body.id); if (it) { it.window = 'open'; it.window_checked_at = now(); } }, 4500);
-          pushLog('info', '白名单新增「' + (body.name || body.id) + '」，正在弹出独立小窗'); return { ok: true };
+          return { ok: true };
         }
         case 'POST /api/whitelist/remove': wl.items = wl.items.filter((x) => x.id !== body.id); return { ok: true };
         case 'POST /api/whitelist/map': { const it = allW().find((x) => x.id === body.id); if (!it) throw new HttpError(404); it.onebot_id = String(body.onebot_id || ''); return { ok: true }; }
@@ -1525,9 +1601,15 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (e.key === '/') { const t = S.view === 'whitelist' ? $('ct-q') : S.view === 'overview' ? $('log-q') : null; if (t) { e.preventDefault(); t.focus(); t.select(); } }
   });
   setInterval(() => {
+    if (document.hidden) return;
     if (S.locked || S.mode === 'probe') return;
-    if (S.pauseLeft > 0) { S.pauseLeft--; if (S.status) S.status.pause_remaining_sec = S.pauseLeft; if (S.view === 'overview') renderOverview(); }
-    renderPulse();
+    if (S.pauseLeft > 0) {
+      S.pauseLeft--;
+      renderPauseCountdown();
+      if (S.pauseLeft === 0) pollStatus();
+    } else {
+      txt('sf-age', S.statusAt ? ago(S.statusAt / 1000) : '—');
+    }
   }, 1000);
 
   /* ===== 初始化 ===== */
@@ -1644,7 +1726,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
         <div class="metrics">
           <article class="card metric" id="m-ws" data-tone="idle"><div class="m-top"><span class="m-ic"><svg class="i"><use href="#i-plug"/></svg></span><span>OneBot 反向 WS</span></div><div class="m-v" id="m-ws-v">—</div><div class="m-s num" id="m-ws-s">—</div></article>
-          <article class="card metric" id="m-gate" data-tone="idle"><div class="m-top"><span class="m-ic"><svg class="i"><use href="#i-hourglass"/></svg></span><span>发图门禁</span></div><div class="m-v" id="m-gate-v">—</div><div class="m-s num" id="m-gate-s">—</div><div class="meter" data-full="0"><i id="m-gate-bar"></i></div></article>
+          <article class="card metric" id="m-gate" data-tone="idle"><div class="m-top"><span class="m-ic"><svg class="i"><use href="#i-hourglass"/></svg></span><span>闲时媒体与语音门禁</span></div><div class="m-v" id="m-gate-v">—</div><div class="m-s num" id="m-gate-s">—</div><div class="meter" data-full="0"><i id="m-gate-bar"></i></div></article>
           <article class="card metric" id="m-tr" data-tone="idle"><div class="m-top"><span class="m-ic"><svg class="i"><use href="#i-swap"/></svg></span><span id="m-tr-l">今日收发</span></div><div class="m-v" id="m-tr-v">—</div><div class="m-s num" id="m-tr-s">—</div></article>
           <article class="card metric" id="m-lat" data-tone="idle"><div class="m-top"><span class="m-ic"><svg class="i"><use href="#i-gauge"/></svg></span><span>耗时中位数</span></div><div class="m-v" id="m-lat-v">—</div><div class="m-s num" id="m-lat-s">—</div></article>
         </div>
@@ -1722,7 +1804,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="wl-right">
             <div class="wl-sum" id="wl-sum"></div>
             <div id="owner-slot"></div>
-            <div class="sec-h"><h2>已授权群聊</h2><span class="muted num" id="wl-n"></span></div>
+            <div class="sec-h"><h2>已授权会话</h2><span class="muted num" id="wl-n"></span></div>
             <div class="sessions" id="sessions"></div>
           </div>
         </div>
@@ -1762,7 +1844,7 @@ document.addEventListener('DOMContentLoaded', () => {
       <div class="seg" id="mf-type" role="group" aria-label="会话类型"><button type="button" data-v="group" aria-pressed="true">群聊</button><button type="button" data-v="private" aria-pressed="false">私聊</button></div>
     </div>
     <label class="fld"><span class="fl">显示名称</span><input class="input" id="mf-name" maxlength="64" placeholder="仅用于控制台展示" autocomplete="off"></label>
-    <label class="fld"><span class="fl">微信会话 ID</span><input class="input mono" id="mf-id" maxlength="96" placeholder="群聊会话 ID，以 @chatroom 结尾" spellcheck="false" autocomplete="off"><span class="fh">可在桥接日志的「未授权会话」提示中找到；保存后桥接会尝试为它弹出独立小窗。</span></label>
+    <label class="fld"><span class="fl">微信会话 ID</span><input class="input mono" id="mf-id" maxlength="96" placeholder="群聊会话 ID，以 @chatroom 结尾" spellcheck="false" autocomplete="off"><span class="fh">可在桥接日志的「未授权会话」提示中找到；授权后请在微信双击该会话打开独立小窗。</span></label>
     <label class="fld"><span class="fl" id="mf-ob-l">OneBot 群号<em>可选</em></span><input class="input mono" id="mf-ob" inputmode="numeric" maxlength="20" placeholder="留空则由桥接自动分配映射" autocomplete="off"></label>
     <p class="form-err" id="mf-err" role="alert"></p>
   </form>

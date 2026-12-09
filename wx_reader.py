@@ -17,6 +17,7 @@ from runtime import STATE
 from wx_crypto.mention_metadata import parse_source_mentions
 from wx_crypto.reader_snapshot import CONTACT, fingerprint, read_keys, snapshot
 from wx_crypto.message_content import Payloads, decode_text, strip_sender_prefix, xml_node
+from wx_crypto.sqlcipher_snapshot import SnapshotError
 from wx_document import valid_title
 from wx_crypto.app_metadata import document_metadata, finder_card, finder_details, xml_int
 from wx_media import WXGF_UNAVAILABLE, cache_emoticon, cache_image, cached_emoticon_path, media_keys, video_files
@@ -152,10 +153,14 @@ def share(app, title, kind, appinfo=None, *, require_link=False):
     title = title.strip()
     if require_link and not title:
         return None
-    if card := app_share_card(app, title, appinfo):
+    card = app_share_card(app, title, appinfo)
+    return render_share(title, kind, card) if card or not require_link else None
+
+
+def render_share(title, kind, card):
+    if card:
         return f"[分享: {card['title']}] {card['url']} {card['desc']}".rstrip()
-    title = title or "未命名"
-    return None if require_link else f"[{'小程序' if kind in (33, 36) else '分享卡片'}：{title}]"
+    return f"[{'小程序' if kind in (33, 36) else '分享卡片'}：{title or '未命名'}]"
 
 
 def file_label(title):
@@ -215,6 +220,8 @@ def chat_record(app, title, limit_items=MAX_RECORD_ITEMS, limit_chars=2000):
             content = " ".join((item.findtext("datadesc") or "").split())
             if kind != 1 and not content:
                 content = "[消息]"
+        elif kind in (5, 8, 17) and (item_title := " ".join((item.findtext("datatitle") or "").split())):
+            content = f"{content} {item_title[:80]}"
         lines.append(f"{who}：{content}")
     result = "\n".join(lines)
     return result[:limit_chars - 1] + "…" if len(result) > limit_chars else result
@@ -272,7 +279,7 @@ def quoted_app(ref, kind):
 
 def quote(ref, question, display_name):
     if ref is None:
-        return question, "", None, False
+        return question, "", None, False, None, None
     packed_type = xml_int(ref, "type")
     kind, subtype = packed_type & 0xFFFFFFFF, packed_type >> 32
     sender = next((user for field in ("chatusr", "fromusr")
@@ -286,7 +293,10 @@ def quote(ref, question, display_name):
     if feed is None and "<finderFeed" in raw:
         feed = embedded.node("finderFeed")
     finder = finder_details(feed) if feed is not None else None
-    if kind in QUOTED_MEDIA:
+    ref_share_card = None
+    if kind == 48:
+        summary = location_text([raw])
+    elif kind in QUOTED_MEDIA:
         summary = QUOTED_MEDIA[kind]
     elif finder is not None:
         summary = finder_card(finder)
@@ -303,7 +313,8 @@ def quote(ref, question, display_name):
             appinfo = ref.find("content/msg/appinfo")
             if appinfo is None:
                 appinfo = embedded.node("appinfo")
-            summary = share(inner, title, inner_kind, appinfo)
+            ref_share_card = app_share_card(inner, title, appinfo)
+            summary = render_share(title.strip(), inner_kind, ref_share_card)
     elif kind == 49 and subtype == 6:
         summary = file_label("")
     elif kind == 49 or "<appmsg" in raw:
@@ -320,9 +331,26 @@ def quote(ref, question, display_name):
             if finder is None and kind == 49 and (inner is None or subtype == 51 or inner_kind == 51):
                 media_kind = 49
             result = question, str(server_id), (sender, xml_int(ref, "createtime"), summary), media_kind
-            return (*result, finder) if finder is not None else result
+            return (*result, finder, ref_share_card)
     # No stable original ID: embedded quote XML can contain already recalled material.
-    return question, "", None, False
+    return question, "", None, False, None, None
+
+
+def voice_text(parsed):
+    for voice in parsed.nodes("voicetrans"):
+        if transcript := " ".join((voice.get("transtext") or voice.text or "").split())[:500]:
+            return f"[语音：{transcript}]"
+    return "[语音消息]"
+
+
+def image_candidates(row):
+    created, body, compressed, packed = row
+    hashes = [match.decode().lower() for match in IMAGE_HASH.findall(packed)] if isinstance(packed, bytes) else []
+    parsed = body if isinstance(body, Payloads) else Payloads(body, compressed)
+    for image in parsed.nodes("img"):
+        if re.fullmatch(r"[0-9a-fA-F]{32}", md5 := image.get("md5", "")):
+            hashes.append(md5.lower())
+    return created, tuple(dict.fromkeys(hashes))
 
 
 def is_recall(*payloads):
@@ -504,7 +532,12 @@ class Reader:
                     if not pending_media:
                         stamps[name] = stamp
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
-                warning = name, type(exc).__name__
+                error_type = type(exc).__name__
+                if isinstance(exc, SnapshotError):
+                    error_type = "snapshot_validation_failed"
+                elif isinstance(exc, ValueError):
+                    error_type = "snapshot_changed" if exc.args == ("snapshot_changed",) else "invalid_snapshot_value"
+                warning = name, error_type
                 if warning not in self.warned:
                     logging.warning("%s 快照暂不可用，下轮再读 (%s)", *warning)
                     self.warned.add(warning)
@@ -653,7 +686,8 @@ class Reader:
                 finder, ref_finder = result[5:7] if len(result) > 5 else (None, None)
                 forward_videos = result[7] if len(result) > 7 else None
                 forward_cards = None
-                share_card = ref_share_card = None
+                share_card = None
+                ref_share_card = result[8] if allow_media and len(result) > 8 else None
                 if allow_media and base == 49 and text.startswith("[合并转发："):
                     app = parsed.node("appmsg")
                     if app is not None:
@@ -680,6 +714,7 @@ class Reader:
                         shard, table, target, ref_media and allow_media)
                     if ref is RECALL:
                         quote_meta, ref_media, ref_emoji, ref_finder = None, False, None, None
+                        ref_share_card = None
                     elif ref:
                         ref_sender, ref_created, *media = ref
                         xml_sender, xml_created, summary = quote_meta
@@ -704,14 +739,6 @@ class Reader:
                                 if stored and len(stored) > 5 and stored[5] is not None:
                                     ref_finder = stored[5]
                                     quote_meta = (*quote_meta[:2], stored[0])
-                    if allow_media and quote_meta and quote_meta[2].startswith("[分享: "):
-                        app = parsed.node("appmsg")
-                        refer = app.find("refermsg") if app is not None else None
-                        if refer is not None:
-                            _, inner, embedded = quoted_app(refer, xml_int(refer, "type") & 0xFFFFFFFF)
-                            if inner is not None:
-                                ref_share_card = app_share_card(inner, inner.findtext("title") or "",
-                                                               embedded.node("appinfo"))
                 image = None
                 wxgf_unavailable = False
                 if picture:
@@ -921,24 +948,19 @@ class Reader:
         return (None,)
 
     def cached_image(self, digest, row, *, allow_thumb=True):
-        created, body, compressed, packed = row
-        hashes = [m.decode().lower() for m in IMAGE_HASH.findall(packed)] if isinstance(packed, bytes) else []
-        parsed = body if isinstance(body, Payloads) else Payloads(body, compressed)
-        for image in parsed.nodes("img"):
-            if re.fullmatch(r"[0-9a-fA-F]{32}", md5 := image.get("md5", "")):
-                hashes.append(md5.lower())
+        created, hashes = image_candidates(row)
         if hashes:
-            return cache_image(self.root.parent, digest, dict.fromkeys(hashes), created, media_keys(), allow_thumb=allow_thumb)
+            return cache_image(self.root.parent, digest, hashes, created, media_keys(), allow_thumb=allow_thumb)
 
     def cached_group_image(self, digest, row):
         # The message row can arrive before its local attachment. Retry in the worker.
-        created, body, compressed, packed = row
-        parsed = body if isinstance(body, Payloads) else Payloads(body, compressed)
-        row = created, parsed, None, packed
+        created, hashes = image_candidates(row)
+        if not hashes:
+            return None
         for attempt in range(11):
             if attempt:
                 time.sleep(0.45)
-            path = self.cached_image(digest, row, allow_thumb=attempt == 10)
+            path = cache_image(self.root.parent, digest, hashes, created, media_keys(), allow_thumb=attempt == 10)
             if path is WXGF_UNAVAILABLE:
                 return None
             if path:
@@ -979,10 +1001,7 @@ class Reader:
             return location_text(candidates), mentions, ""
         text = next((c for c in candidates if c), "")
         if base == 34:
-            for voice in parsed.nodes("voicetrans"):
-                if (transcript := " ".join((voice.get("transtext") or voice.text or "").split())[:500]):
-                    return f"[语音：{transcript}]", mentions, ""
-            return "[语音消息]", mentions, ""
+            return voice_text(parsed), mentions, ""
         if base == 43:
             node = parsed.node("videomsg")
             fields = node.attrib if node is not None else {}
@@ -1038,10 +1057,15 @@ class Reader:
             result = finder_card(details), mentions, ""
             return (*result, None, False, details, None) if include_finder and details is not None else result
         if kind == 57:
-            question, reply_id, quote_meta, is_image, *finder = quote(
+            question, reply_id, quote_meta, is_image, finder, ref_share_card = quote(
                 app.find("refermsg"), text, lambda user: self.display_name(user, group))
             result = question, mentions, reply_id, quote_meta, is_image
-            return (*result, None, finder[0]) if include_finder and finder else result
+            if include_finder:
+                if ref_share_card:
+                    return (*result, None, finder, None, ref_share_card)
+                if finder:
+                    return (*result, None, finder)
+            return result
         if kind in (4, 5, 33, 36):
             return share(app, text, kind, parsed.node("appinfo")), mentions, ""
         if fallback := share(app, text, kind, parsed.node("appinfo"), require_link=True):

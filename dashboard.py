@@ -31,6 +31,18 @@ STATUS_FIELDS = ("updated_at", "ws_reconnects", "ws_attempts", "last_decrypt_at"
                  "account_pids", "idle_sec", "media_idle_sec")
 
 
+def virtual_mic_readiness(ready, reason):
+    if reason is None:
+        state, detail = "unknown", "待检测"
+    elif ready:
+        state, detail = "ok", "就绪 · 闲时可发私聊与点播群语音"
+    elif reason == "virtual_mic_unbound":
+        state, detail = "warn", "未绑定 · 请在系统声音设置将微信输入设为虚拟麦"
+    else:
+        state, detail = "fail", "未就绪 · 语音将自动改发文字"
+    return {"state": state, "detail": detail}
+
+
 class DashboardState:
     def __init__(self):
         self.paused_until = self.watch_until = 0.0
@@ -59,9 +71,13 @@ class DashboardState:
         paused = self.pause_remaining()
         fresh = snapshot_at is not None and time.monotonic() - snapshot_at <= SNAPSHOT_TTL
         reason = snapshot.get("media_gate_reason", "unknown") if fresh else "unknown"
+        if reason not in GATE_REASONS:
+            reason = "gate_check_error" if isinstance(reason, str) and reason.endswith("_check_error") else "unknown"
         return {**{key: snapshot.get(key) for key in STATUS_FIELDS},
+                "can_send_voice": fresh and not paused and snapshot.get("can_send_voice") is True,
+                "wx_voice_gate_reason": snapshot.get("wx_voice_gate_reason", "unknown") if fresh else "unknown",
                 "can_send_media": not paused and reason == "idle" and snapshot.get("can_send_media") is True,
-                "media_gate_reason": "manual_pause" if paused else reason if reason in GATE_REASONS else "unknown",
+                "media_gate_reason": "manual_pause" if paused else reason,
                 "pause_remaining_sec": paused,
                 "windows": [{"state": item["state"]} for item in snapshot.get("windows", ())
                             if item["state"] in ("open", "minimized", "missing")],
@@ -294,22 +310,28 @@ def dashboard_app(bridge, port):
         return web.json_response({**rows, "ok": True})
 
     async def status(request):
-        state.watch_until = time.monotonic() + 5
-        bridge.health.changed.set()
-        view = state.status(bridge.health.snapshot, bridge.health.snapshot_at)
+        now = time.monotonic()
+        was_watching = now < state.watch_until
+        state.watch_until = now + 5
+        snapshot, snapshot_at = bridge.health.snapshot, bridge.health.snapshot_at
+        age = now - snapshot_at if snapshot_at is not None else math.inf
+        if not was_watching or age >= 3.0:
+            bridge.health.changed.set()
+        view = state.status(snapshot, snapshot_at)
         ws = getattr(bridge, "ws", None)
         view["ws_connected"] = ws is not None and not ws.closed
         reader = getattr(bridge, "reader", None)
         points = getattr(reader, "points", {})
         view.update(cursors=len(points), cursor_latest=max((value[0] for value in points.values()), default=None),
-                    wechat_alive=bridge.health.snapshot.get("wechat_alive"),
-                    screen_locked=bridge.health.snapshot.get("screen_locked"))
+                    wechat_alive=snapshot.get("wechat_alive"), screen_locked=snapshot.get("screen_locked"))
         cfg = getattr(bridge, "c", {})
         acct = cfg.get("bot_wxid", "")
-        values = {"weixin": view["wechat_alive"], "sqlite": checks.get("database"),
-                  "ffmpeg": checks.get("ffmpeg"), "voice_key": checks.get("voice")}
+        values = {"weixin": snapshot.get("wechat_alive", checks.get("weixin")), "sqlite": checks.get("database"),
+                  "ffmpeg": checks.get("ffmpeg"), "voice_key": checks.get("voice_key")}
         view["readiness"] = {k: {"state": "unknown" if v is None else "ok" if v else "fail", "detail": ""}
                              for k, v in values.items()}
+        view["readiness"]["virtual_mic"] = virtual_mic_readiness(
+            snapshot.get("virtual_mic"), snapshot.get("wx_voice_gate_reason") if age <= SNAPSHOT_TTL else None)
         view["account"] = {"masked": "••••" + acct[-4:] if acct else "", "nickname": cfg.get("bot_nickname", "")}
         view["stats"] = {"today_" + k: v if state.counter_date == time.localtime()[:3] else 0
                          for k, v in state.counts.items()}

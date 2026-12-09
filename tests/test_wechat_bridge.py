@@ -577,10 +577,28 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         mentions = [dict(type="at", data=dict(qq=event["user_id"])), dict(type="at", data=dict(qq="all")),
                     dict(type="text", data=dict(text="请确认"))]
         await call("send_group_msg", {**target, "message": mentions})
-        self.assertEqual(sent[-1][2], "＠成员  ＠全体成员 请确认")
+        self.assertEqual(sent[-1][2], "＠成员 ＠全体成员 请确认")
         bridge.inbound[peer_key(bridge, GROUP)] -= 181
         await call("send_group_msg", target, 1403)
         self.assertGreaterEqual(len(sent), 3)
+
+    async def test_sender_timeout_after_enter_submission_is_not_retriable(self):
+        submitted, released = threading.Event(), threading.Event()
+        sender = Sender(TMP, 0)
+
+        def worker(active):
+            self.assertTrue(active.submitting())
+            submitted.set()
+            released.wait(2)
+            return True
+
+        try:
+            self.assertTrue(await sender.run_worker(worker, time.monotonic() + 2, timeout=0.05))
+            self.assertTrue(submitted.is_set())
+            self.assertTrue(sender.worker_busy())
+        finally:
+            released.set()
+            await sender.pending
 
     async def test_sender_failure_and_timeout_do_not_retry(self):
         calls, released = [], threading.Event()
@@ -1047,6 +1065,18 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[2] for call in bridge.sender.send.await_args_list],
                          ["＠群昵称 你好", "＠昵称 你好"])
 
+    async def test_reply_to_own_message_does_not_add_mention(self):
+        bridge = self.bridge_for()
+        bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
+        bridge.remember(bridge.message(91, GROUP, BOT, int(time.time()), "前一条",
+                                       post_type="message_sent"))
+        request = send_request(bridge, GROUP, [
+            {"type": "reply", "data": {"id": "91"}},
+            {"type": "text", "data": {"text": "补充"}},
+        ])
+        self.assertEqual((await bridge.send_action(request))["retcode"], 0)
+        self.assertEqual(bridge.sender.send.await_args.args[2], "补充")
+
     async def test_poll_maps_server_reply_and_expires_mapping_with_cache(self):
         now = int(time.time())
         ref_id = 60_000_000_001
@@ -1120,7 +1150,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
             add(db, 10, '<emoji caption="挥手"/>', kind=47)
             for seq, kind in enumerate((4, 5, 33, 36, 6), 11):
                 add(db, seq, f"<appmsg><type>{kind}</type><title>卡片</title></appmsg>", kind=49)
-            with patch.object(reader, "cached_image", side_effect=[image, None]):
+            with patch.object(reader, "cached_group_image", side_effect=[image, None]):
                 rows, _, _ = reader.messages(db, "shard")
 
         def text(body):

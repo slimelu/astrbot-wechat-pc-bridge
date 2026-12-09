@@ -182,6 +182,51 @@ def posted_messages(desktop):
     return [call.args[1:3] for call in desktop.PostMessageW.call_args_list]
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_cached_postmessage_stops_without_deleting_after_takeover(
+        postmessage_window, tmp_path, monkeypatch, expired):
+    import wx_desktop
+
+    desktop, _, _ = postmessage_window
+    stamp = [1]
+    active = [True]
+    monkeypatch.setattr(wx_desktop, "human_input_stamp", lambda: stamp[0])
+    wx_sender._FOCUSED_HWNDS[42] = stamp[0]
+
+    def post(_, message, value, coordinates):
+        if message == 0x0102 and value == ord("A"):
+            desktop.GetForegroundWindow.return_value = 42
+            stamp[0] += 1
+            wx_sender.observe_foreground()
+            desktop.GetForegroundWindow.return_value = 24
+            active[0] = not expired
+        return True
+
+    desktop.PostMessageW.side_effect = post
+
+    def send():
+        return wx_sender.send_postmessage(tmp_path, 42, "AB", lambda: active[0])
+
+    if expired:
+        assert send() is False
+    else:
+        with pytest.raises(wx_sender.SendFailure, match="typed=1"):
+            send()
+    assert posted_messages(desktop) == POST_KEYS[:1]
+
+
+def test_postmessage_accepts_dispatched_enter_when_database_refresh_times_out(
+        postmessage_window, caplog):
+    desktop, stamp, send = postmessage_window
+    wx_sender._FOCUSED_HWNDS[42] = None
+    stamp.return_value = [("message_0.db", 1, 1)]
+
+    assert send() is True
+    assert posted_messages(desktop) == POST_KEYS
+    assert "未观测到本地消息库刷新" in caplog.text
+    assert 42 not in wx_sender._FOCUSED_HWNDS
+
+
 @pytest.mark.parametrize("action, typed", [
     ("motion", None), ("key", 1), ("click", 2),
 ])
@@ -441,9 +486,8 @@ def test_postmessage_focus_recovery_defers_when_unsafe(
     desktop, stamp, send = postmessage_window
     wx_sender._FOCUSED_HWNDS[42] = None
     stamp.return_value = [1]
-    with pytest.raises(wx_sender.SendFailure) as failure:
-        send()
-    assert not isinstance(failure.value, wx_sender.SendDeferred)
+    assert send()
+    assert 42 not in wx_sender._FOCUSED_HWNDS
     assert stamp.call_count == 9
     assert posted_messages(desktop) == POST_KEYS
 
@@ -703,8 +747,8 @@ def test_postmessage_focus_recovery_sinks_each_raise_during_mouse_motion(
     desktop, stamp, send = postmessage_window
     wx_sender._FOCUSED_HWNDS[42] = None
     stamp.return_value = [1]
-    with pytest.raises(wx_sender.SendFailure):
-        send()
+    assert send()
+    assert 42 not in wx_sender._FOCUSED_HWNDS
 
     desktop.PostMessageW.reset_mock()
     stamp.side_effect = [[1], [2], [2], [3]]

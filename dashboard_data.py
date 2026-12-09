@@ -68,8 +68,8 @@ def contacts(bridge, query, page, kind="all", limit=30):
 
 
 def logs(path, level):
-    from status_exporter import ALERTS
-    labels = (*ALERTS, ("WeChatBridge 已启动", "桥接启动"), ("已连接 AstrBot OneBot 端点", "OneBot 已连接"))
+    from status_exporter import alert_label
+    labels = {"WeChatBridge 已启动": "桥接启动", "已连接 AstrBot OneBot 端点": "OneBot 已连接"}
     try:
         with path.open("rb") as stream:
             size = stream.seek(0, 2)
@@ -89,7 +89,7 @@ def logs(path, level):
             previous = max(previous + 1, (int(stamp) * 1000 + int(millis)) * 1024)
             severity = {"WARNING": "WARN", "CRITICAL": "ERROR"}.get(severity, severity)
             if not level or severity == level:
-                label = next((label for prefix, label in labels if msg.startswith(prefix)), "桥接运行记录")
+                label = alert_label(msg) or labels.get(msg, "桥接运行记录")
                 rows.append({"at": stamp, "seq": previous, "level": severity, "message": label, "msg": label})
     return rows[-100:]
 

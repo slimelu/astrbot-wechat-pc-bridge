@@ -11,6 +11,8 @@ _BREAKS = (
 
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 _DIVIDER = re.compile(r":?-{3,}:?$")
+_HEADING = re.compile(r"^ {0,3}#{1,6}[^\S\r\n]+")
+_RULE = re.compile(r"^ {0,3}(?P<marker>[-*_])(?:[ \t]*(?P=marker)){2,}[ \t]*$")
 
 
 _HTTP = r"https?://"
@@ -170,8 +172,8 @@ def sanitize_outbound(text):
             prose.clear()
             fence = marker[1]
             output.append(line)
-        else:
-            prose.append(line)
+        elif not _RULE.fullmatch(line.rstrip("\r\n")):
+            prose.append(_HEADING.sub("", line))
     output.append(_expand_inline_links("".join(prose)))
     text = redact_links("".join(output))
     return _HTTP_OR_AT.sub(lambda match: "＠" if match[0] == "@" else match[0], text)
@@ -222,9 +224,11 @@ def format_wechat_tables(text):
                     and _table_row(lines[pos + 2], len(header), outer_pipes)):
                 pos += 2
                 while pos < len(lines) and (row := _table_row(lines[pos], len(header), outer_pipes)):
-                    fields = "，".join(f"{name}={value}" for name, value in zip(header[1:], row[1:]))
+                    fields = " ".join(f"{name} {value}".strip() for name, value in zip(header[1:], row[1:]) if value)
                     ending = lines[pos][len(lines[pos].rstrip("\r\n")):]
-                    output.append(f"• {row[0]}：{fields}" + ending)
+                    entries = "：".join(part for part in (row[0], fields) if part)
+                    if entries:
+                        output.append(f"• {entries}" + ending)
                     pos += 1
                 continue
         output.append(line)

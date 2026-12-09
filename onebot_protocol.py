@@ -2,6 +2,8 @@
 
 import logging
 import re
+from string import punctuation
+from unicodedata import category
 
 from onebot_text import format_wechat_tables, sanitize_outbound, split_wechat_text
 from onebot_text import redact_links as redact_links
@@ -55,29 +57,42 @@ def delivery_plan(chain, idle, reason="idle_gate", *, nickname=lambda qq: "群�
     parts = []
     pending = []
     skipped = False
+    after_mention = False
 
     def flush():
+        nonlocal after_mention
         text = sanitize_outbound(format_wechat_tables("".join(pending))).strip()
         if text:
             for piece in split_wechat_text(text) or [text]:
                 if piece:
                     parts.append({"type": "text", "data": {"text": piece}})
         pending.clear()
+        after_mention = False
 
     visible_face = idle or any(s["type"] in ("text", "at") for s in chain)
     for segment in chain:
         kind, data = segment["type"], segment["data"]
         if kind == "text":
-            pending.append(str(data["text"]))
+            text = str(data["text"])
+            if text:
+                if (after_mention and not text[0].isspace() and text[0] not in punctuation
+                        and not category(text[0]).startswith("P")):
+                    pending.append(" ")
+                pending.append(text)
+                after_mention = False
             continue
         if kind == "at":
             qq = str(data["qq"])
             name = "全体成员" if qq == "all" else nickname(qq)
             if name:
-                pending.append(f" ＠{name} ")
+                if pending and not pending[-1][-1].isspace():
+                    pending.append(" ")
+                pending.append(f"＠{name}")
+                after_mention = True
         elif kind == "face":
             if visible_face:
                 pending.append(" [表情] ")
+                after_mention = False
             else:
                 skipped = True
         elif kind == "reply":
@@ -93,13 +108,6 @@ def delivery_plan(chain, idle, reason="idle_gate", *, nickname=lambda qq: "群�
     if skipped:
         LOG.info("微信安全门禁跳过随附媒体 reason=%s", reason)
     return parts
-
-
-def card_summary(kind, title):
-    label = {"finder": "视频号", "article": "图文", "forward": "合并转发"}[kind]
-    title = re.sub(r"(?:https?://|www\.)\S+", "", str(title), flags=re.I)
-    title = " ".join(title.replace("@", "＠").split())[:200]
-    return {"type": "text", "data": {"text": f"[{label}] {title}".rstrip()}}
 
 
 def send_target(action, params):

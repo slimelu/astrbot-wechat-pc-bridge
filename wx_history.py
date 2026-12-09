@@ -1,6 +1,6 @@
 """Read bounded, conversation-scoped history from independent snapshots."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import hashlib
 import re
@@ -24,8 +24,6 @@ def group_table(reader, group, name, keys):
     from wx_crypto.reader_snapshot import fingerprint, snapshot
 
     table = "Msg_" + hashlib.md5(group.encode(), usedforsecurity=False).hexdigest()
-    from contextlib import ExitStack
-
     with ExitStack() as opened:
         for attempt in range(2):
             try:
@@ -36,7 +34,10 @@ def group_table(reader, group, name, keys):
                 if str(exc) != "snapshot_changed" or attempt:
                     raise RuntimeError("history_snapshot_unavailable") from exc
         available = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
-        yield db if available else None, table
+        if available:
+            yield db, table
+            return
+    yield None, table
 
 
 def quoted_document(reader, chat, server):
@@ -73,35 +74,49 @@ def rows(db, table, start, end, cap, ascending=False, anchor=None):
         ORDER BY m.create_time {order},m.local_id {order} LIMIT ?""", (*params, cap))
 
 
-def summarize(row, names):
-    from wx_crypto.message_content import decode_text, xml_node
-    from wx_crypto.app_metadata import finder_card, finder_details
+def summarize(row, names, reply_lookup=None):
+    from wx_crypto.message_content import Payloads
+    from wx_crypto.app_metadata import finder_card, finder_details, xml_int
+    from wx_reader import QUOTED_MEDIA, location_text, voice_text
 
     _, _, created, sender, kind, body, compressed = row
     if not isinstance(kind, int):
         return None
     nickname = names.get(sender)
-    name = clean(nickname)[:64] if nickname and nickname != sender else ""
-    if kind & 0xFFFFFFFF == 34:
-        return created, name or "群友", "[语音消息]"
-    if kind & 0xFFFFFFFF not in (1, 49):
+    name = (clean(nickname)[:64] if nickname and nickname != sender else "") or "群友"
+    base = kind & 0xFFFFFFFF
+    if base in (3, 43, 47):
+        return created, name, QUOTED_MEDIA[base]
+    if base not in (1, 34, 48, 49):
         return None
-    payloads = [(decode_text(x) or "") for x in (body, compressed)]
-    prefix = re.compile(r"^[^\s:<>&]{1,128}:\r?\n")
-    if kind & 0xFFFFFFFF == 49:
-        app = next((node for payload in payloads if (node := xml_node(prefix.sub("", payload), "appmsg")) is not None), None)
+    parsed = Payloads(body, compressed, sender=sender)
+    if base == 34:
+        return created, name, voice_text(parsed)
+    if base == 48:
+        return created, name, location_text(parsed.texts)
+    if base == 49:
+        app = parsed.node("appmsg")
         if app is None:
-            return None
+            return (created, name, "[文件]") if kind >> 32 == 6 else None
+        app_type = xml_int(app, "type") or kind >> 32
+        if app_type == 6:
+            return created, name, "[文件]"
         feed = app.find("finderFeed")
         text = finder_card(finder_details(feed)) if feed is not None else " ".join(
             filter(None, [app.findtext("title"), app.findtext("des")]))
+        if app_type == 57 and reply_lookup is not None and (ref := app.find("refermsg")) is not None:
+            server = xml_int(ref, "svrid")
+            if 0 < server <= 0x7FFFFFFFFFFFFFFF and (original := reply_lookup(server)):
+                if (entry := summarize(original, names)) and (summary := " ".join(entry[2].split())[:40]):
+                    text = f"{text} (回复: {summary})".lstrip()
     else:
-        text = prefix.sub("", next(filter(None, payloads), ""))
-    return created, name or "群友", text
+        text = next(filter(None, parsed.texts), "")
+    return created, name, text
 
 
 def group_history(reader, group, hours, limit, keyword=None, *, now=None):
     from wx_crypto.reader_snapshot import read_keys
+    from wx_reader import is_recall
 
     if not group or not group.endswith("@chatroom") or group not in reader.config["allowed_groups"]:
         return "只能查询当前获准的微信群历史。"
@@ -118,35 +133,61 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
     found = {}
     hits = {}
 
-    def collect(windows, cap, target, match=False, ascending=False):
-        for shard in shards:
-            with group_table(reader, group, shard, keys) as (db, table):
-                if db is None:
+    def lookup(server, sources):
+        first = None
+        for _, db, table in sources:
+            row = db.execute(f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
+                m.local_type,m.message_content,m.compress_content FROM {table} m
+                LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
+                WHERE m.server_id=? ORDER BY m.local_id DESC LIMIT 1""", (server,)).fetchone()
+            if row is None:
+                continue
+            if row[4] == 10000 and is_recall(*row[5:]):
+                return None
+            if first is None:
+                first = row
+        return first
+
+    def collect(source, windows, cap, target, match=False, ascending=False, *, sources=None):
+        shard, db, table = source
+        def reply_lookup(server):
+            return lookup(server, sources if sources is not None else (source,))
+
+        for low, high, anchor in windows:
+            for row in rows(db, table, low, high, cap, ascending, anchor):
+                key = ("server", row[0]) if row[0] else (shard, row[1])
+                if key in target:
                     continue
-                for low, high, anchor in windows:
-                    for row in rows(db, table, low, high, cap, ascending, anchor):
-                        key = ("server", row[0]) if row[0] else (shard, row[1])
-                        if key in target:
-                            continue
-                        entry = summarize(row, names)
-                        if entry is None:
-                            continue
-                        stamp, name, raw = entry
-                        matched = bool(needle and needle in raw.casefold())
-                        if match and not matched:
-                            continue
-                        if text := clean(raw)[:1000]:
-                            target[key] = (stamp, row[1], shard, name, text, matched)
+                entry = summarize(row, names, reply_lookup)
+                if entry is None:
+                    continue
+                stamp, name, raw = entry
+                matched = bool(needle and needle in raw.casefold())
+                if match and not matched:
+                    continue
+                if text := clean(raw)[:1000]:
+                    target[key] = (stamp, row[1], shard, name, text, matched)
 
     if needle:
-        collect([(start, end, None)], 12_000, hits, match=True)
-        anchors = sorted(hits.values(), reverse=True)[:min(5, max(1, limit // 3))]
-        if not anchors:
-            return "所选时间内未找到该关键词。"
-        # Read outward on both sides; busy later discussions must not displace earlier neighbors.
-        cap = min(limit * 5, 500)
-        collect([(max(start, a[0] - 1200), a[0], a[:2]) for a in anchors], cap, found)
-        collect([(a[0], min(end, a[0] + 1200), a[:2]) for a in anchors], cap, found, ascending=True)
+        with ExitStack() as opened:
+            snapshots = []
+            for shard in shards:
+                db, table = opened.enter_context(group_table(reader, group, shard, keys))
+                if db is not None:
+                    snapshots.append((shard, db, table))
+            for source in snapshots:
+                collect(source, [(start, end, None)], 12_000, hits, match=True, sources=snapshots)
+            anchors = sorted(hits.values(), reverse=True)[:min(5, max(1, limit // 3))]
+            if not anchors:
+                return "所选时间内未找到该关键词。"
+            # Use the same snapshots for both windows around each global anchor.
+            cap = min(limit * 5, 500)
+            before_windows = [(max(start, a[0] - 1200), a[0], a[:2]) for a in anchors]
+            after_windows = [(a[0], min(end, a[0] + 1200), a[:2]) for a in anchors]
+            for source in snapshots:
+                collect(source, before_windows, cap, found, sources=snapshots)
+            for source in snapshots:
+                collect(source, after_windows, cap, found, ascending=True, sources=snapshots)
         chosen = list(anchors)
         candidates = sorted(set(found.values()) - set(chosen))
         for anchor in anchors:
@@ -159,7 +200,10 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
                            key=lambda item: min(abs(item[0] - anchor[0]) for anchor in anchors))
         chosen.extend(remaining[:limit - len(chosen)])
     else:
-        collect([(start, end, None)], limit * 5, found)
+        for shard in shards:
+            with group_table(reader, group, shard, keys) as (db, table):
+                if db is not None:
+                    collect((shard, db, table), [(start, end, None)], limit * 5, found)
         chosen = sorted(found.values(), reverse=True)[:limit]
     lines = []
     for stamp, _, _, name, body, matched in sorted(chosen):

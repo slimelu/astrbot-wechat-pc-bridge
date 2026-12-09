@@ -73,7 +73,7 @@ user32.SetWindowPos.restype = w.BOOL
 MISSING = "请打开目标会话的独立窗口"
 _FOCUSED_HWNDS: dict[int, tuple | int | None] = {}
 _focus_lock = threading.Lock()
-_focus_attempts: dict[int, dict[threading.Event, tuple | int | None]] = {}
+_focus_attempts: dict[int, dict[threading.Event, tuple[tuple | int | None, bool]]] = {}
 _ACCOUNT_PIDS_TTL = 45.0
 _account_pid_cache = {}
 _account_pid_lock = threading.Lock()
@@ -207,8 +207,14 @@ def _observe_foreground_locked():
         stamp = wx_desktop.human_input_stamp()
         if _FOCUSED_HWNDS.get(fg, stamp) != stamp:
             _FOCUSED_HWNDS.pop(fg, None)
-        for touched, started in (attempts or {}).items():
-            if stamp != started:
+        for touched, (started, refocusing) in (attempts or {}).items():
+            # Cursor motion alone cannot take over a cached editor. During
+            # refocus it can also mean the user is moving into the chat.
+            if not refocusing and isinstance(stamp, tuple) and isinstance(started, tuple):
+                changed = stamp[1] != started[1]
+            else:
+                changed = stamp != started
+            if changed:
                 touched.set()
     return fg
 
@@ -294,10 +300,10 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
 
     touched = threading.Event()
     with _focus_lock:
-        _focus_attempts.setdefault(hwnd, {})[touched] = wx_desktop.human_input_stamp()
         _observe_foreground_locked()
         need_click = hwnd not in _FOCUSED_HWNDS
         _FOCUSED_HWNDS.pop(hwnd, None)
+        _focus_attempts.setdefault(hwnd, {})[touched] = wx_desktop.human_input_stamp(), need_click
     try:
         return _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need_click, touched)
     finally:
@@ -413,7 +419,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
             can_click = _observe_foreground_locked() == prev_fg and not touched.is_set()
             if can_click:
                 # Input elsewhere during the idle wait predates the actual refocus.
-                _focus_attempts[hwnd][touched] = click_stamp
+                _focus_attempts[hwnd][touched] = click_stamp, True
         if not can_click:
             defer_refocus("键鼠正忙或菜单打开，暂缓后台发送")
         _post_click(hwnd, x, y)
@@ -440,7 +446,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
     typed = 0
 
     def input_still_safe():
-        return _idle_for_post(hwnd) and not (need_click and touched.is_set())
+        return not touched.is_set() and _idle_for_post(hwnd) and not touched.is_set()
 
     def rollback_typed():
         for _ in range(typed):
@@ -455,7 +461,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
             rollback_typed()
             logging.warning("后台输入期间发送窗口已过期，已停止输入")
             return False
-        if not 0xDC00 <= unit <= 0xDFFF and not input_still_safe():
+        if not input_still_safe():
             raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed} "
                               f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
         if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
@@ -475,6 +481,10 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
     if not input_still_safe():
         raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed} "
                           f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
+    submitting = getattr(active, "submitting", None)
+    if submitting is not None and not submitting():
+        rollback_typed()
+        return False
     if not user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001):
         rollback_typed()
         raise SendFailure("回车按下投递失败")
@@ -484,22 +494,23 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
         observe_foreground()
         if prev_fg and prev_fg != hwnd and not touched.is_set():
             _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
-    elif sink_after_return:
+    elif sink_after_return and observe_foreground() == fg and not touched.is_set():
         _sink_below_foreground(hwnd, fg)
     for _ in range(8):
         time.sleep(0.10)
-        if _db_stamp(root) != before:
+        try:
+            refreshed = _db_stamp(root) != before
+        except OSError:
+            break
+        if refreshed:
             valid = target_valid()
             with _focus_lock:
                 confirmed_fg = _observe_foreground_locked()
                 if valid and not touched.is_set():
-                    _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched]
+                    _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched][0]
             if need_click and valid and confirmed_fg == hwnd and prev_fg and prev_fg != hwnd and not touched.is_set():
                 _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
             return True
-    if before:
-        raise SendFailure("后台回车后 0.8s 内消息库未刷新 "
-                          f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
     logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
     return True
 
@@ -589,11 +600,11 @@ def _native_chat_windows(family, titles, *, hidden_only=False, chat_class=False,
     return handles
 
 
-def status_windows(root, titles, *, include_pids=False):
+def status_windows(root, titles, *, include_pids=False, account=None):
     messages = root / "message"
     if not any(messages.glob("message_*.db")):
         return (False, {}, []) if include_pids else (False, {})
-    holders, family = account_pids(root)
+    holders, family = account_pids(root) if account is None else account
     matches = {}
     if holders and titles:
         for _, _, title, visible in _native_chat_windows(family, titles, chat_class=True):
@@ -825,9 +836,12 @@ class Sender:
             restored = self.ensure_window(root, chat, title, active, text_send=True)
             if restored and active():
                 import wx_desktop
-                return self.worker(root, chat, title, text,
-                                   lambda: active() and wx_desktop._keyboard_idle(self.media_idle_sec),
-                                   restored=restored)
+
+                def restored_active():
+                    return active() and wx_desktop._keyboard_idle(self.media_idle_sec)
+
+                restored_active.submitting = getattr(active, "submitting", None)
+                return self.worker(root, chat, title, text, restored_active, restored=restored)
             if exc.unavailable and active():
                 raise SendDeferred(str(exc), "window_missing") from exc
             raise
@@ -848,13 +862,29 @@ class Sender:
             return True
         return False
 
-    async def run_worker(self, worker, until, *args, guard=None):
+    async def run_worker(self, worker, until, *args, guard=None, timeout=None):
         """Run one desktop operation while the caller holds lock."""
-        stopped, deadline = threading.Event(), min(until, time.monotonic() + self.timeout)
-        active = lambda: not stopped.is_set() and time.monotonic() < deadline and (guard is None or guard())
+        timeout = self.timeout if timeout is None else timeout
+        stopped, deadline = threading.Event(), min(until, time.monotonic() + timeout)
+        submitted = threading.Event()
+
+        def active():
+            return not stopped.is_set() and time.monotonic() < deadline and (guard is None or guard())
+
+        def submitting():
+            submitted.set()
+            return active()
+
+        active.submitting = submitting
         self.pending = asyncio.create_task(asyncio.to_thread(worker, *args, active))
         self.pending.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
         try:
-            return await asyncio.wait_for(asyncio.shield(self.pending), self.timeout)
+            return await asyncio.wait_for(asyncio.shield(self.pending), timeout)
+        except TimeoutError:
+            stopped.set()
+            if submitted.is_set():
+                logging.warning("后台消息提交后工作线程未及时返回，发送结果待确认")
+                return True
+            raise
         finally:
             stopped.set()
