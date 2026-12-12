@@ -41,6 +41,7 @@ def model(tmp_path, monkeypatch):
     db.db.close()
 
 
+@pytest.mark.filterwarnings("error:It is recommended to use web.RequestKey")
 def test_session_cookie_origin_header_and_csp(model):
     bridge, _ = model
     async def check():
@@ -130,7 +131,7 @@ def test_discovery_and_binding(model, tmp_path, monkeypatch):
     (first / "db_storage/message/message_0.db").write_bytes(bytes(4096))
     monkeypatch.setattr(runtime, "account_folders", lambda extra: [first])
     monkeypatch.setattr(dashboard_data, "read_keys", lambda: {})
-    monkeypatch.setattr(wx_sender, "account_pids", lambda p: ({1}, {}))
+    monkeypatch.setattr(wx_sender, "account_pids", lambda p, **_: ({1}, {}))
     monkeypatch.setattr(wx_sender, "_weixin_parents", lambda: {1: 0})
     item, = dashboard_data.accounts(bridge.c)["items"]
     assert item["account"] == "wxid_example_2" and item["running"]
@@ -378,3 +379,64 @@ async def test_workbench_routes(model, monkeypatch):
             assert (await other.get("/api/status", headers=headers)).status == 401
         assert (await client.post("/api/logout", headers={**HEADERS, **both}, json={})).status == 200
         assert (await client.get("/api/status", headers={**HEADERS, **both})).status == 401
+
+
+@pytest.mark.parametrize("action", [None, "whitelist/unknown"])
+def test_invalid_action_preserves_existing_mapping(model, action):
+    bridge, path = model
+    cfg = json.loads(path.read_bytes())
+    cfg.update(allowed_private_wxids=["example-peer"], private_ids={"example-peer": 42})
+    before = json.dumps(cfg).encode()
+    path.write_bytes(before)
+    with pytest.raises(ValueError):
+        config_io.save(bridge, path, {"action": action, "revision": config_io.revision(before), "id": "example-peer"})
+    assert path.read_bytes() == before
+
+
+def test_invalid_log_timestamp_is_skipped_without_losing_next_record(tmp_path):
+    path = tmp_path / "bridge.log"
+    path.write_text("2020-02-31 08:05:00,100 ERROR broken\n2020-02-29 08:05:10,000 INFO ok\n")
+    assert [item["level"] for item in dashboard_data.logs(path, "")] == ["INFO"]
+
+
+def test_account_discovery_takes_one_process_snapshot(tmp_path, monkeypatch):
+    import wx_sender
+
+    folders = [tmp_path / name for name in ("one", "two", "three")]
+    monkeypatch.setattr(runtime, "account_folders", lambda _: folders)
+    monkeypatch.setattr(dashboard_data, "read_keys", lambda: {})
+    monkeypatch.setattr(wx_sender, "_weixin_parents", Mock(return_value={9: 0}))
+    monkeypatch.setattr(wx_sender, "_restart_manager_pids", lambda _: {9})
+    assert len(dashboard_data.accounts({})["items"]) == 3
+    wx_sender._weixin_parents.assert_called_once()
+
+
+def test_manual_pause_masks_voice_reason_and_ready_flag():
+    import time
+
+    state = DashboardState()
+    state.paused_until = time.monotonic() + 60
+    view = state.status({"can_send_voice": True, "wx_voice_gate_reason": "idle"}, time.monotonic())
+    assert not view["can_send_voice"]
+    assert view["wx_voice_gate_reason"] == "manual_pause"
+
+
+def test_config_revision_always_describes_the_returned_fields(model, monkeypatch):
+    bridge, path = model
+    saved = []
+    write = config_io.private_write
+
+    def concurrent_write(target, content, **options):
+        write(target, content, **options)
+        if target == path:
+            saved.append(content)
+            other = dict(json.loads(content), media_idle_sec=99)
+            write(path, json.dumps(other).encode())
+
+    monkeypatch.setattr(config_io, "private_write", concurrent_write)
+    request = dict(action="settings", fields={"media_idle_sec": 50}, revision=config_io.revision(path.read_bytes()))
+    view = config_io.save(bridge, path, request)
+    assert view["media_idle_sec"] == 50 and view["revision"] == config_io.revision(saved[0])
+    with pytest.raises(config_io.Conflict):
+        config_io.save(bridge, path, dict(request, revision=view["revision"]))
+    assert json.loads(path.read_bytes())["media_idle_sec"] == 99

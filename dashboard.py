@@ -3,7 +3,6 @@ import base64
 from collections import deque
 from contextlib import asynccontextmanager
 import hashlib
-import json
 import logging
 import math
 from pathlib import Path
@@ -19,6 +18,7 @@ from dashboard_auth import Sessions, load_token
 
 HOST = "127.0.0.1"
 ACTION_HEADER = "X-WeChatBridge-Action"
+PAYLOAD = web.RequestKey("payload", dict) if hasattr(web, "RequestKey") else "payload"
 SNAPSHOT_TTL = 6
 KINDS = frozenset({"text", "image", "voice", "video", "file", "card", "pat", "recall", "message", "forward", "notice"})
 GATE_REASONS = frozenset({
@@ -75,7 +75,8 @@ class DashboardState:
             reason = "gate_check_error" if isinstance(reason, str) and reason.endswith("_check_error") else "unknown"
         return {**{key: snapshot.get(key) for key in STATUS_FIELDS},
                 "can_send_voice": fresh and not paused and snapshot.get("can_send_voice") is True,
-                "wx_voice_gate_reason": snapshot.get("wx_voice_gate_reason", "unknown") if fresh else "unknown",
+                "wx_voice_gate_reason": ("manual_pause" if paused else
+                                         snapshot.get("wx_voice_gate_reason", "unknown") if fresh else "unknown"),
                 "can_send_media": not paused and reason == "idle" and snapshot.get("can_send_media") is True,
                 "media_gate_reason": "manual_pause" if paused else reason,
                 "pause_remaining_sec": paused,
@@ -133,7 +134,7 @@ def dashboard_app(bridge, port):
                     raise web.HTTPBadRequest() from None
                 if not isinstance(body, dict) or (request.path not in ("/api/config", "/api/acl") and body.keys() - payload_keys.get(request.path, set())):
                     raise web.HTTPBadRequest()
-                request["payload"] = body
+                request[PAYLOAD] = body
             response = await handler(request)
         except config_io.Conflict as exc:
             return web.json_response({"error": str(exc)}, status=409)
@@ -157,7 +158,7 @@ def dashboard_app(bridge, port):
         return web.json_response({"ok": True})
 
     async def login(request):
-        if not sessions.authentic(request["payload"].get("token")):
+        if not sessions.authentic(request[PAYLOAD].get("token")):
             raise web.HTTPUnauthorized()
         session = sessions.issue()
         response = web.json_response({"ok": True, "proof": sessions.proof(session)})
@@ -174,7 +175,7 @@ def dashboard_app(bridge, port):
         if request.method == "GET":
             cfg, raw = config_io.load(path)
             return web.json_response(config_io.public_config(cfg, raw, bridge))
-        body = request["payload"]
+        body = request[PAYLOAD]
         candidate = None
         if body.get("action") == "bind":
             cfg, _ = config_io.load(path)
@@ -187,7 +188,7 @@ def dashboard_app(bridge, port):
 
     async def acl(request):
         cfg, raw = config_io.load(path)
-        body = request["payload"]
+        body = request[PAYLOAD]
         if body.get("revision") != config_io.revision(raw) or bridge.ids is None or cfg["bot_wxid"] != bridge.c["bot_wxid"]:
             raise config_io.Conflict("请刷新或重启至目标账号")
         status = body.get("status")
@@ -226,7 +227,7 @@ def dashboard_app(bridge, port):
     async def bind(request):
         cfg, raw = config_io.load(path)
         rows = await asyncio.to_thread(dashboard_data.accounts, cfg, for_binding=True)
-        row = next((r for r in rows["items"] if r["id"] == request["payload"].get("id")), None)
+        row = next((r for r in rows["items"] if r["id"] == request[PAYLOAD].get("id")), None)
         if not row or not row["key_ok"]:
             raise config_io.Conflict("账号或密钥尚未就绪")
         config_io.save(bridge, path, {"action": "bind", "revision": config_io.revision(raw)}, row)
@@ -241,7 +242,7 @@ def dashboard_app(bridge, port):
             values["send_interval_ms"] = round(values["send_interval_ms"] * 1000)
             values["token_set"] = view["has_token"]
             return web.json_response({"values": values, "apply": mode})
-        changes = request["payload"].get("changes")
+        changes = request[PAYLOAD].get("changes")
         if not isinstance(changes, dict) or changes.keys() - settings_keys.keys():
             raise ValueError("设置字段无效")
         fields = {settings_keys[key]: val for key, val in changes.items()}
@@ -258,7 +259,7 @@ def dashboard_app(bridge, port):
     async def whitelist(request):
         cfg, raw = config_io.load(path)
         if request.method == "POST":
-            config_io.save(bridge, path, {**request["payload"], "action": request.path[len("/api/"):],
+            config_io.save(bridge, path, {**request[PAYLOAD], "action": request.path[len("/api/"):],
                                            "revision": config_io.revision(raw)})
             return web.json_response({"ok": True})
         names = getattr(bridge.reader, "names", {}) if cfg["bot_wxid"] == bridge.c["bot_wxid"] else {}

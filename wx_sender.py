@@ -2,6 +2,7 @@ import asyncio
 import ctypes as c
 from ctypes import wintypes as w
 import logging
+import os
 import random
 import re
 import threading
@@ -137,7 +138,10 @@ def _restart_manager_pids(files):
         if error := rm.RmRegisterResources(session, len(files), paths, 0, None, 0, None):
             raise OSError(error, "RmRegisterResources")
         needed, count, reasons, rows = w.UINT(), w.UINT(), w.DWORD(), None
-        while (error := rm.RmGetList(session, c.byref(needed), c.byref(count), rows, c.byref(reasons))) == 234:
+        for _ in range(4):
+            error = rm.RmGetList(session, c.byref(needed), c.byref(count), rows, c.byref(reasons))
+            if error != 234:  # ERROR_MORE_DATA, e.g. another holder appeared mid-scan
+                break
             count.value = needed.value
             rows = (RestartProcess * count.value)()
         if error:
@@ -147,9 +151,13 @@ def _restart_manager_pids(files):
         rm.RmEndSession(session)
 
 
-def account_pids(root, *, full_scan=False):
+def account_pids(root, *, full_scan=False, parents=None):
     with _account_pid_lock:
-        parents = _weixin_parents()
+        if parents is None:
+            parents = _weixin_parents()
+        if not parents:
+            _account_pid_cache.pop(root, None)
+            return set(), {}
         tree = frozenset(parents.items())
         cached = _account_pid_cache.get(root)
         if not full_scan and cached and cached[0] == tree and time.monotonic() < cached[1]:
@@ -162,6 +170,8 @@ def account_pids(root, *, full_scan=False):
             files = [str(p) for p in root.rglob("*.db*") if p.name.endswith((".db", ".db-wal"))]
             holders = _restart_manager_pids(files) & parents.keys()
         family = _account_family(holders, parents)
+        if root not in _account_pid_cache and len(_account_pid_cache) >= 32:
+            _account_pid_cache.pop(next(iter(_account_pid_cache)))
         _account_pid_cache[root] = tree, time.monotonic() + _ACCOUNT_PIDS_TTL, (holders, family)
         return holders.copy(), family.copy()
 
@@ -183,9 +193,15 @@ def _account_family(holders, parents):
 
 def controls(root):
     pid = root.ProcessId
-    candidates = [node for node, _ in auto.WalkControl(root) if node.ProcessId == pid]
-    edits = [n for n in candidates if n.ControlTypeName == "EditControl" and n.AutomationId == "chat_input_field"]
-    buttons = [n for n in candidates if n.ControlTypeName == "ButtonControl" and n.Name == "发送"]
+    edits, buttons = [], []
+    for node, _ in auto.WalkControl(root):
+        if node.ProcessId != pid:
+            continue
+        kind = node.ControlTypeName
+        if kind == "EditControl" and node.AutomationId == "chat_input_field":
+            edits.append(node)
+        elif kind == "ButtonControl" and node.Name == "发送":
+            buttons.append(node)
     return edits, buttons
 
 
@@ -241,20 +257,23 @@ def _idle_for_post(hwnd):
     return not any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x01, 0x02, 0x10, 0x11, 0x12, 0x5B, 0x5C))
 
 
+_MESSAGE_FILE = re.compile(r"message_[0-9]+\.db(?:-wal)?")
+
+
 def _db_stamp(root):
-    msg_dir = root / "message"
-    if not msg_dir.exists():
-        return []
     stamps = []
-    for p in sorted(msg_dir.glob("message_*.db*")):
-        if not re.fullmatch(r"message_\d+\.db(?:-wal)?", p.name):
-            continue
-        try:
-            stat = p.stat()
-            stamps.append((p.name, stat.st_mtime_ns, stat.st_size))
-        except OSError:
-            continue
-    return stamps
+    try:
+        with os.scandir(root / "message") as entries:
+            for entry in entries:
+                if _MESSAGE_FILE.fullmatch(entry.name):
+                    try:
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    stamps.append((entry.name, stat.st_mtime_ns, stat.st_size))
+    except FileNotFoundError:
+        pass
+    return sorted(stamps)
 
 
 def _post_click(hwnd, x, y):
@@ -440,6 +459,38 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
     if not need_click and touched.is_set():
         defer_input("目标窗已进入前台，暂缓后台发送")
     sink_after_return = not need_click and bool(fg and fg != hwnd and not _window_above(hwnd, fg))
+    if not _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
+        return False
+
+    if need_click:
+        observe_foreground()
+        if prev_fg and prev_fg != hwnd and not touched.is_set():
+            _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
+    elif sink_after_return and observe_foreground() == fg and not touched.is_set():
+        _sink_below_foreground(hwnd, fg)
+    for _ in range(8):
+        time.sleep(0.10)
+        try:
+            refreshed = _db_stamp(root) != before
+        except OSError:
+            break
+        if refreshed:
+            valid = target_valid()
+            with _focus_lock:
+                confirmed_fg = _observe_foreground_locked()
+                if valid and not touched.is_set():
+                    if len(_FOCUSED_HWNDS) >= 128:
+                        _FOCUSED_HWNDS.pop(next(iter(_FOCUSED_HWNDS)))
+                    _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched][0]
+            if need_click and valid and confirmed_fg == hwnd and prev_fg and prev_fg != hwnd and not touched.is_set():
+                _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
+            return True
+    logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
+    return True
+
+
+def _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
+    """Only roll back before the first accepted Return and while the draft is still ours."""
     raw = clean.encode("utf-16-le")
     delay = min(0.020, 1.6 / len(clean))
     typing_deadline = time.monotonic() + 1.6
@@ -482,51 +533,32 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
         raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed} "
                           f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
     submitting = getattr(active, "submitting", None)
-    if submitting is not None and not submitting():
+    if submitting is not None and not submitting(lambda: not touched.is_set()):
         rollback_typed()
         return False
     if not user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001):
+        if submitted := getattr(active, "submitted", None):
+            submitted.clear()
         rollback_typed()
         raise SendFailure("回车按下投递失败")
     if not target_valid() or not user32.PostMessageW(hwnd, 0x0101, 0x0D, c.c_int32(0xC01C0001).value):
         logging.warning("回车抬起投递返回异常")
-    if need_click:
-        observe_foreground()
-        if prev_fg and prev_fg != hwnd and not touched.is_set():
-            _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
-    elif sink_after_return and observe_foreground() == fg and not touched.is_set():
-        _sink_below_foreground(hwnd, fg)
-    for _ in range(8):
-        time.sleep(0.10)
-        try:
-            refreshed = _db_stamp(root) != before
-        except OSError:
-            break
-        if refreshed:
-            valid = target_valid()
-            with _focus_lock:
-                confirmed_fg = _observe_foreground_locked()
-                if valid and not touched.is_set():
-                    _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched][0]
-            if need_click and valid and confirmed_fg == hwnd and prev_fg and prev_fg != hwnd and not touched.is_set():
-                _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
-            return True
-    logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
     return True
 
 
 def find_group_window(root, group, title, *, visible_only=False):
+    """Keep the legacy keyword. Hidden or minimized targets are never safe for delivery."""
     holders, family = account_pids(root)
-    if selected := _scan_group_window(holders, family, group, title, visible_only):
+    if selected := _scan_group_window(holders, family, group, title):
         return selected
     if _invalidate_account_pids(root):
         holders, family = account_pids(root, full_scan=True)
-        if selected := _scan_group_window(holders, family, group, title, visible_only):
+        if selected := _scan_group_window(holders, family, group, title):
             return selected
     matches = _native_chat_windows(family, {title}, chat_class=True) if title else []
     if sum(visible for _, _, _, visible in matches) == 1:
         time.sleep(0.08)
-        if selected := _scan_group_window(holders, family, group, title, visible_only):
+        if selected := _scan_group_window(holders, family, group, title):
             return selected
     minimized = any(not visible and user32.IsIconic(hwnd) for hwnd, _, _, visible in matches)
     logging.info("微信目标独立窗不可用: minimized=%s matched=%d", minimized, len(matches))
@@ -539,7 +571,7 @@ def find_group_window(root, group, title, *, visible_only=False):
     raise WindowMissing(MISSING, unavailable=unavailable)
 
 
-def _scan_group_window(holders, family, group, title, visible_only):
+def _scan_group_window(holders, family, group, title):
     exact, titled = [], []
     for window in auto.GetRootControl().GetChildren():
         try:
@@ -607,8 +639,8 @@ def status_windows(root, titles, *, include_pids=False, account=None):
     holders, family = account_pids(root) if account is None else account
     matches = {}
     if holders and titles:
-        for _, _, title, visible in _native_chat_windows(family, titles, chat_class=True):
-            matches.setdefault(title, []).append(visible)
+        for _, pid, title, visible in _native_chat_windows(family, titles, chat_class=True):
+            matches.setdefault(title, []).append(visible if pid in holders else None)
     return (bool(holders), matches, sorted(holders)) if include_pids else (bool(holders), matches)
 
 
@@ -661,7 +693,7 @@ def reopen_chat(root, chat, title, min_idle_sec, active):
                                   or not wx_desktop._keyboard_idle(min_idle_sec))
                 if user_took_over or not active():
                     break
-                selected = _scan_group_window(holders, family, chat, title, True)
+                selected = _scan_group_window(holders, family, chat, title)
                 if selected and check_restored(selected, (hwnd, pid), title):
                     succeeded = True
                     break
@@ -723,15 +755,38 @@ def send_uia(root, group, title, text, active, *, restored=None):
         value, invoke = edits[0].GetValuePattern(), buttons[0].GetInvokePattern()
         if value is None or value.IsReadOnly or invoke is None:
             raise SendFailure("微信输入框或发送按钮不支持后台发送")
-        if value.Value != "":
-            raise SendFailure("微信输入框已有草稿，已跳过")
+        import wx_desktop
+
+        def input_stamp():
+            reading = wx_desktop.human_input_stamp(monitored=True)
+            if reading is not None:
+                # Background UIA does not use the mouse. A click or key still cancels.
+                if isinstance(reading, tuple) and user32.GetForegroundWindow() != hwnd:
+                    return reading[0], reading[-1]
+                return reading
+            if wx_desktop._desktop_locked(confirmed=True):
+                return wx_desktop._locked_idle_tick(3.0)
+            return None
+
+        stamp = input_stamp()
+
+        def untouched():
+            return stamp is not None and _idle_for_post(hwnd) and input_stamp() == stamp
+
         if not active():
             return False
+        if value.Value != "" or not untouched():
+            raise SendFailure("微信输入框已有草稿，已跳过")
+        if not active() or input_stamp() != stamp:
+            raise SendFailure("微信输入框内容变动或发送按钮不可用，已跳过")
         expected = text.replace("\r\n", "\n")
         invoked = False
         try:
             value.SetValue(text)
-            if buttons[0].IsEnabled and value.Value.replace("\r\n", "\n") == expected and active():
+            submit = getattr(active, "submitting", None)
+            # Never mark the irreversible step before a potentially blocking COM read.
+            if (buttons[0].IsEnabled and active() and value.Value.replace("\r\n", "\n") == expected
+                    and (submit(untouched) if submit else active() and untouched())):
                 invoked = True
                 invoke.Invoke()
                 return True
@@ -739,7 +794,7 @@ def send_uia(root, group, title, text, active, *, restored=None):
         finally:
             if not invoked:
                 try:
-                    if value.Value.replace("\r\n", "\n") == expected:
+                    if value.Value.replace("\r\n", "\n") == expected and untouched():
                         value.SetValue("")
                 except (COMError, OSError):
                     logging.warning("微信草稿清理失败")
@@ -764,12 +819,16 @@ class Sender:
                 logging.error("微信连续发送失败 (%d次): %s", self.consecutive_send_failures, reason, extra=extra)
         return sent
 
-    async def pace(self, group):
+    async def pace(self, group, until=float("inf")):
         if self.interval > 0 and group in self.last:
             interval = self.interval + random.uniform(0.0, min(1.8, self.interval * 0.6))
-            delay = max(0.0, self.last[group] + interval - time.monotonic())
+            earliest = self.last[group] + interval
+            if earliest >= until:
+                return False
+            delay = earliest - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+        return time.monotonic() < until
 
     async def send(self, group, title, text, until, *, sanitized=False, guard=None):
         async with self.lock:
@@ -780,8 +839,7 @@ class Sender:
         if not sanitized:
             text = sanitize_outbound(text)
         text = text.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "\r\n")
-        await self.pace(group)
-        if not text or time.monotonic() >= until or guard and not guard():
+        if not text or not await self.pace(group, until) or guard and not guard():
             self.last_error = "消息为空、已过期或授权已变更"
             return False
         if self.worker_busy():
@@ -833,6 +891,8 @@ class Sender:
         try:
             return self.worker(root, chat, title, text, active)
         except WindowMissing as exc:
+            if getattr(active, "submitted", None) and active.submitted.is_set():
+                raise
             restored = self.ensure_window(root, chat, title, active, text_send=True)
             if restored and active():
                 import wx_desktop
@@ -841,6 +901,7 @@ class Sender:
                     return active() and wx_desktop._keyboard_idle(self.media_idle_sec)
 
                 restored_active.submitting = getattr(active, "submitting", None)
+                restored_active.submitted = getattr(active, "submitted", None)
                 return self.worker(root, chat, title, text, restored_active, restored=restored)
             if exc.unavailable and active():
                 raise SendDeferred(str(exc), "window_missing") from exc
@@ -871,13 +932,22 @@ class Sender:
         def active():
             return not stopped.is_set() and time.monotonic() < deadline and (guard is None or guard())
 
-        def submitting():
+        def submitting(ready=None):
+            if not active() or ready is not None and not ready() or stopped.is_set() or time.monotonic() >= deadline:
+                return False
             submitted.set()
-            return active()
+            return not stopped.is_set()
+
+        def finished(task):
+            if self.pending is task:
+                self.pending = None
+            if not task.cancelled():
+                task.exception()  # Also collect failures after a caller timeout.
 
         active.submitting = submitting
+        active.submitted = submitted
         self.pending = asyncio.create_task(asyncio.to_thread(worker, *args, active))
-        self.pending.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+        self.pending.add_done_callback(finished)
         try:
             return await asyncio.wait_for(asyncio.shield(self.pending), timeout)
         except TimeoutError:

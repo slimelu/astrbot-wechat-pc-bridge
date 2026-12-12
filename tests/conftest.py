@@ -1,29 +1,51 @@
-from unittest.mock import patch
+import ctypes
+from pathlib import Path
+import sys
+
 
 import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
 @pytest.fixture(autouse=True)
 def isolate_console_data(monkeypatch, tmp_path):
     import runtime
-    monkeypatch.setattr(runtime, "DATA", tmp_path / "console")
+    import wx_desktop
+    import wx_media
+    import wx_reader
+
+    for module in (runtime, wx_desktop, wx_media):
+        monkeypatch.setattr(module, "DATA", tmp_path / "console")
+    for module in (runtime, wx_reader):
+        monkeypatch.setattr(module, "STATE", tmp_path / "state")
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(scope="session", autouse=True)
 def no_real_desktop():
-    from contextlib import ExitStack
 
     import wx_desktop as desktop
     import wx_sender
 
-    with ExitStack() as stack:
+    def denied(*args, **kwargs):
+        raise AssertionError("real desktop or audio access during test")
+
+    with pytest.MonkeyPatch.context() as mp:
         for user32 in {desktop.user32, wx_sender.user32}:
+            mp.setattr(user32, "GetForegroundWindow", lambda: 0)
             for name in (
                 "SendInput", "SetForegroundWindow", "OpenClipboard", "CloseClipboard",
                 "EmptyClipboard", "GetClipboardData", "SetClipboardData",
                 "EnumClipboardFormats", "GetClipboardFormatNameW", "GetClipboardSequenceNumber",
                 "ShowWindow", "BringWindowToTop", "SwitchToThisWindow", "AttachThreadInput", "PostMessageW",
-                "SetWindowPos",
+                "SetWindowPos", "CreateWindowExW", "RegisterRawInputDevices", "PrintWindow",
             ):
-                stack.enter_context(patch.object(user32, name, side_effect=AssertionError(name)))
+                mp.setattr(user32, name, denied)
+        mp.setattr(desktop, "CoCreateInstance", denied)
+        mp.setattr(ctypes.windll.winmm, "waveOutOpen", denied)
         yield
+    for name, module in sys.modules.copy().items():
+        if name.startswith(("wx_", "onebot_", "dashboard")) or name in {"bridge", "runtime", "status_exporter", "id_map"}:
+            if getattr(module, "__file__", None):
+                assert Path(module.__file__).resolve().is_relative_to(ROOT), name

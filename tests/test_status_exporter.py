@@ -1,23 +1,17 @@
 import asyncio
-import importlib
+from contextlib import closing
 import json
 import logging
-from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
 
-@pytest.fixture
-def exporter(monkeypatch):
-    test_dir = Path(__file__).resolve().parent
-    bridge_dir = test_dir / "WeChatBridge" if test_dir.name != "tests" else test_dir.parent
-    monkeypatch.syspath_prepend(str(bridge_dir))
-    return importlib.import_module("status_exporter")
+import status_exporter as exporter
 
 
-def test_atomic_js(exporter, tmp_path, monkeypatch):
+def test_atomic_js(tmp_path, monkeypatch):
     target = tmp_path / "status.js"
     target.write_text("old", encoding="utf-8")
     replace = exporter.os.replace
@@ -35,7 +29,7 @@ def test_atomic_js(exporter, tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_failed_replace_keeps_old_snapshot(exporter, tmp_path, monkeypatch):
+def test_failed_replace_keeps_old_snapshot(tmp_path, monkeypatch):
     target = tmp_path / "status.js"
     target.write_text("old", encoding="utf-8")
 
@@ -49,7 +43,7 @@ def test_failed_replace_keeps_old_snapshot(exporter, tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_private_data_and_window_states(exporter):
+def test_private_data_and_window_states():
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE private_acl (short_id, wxid, status, nickname, remark)")
     db.executemany("INSERT INTO private_acl VALUES (?,?,?,?,?)", [
@@ -74,7 +68,7 @@ def test_private_data_and_window_states(exporter):
         "wxid_example_12", "example_account", "Fake Owner Title", "Fake Group Title", "小示例"))
 
 
-def test_alerts_do_not_format_untrusted_messages(exporter):
+def test_alerts_do_not_format_untrusted_messages():
     alerts = exporter.RecentAlerts()
     for level, message in [(logging.WARNING, "微信发送失败 (%s)")] * 6 + [(logging.ERROR, "%s")]:
         alerts.handle(logging.LogRecord("root", level, "", 0, message,
@@ -93,7 +87,7 @@ def test_alerts_do_not_format_untrusted_messages(exporter):
     ("微信语音已避让 (%s)", "语音已避让，自动改发文字"),
     ("%s 快照暂不可用，下轮再读", "微信数据库暂不可读"),
 ])
-def test_alert_and_log_tail_share_redaction(exporter, tmp_path, template, label):
+def test_alert_and_log_tail_share_redaction(tmp_path, template, label):
     from dashboard_data import logs
 
     alerts = exporter.RecentAlerts()
@@ -106,7 +100,7 @@ def test_alert_and_log_tail_share_redaction(exporter, tmp_path, template, label)
 
 
 @pytest.mark.parametrize("failure", ["collector", "disk", "locked_acl"])
-def test_snapshot_failure_does_not_end_task_group(exporter, tmp_path, monkeypatch, failure):
+def test_snapshot_failure_does_not_end_task_group(tmp_path, monkeypatch, failure):
     path = tmp_path / "status.js"
     db = sqlite3.connect(tmp_path / "acl.sqlite3")
     db.execute("CREATE TABLE private_acl (short_id, wxid, status, nickname, remark)")
@@ -160,7 +154,7 @@ def test_snapshot_failure_does_not_end_task_group(exporter, tmp_path, monkeypatc
         db.close()
 
 
-def test_send_alerts_keep_only_the_designated_safe_reason(exporter):
+def test_send_alerts_keep_only_the_designated_safe_reason():
     alerts = exporter.RecentAlerts()
     for template in ("微信发送失败 (%s)", "微信连续发送失败 (%d次): %s"):
         record = logging.LogRecord("root", logging.ERROR, "", 0, template,
@@ -171,7 +165,7 @@ def test_send_alerts_keep_only_the_designated_safe_reason(exporter):
     assert messages == ["微信发送失败：会话窗不可用", "微信连续发送失败：会话窗不可用"]
 
 
-def test_db_write_status_uses_only_message_shards_and_nonempty_wal(exporter, tmp_path):
+def test_db_write_status_uses_only_message_shards_and_nonempty_wal(tmp_path):
     from datetime import datetime
 
     now = int(datetime(2026, 11, 27, 12).timestamp())
@@ -194,12 +188,12 @@ def test_db_write_status_uses_only_message_shards_and_nonempty_wal(exporter, tmp
     assert snapshot["db_quiet_hint"]
 
 
-def test_db_write_status_when_no_message_shards(exporter, tmp_path):
+def test_db_write_status_when_no_message_shards(tmp_path):
     reader = SimpleNamespace(root=tmp_path, shards=lambda: [])
     assert exporter.db_write_status(reader, 123) == {"db_last_write_at": None, "db_quiet_sec": None}
 
 
-def test_onebot_text_send_failure_has_safe_reason(exporter):
+def test_onebot_text_send_failure_has_safe_reason():
     from time import monotonic
     from .bridge_fixtures import peer_key, send_request
     from .test_wechat_bridge import DeliveryV11Tests, GROUP
@@ -218,3 +212,23 @@ def test_onebot_text_send_failure_has_safe_reason(exporter):
         bridge.ids.db.close()
 
     asyncio.run(verify())
+
+
+def test_stable_status_coalesces_disk_writes_but_keeps_heartbeat(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    acl = tmp_path / "acl.db"
+    with closing(sqlite3.connect(acl)) as db:
+        db.execute("CREATE TABLE private_acl(short_id,wxid,status,nickname,remark)")
+    write = Mock()
+    monkeypatch.setattr(exporter, "write_snapshot", write)
+    cfg = {"owner_wxids": {}, "allowed_groups": []}
+    alerts = exporter.RecentAlerts()
+    last = None
+    for stamp, online in ((10, True), (13, True), (25, True), (27, False)):
+        snapshot = {"updated_at": stamp, "media_idle_sec": 30, "ws_connected": online}
+        last = exporter.StatusExporter.publish(
+            tmp_path / "status.js", acl, cfg, None, snapshot,
+            lambda *_: ({"idle_sec": stamp + 5}, {}), alerts, last)
+        assert "windows" in snapshot
+    assert [call.args[1]["updated_at"] for call in write.call_args_list] == [10, 25, 27]

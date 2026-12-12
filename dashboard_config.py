@@ -29,8 +29,15 @@ def initial(root):
     return cfg
 
 
+def _read(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
 def load(path):
-    raw = path.read_bytes() if path.exists() else b""
+    raw = _read(path)
     return (json.loads(raw) if raw else initial(path.parent)), raw
 
 
@@ -177,7 +184,7 @@ def save(bridge, path, body, candidate=None):
         if "bot_self_id" in fields:
             fields["bot_self_id"] = number(fields["bot_self_id"])
         cfg.update(fields)
-    elif action.startswith("whitelist/"):
+    elif action in ("whitelist/add", "whitelist/remove", "whitelist/map"):
         peer = body.get("id")
         group = isinstance(peer, str) and peer.endswith("@chatroom")
         peer_id(peer, group)
@@ -242,8 +249,10 @@ def save(bridge, path, body, candidate=None):
     if not raw or cfg != json.loads(raw):
         if raw:
             private_write(path.with_suffix(".json.bak"), raw)
-        if (path.read_bytes() if path.exists() else b"") != raw:
+        if _read(path) != raw:
             raise Conflict("配置已被其他程序更改")
-        private_write(path, (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode(), create=not raw)
+        updated = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode()
+        private_write(path, updated, create=not raw)
+        raw = updated
     apply_live(bridge, cfg)
-    return public_config(cfg, path.read_bytes(), bridge)
+    return public_config(cfg, raw, bridge)

@@ -1,21 +1,20 @@
-import hashlib
 import json
 import html
 import logging
+import os
 import re
 import sqlite3
 import time
 from urllib.parse import urlsplit
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as MediaTimeout
 from io import BytesIO
-from pathlib import Path
 from typing import NamedTuple
 from wx_files import atomic_write
 
 from runtime import STATE
 from wx_crypto.mention_metadata import parse_source_mentions
-from wx_crypto.reader_snapshot import CONTACT, fingerprint, read_keys, snapshot
+from wx_crypto.reader_snapshot import CONTACT, fingerprint, message_table, read_keys, snapshot
 from wx_crypto.message_content import Payloads, decode_text, strip_sender_prefix, xml_node
 from wx_crypto.sqlcipher_snapshot import SnapshotError
 from wx_document import valid_title
@@ -27,7 +26,10 @@ GROUP_MEDIA_WAIT = 0.65
 GROUP_MEDIA_WORKERS = 4
 GROUP_MEDIA_QUEUE = 24
 RECALL_WINDOW = 300
+_SHARD = re.compile(r"message_[0-9]+\.db")
+_TABLE = re.compile(r"Msg_[0-9a-f]{32}")
 RECALL = object()
+SERVER_ID = object()
 MAX_RECORD_ITEMS = 30
 MAX_FORWARD_VIDEOS = 2
 IMAGE_HASH = re.compile(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
@@ -277,7 +279,7 @@ def quoted_app(ref, kind):
     return raw, inner, embedded
 
 
-def quote(ref, question, display_name):
+def quote(ref, question, display_name=None):
     if ref is None:
         return question, "", None, False, None, None
     packed_type = xml_int(ref, "type")
@@ -398,16 +400,17 @@ def reference_row(db, table, server_id, is_image):
     if is_image:
         columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         packed = "m.packed_info_data" if "packed_info_data" in columns else "NULL"
-        media = f", m.local_type, m.message_content, m.compress_content, {packed}"
-    row = db.execute(f"""SELECT n.user_name, m.create_time, m.local_type, m.message_content, m.compress_content{media} FROM {table} m
+        media = f", {packed}"
+    rows = db.execute(f"""SELECT n.user_name, m.create_time, m.local_type, m.message_content, m.compress_content{media} FROM {table} m
         LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
-        WHERE m.server_id=? ORDER BY m.local_id DESC LIMIT 1""", (server_id,)).fetchone()
-    if row is None:
-        return None
-    sender, created, kind, body, compressed, *extra = row
-    if kind == 10000 and is_recall(body, compressed):
-        return RECALL
-    return sender, created, *extra
+        WHERE m.server_id=? ORDER BY m.local_id DESC""", (server_id,))
+    found = None
+    for row in rows:
+        if row[2] == 10000 and is_recall(*row[3:5]):
+            return RECALL
+        if found is None:
+            found = row if is_image else row[:2]
+    return found
 
 
 class Reader:
@@ -415,6 +418,7 @@ class Reader:
         self.root, self.config = root, config
         self.names, self.members, self.owners, self.cards = {}, {}, {}, {}
         self.nicknames, self.remarks = {}, {}
+        self._titles = None
         self.last_decrypt_at = None
         self.decrypt_stamps = {}
         self.rename_points = {}
@@ -422,6 +426,9 @@ class Reader:
         self.media_private = None
         self.points, self.stamps = {}, {}
         self.shard_baselines = {}
+        self.rebased = set()
+        self.awaiting_ids = set()
+        self._old_recalls = OrderedDict()
         self.cursor_path = cursor_path
         if cursor_path is not None:
             try:
@@ -433,7 +440,7 @@ class Reader:
                 pass
             except (OSError, ValueError, TypeError):
                 logging.warning("微信读取游标暂不可用，从新快照建立基线")
-        self.persisted_points = self.points.copy()
+        self.cursor_dirty = False
         self.warned = set()
         self.keys, self.key_stamp = {}, None
         self.group_media_pool = ThreadPoolExecutor(max_workers=GROUP_MEDIA_WORKERS, thread_name_prefix="wx-media")
@@ -443,10 +450,15 @@ class Reader:
         self.group_media_deadline = 0.0
 
     def shards(self):
-        return sorted(f"message/{p.name}" for p in (self.root / "message").glob("message_*.db")
-                      if re.fullmatch(r"message_\d+\.db", p.name))
+        try:
+            with os.scandir(self.root / "message") as entries:
+                return sorted(f"message/{e.name}" for e in entries if _SHARD.fullmatch(e.name) and e.is_file())
+        except FileNotFoundError:
+            return []
 
     def unique_title(self, group):
+        if (titles := getattr(self, "_titles", None)) is not None:
+            return titles.get(group)
         title = self.names.get(group)
         if not title or title in ("微信", "WeChat", "Weixin"):
             return None
@@ -497,19 +509,33 @@ class Reader:
         self.members, self.owners, self.cards = members, owners, cards
         self.nicknames = {user: nick for user, _, nick in rows if nick}
         self.remarks = {user: remark for user, remark, _ in rows if remark}
-        if names != self.names:
-            self.names = names
+        # Build once per contact snapshot. Every typed character rechecks this title.
+        counts = Counter(label for peer, name in names.items() for label in {name, self.nicknames.get(peer)} if label)
+        self._titles = {peer: name for peer, name in names.items()
+                        if counts[name] == 1 and name not in ("微信", "WeChat", "Weixin")}
+        self.names = names
 
     def poll(self, contacts_only=False):
-        key_stamp = fingerprint(STATE / "account-keys.dpapi")
-        if key_stamp != self.key_stamp:
-            try:
+        try:
+            key_stamp = fingerprint(STATE / "account-keys.dpapi")
+            if key_stamp != self.key_stamp:
                 self.keys, self.key_stamp = read_keys(), key_stamp
-            except (OSError, ValueError, RuntimeError):
+            self.warned.discard(("keys",))
+        except (OSError, ValueError, RuntimeError):
+            if ("keys",) not in self.warned:
+                self.warned.add(("keys",))
                 logging.warning("数据库密钥暂不可用，稍后再读")
         events, points, stamps = [], {}, {}
         self.group_media_deadline = 0.0
-        names = (CONTACT,) if contacts_only else (CONTACT, *self.shards())
+        names = (CONTACT,)
+        if not contacts_only:
+            try:
+                names += tuple(self.shards())
+                self.warned.discard(("message",))
+            except OSError as exc:
+                if ("message",) not in self.warned:
+                    self.warned.add(("message",))
+                    logging.warning("微信消息目录暂不可用，下轮再读 (%s)", type(exc).__name__)
         for name in names:
             try:
                 stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
@@ -553,17 +579,18 @@ class Reader:
             for key, (expiry, event, base, image, quote_meta, ref_image) in self.group_media_pending.items():
                 if now < expiry and any(isinstance(job, Future) and not job.done() for job in (image, ref_image)):
                     continue
-                events.append(self.media_event(event, base, self.ready_media(image), quote_meta,
-                                               self.ready_media(ref_image), event.video, event.finder_meta))
+                events.append(self.media_event(event, base, image, quote_meta, ref_image))
                 delivered_media.append(key)
 
         def commit():
-            self.points.update(points)
+            if points and not points.items() <= self.points.items():
+                self.points.update(points)
+                self.cursor_dirty = True
             self.stamps.update(stamps)
+            self.awaiting_ids.difference_update(row.key.rsplit(":", 1)[0] for row in events if row.text is SERVER_ID)
             for key in delivered_media:
                 self.group_media_pending.pop(key, None)
-            if (self.cursor_path is not None and not self.group_media_pending
-                    and self.points != self.persisted_points):
+            if self.cursor_dirty and self.cursor_path is not None and not self.group_media_pending:
                 try:
                     atomic_write(self.cursor_path, json.dumps(
                         [(*key, *point) for key, point in self.points.items()]
@@ -571,10 +598,15 @@ class Reader:
                 except OSError:
                     logging.warning("微信读取游标暂未保存，下轮重试")
                 else:
-                    self.persisted_points = self.points.copy()
+                    self.cursor_dirty = False
 
 
         return sorted(events, key=lambda row: row.created), commit
+
+    @staticmethod
+    def _tail(db, table):
+        return db.execute(f"""SELECT local_id,COALESCE(sort_seq,0) FROM {table}
+            ORDER BY local_id DESC,COALESCE(sort_seq,0) DESC LIMIT 1""").fetchone() or (0, 0)
 
     def messages(self, db, shard, *, file_id=None):
         events, points = [], {}
@@ -589,28 +621,39 @@ class Reader:
         first_scan = known is None or known[0] != file_id
         if first_scan:
             # Capture tails in this snapshot, even when Name2Id cannot yet resolve a peer.
-            saved = {"Msg_" + hashlib.md5(peer.encode()).hexdigest(): (db_name, peer)
+            saved = {message_table(peer): (db_name, peer)
                      for db_name, peer in self.points if db_name == shard}
-            historical = {}
-            for table in tables - saved.keys():
-                if re.fullmatch(r"Msg_[0-9a-f]{32}", table):
-                    historical[table] = db.execute(f"""SELECT local_id,COALESCE(sort_seq,0) FROM {table}
-                        ORDER BY local_id DESC,COALESCE(sort_seq,0) DESC LIMIT 1""").fetchone() or (0, 0)
+            if known is not None:
+                # Keep comparable cursor positions, but no local row identity survives
+                # replacement of the file, even when the new tail is further ahead.
+                previous = set(saved.values())
+                previous.update((shard, peer) for peer in peers if peer and message_table(peer) in tables)
+                self._discard_locations(shard, previous)
+            tails = {table: self._tail(db, table) for table in tables if _TABLE.fullmatch(table)}
+            historical = {table: tail for table, tail in tails.items()
+                          if table not in saved or tail < self.points[saved[table]]}
+            stale = {key for table, key in saved.items() if table not in tables or table in historical}
         else:
             historical = known[1]
+            stale = set()
         for group in peers:
             if not group or group == self.config["bot_wxid"]:
                 continue
             private = group not in groups
             if private and group.endswith("@chatroom"):
                 continue
-            table = "Msg_" + hashlib.md5(group.encode()).hexdigest()
-            if table not in tables:
-                continue
+            table = message_table(group)
             key = shard, group
-            previous = self.points.get(key, historical.get(table, (0, 0)))
+            if table not in tables:
+                if key in self.points:
+                    stale.add(key)
+                    historical.pop(table, None)
+                continue
+            baseline = first_scan and table in historical
+            previous = historical[table] if baseline else self.points.get(key, historical.get(table, (0, 0)))
             points[key] = previous
-            if not private or self.media_private is None or group in self.media_private:
+            allow_media = not private or self.media_private is None or group in self.media_private
+            if allow_media:
                 recalled = set()
                 for local, server, created, body, compressed in db.execute(f"""SELECT local_id,server_id,create_time,
                     message_content,compress_content FROM {table}
@@ -624,6 +667,14 @@ class Reader:
                     for pending_key, (_, event, *_) in list(self.group_media_pending.items()):
                         if event.key.rsplit(":", 1)[0] in recalled:
                             del self.group_media_pending[pending_key]
+            if baseline:
+                continue
+            tail = tails[table] if first_scan else self._tail(db, table)
+            if tail <= previous:
+                if tail[0] < previous[0]:
+                    stale.add(key)
+                    historical[table] = points[key] = tail
+                continue
             cursor = previous
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             packed_col = "m.packed_info_data" if "packed_info_data" in columns else "NULL"
@@ -633,168 +684,191 @@ class Reader:
                     WHERE (m.local_id,COALESCE(m.sort_seq,0))>(?,?)
                     ORDER BY m.local_id,COALESCE(m.sort_seq,0)""",
                     previous):
-                local, seq, server, kind, created, sender, body, compressed, source, packed = row
-                next_cursor = (local, seq or 0)
-                if not private and kind == 10000:
-                    order = created, seq or 0
-                    if order > self.rename_points.get(group, (0, 0)):
-                        title = renamed_group_title(body, compressed)
-                        if title:
-                            self.rename_points[group] = order
-                            # A delayed system message must not replace a newer contact title.
-                            self.refresh_contacts |= title != self.nicknames.get(group)
-                    cursor = next_cursor
-                    continue
-                parsed = Payloads(body, compressed, sender=sender)
-                if isinstance(kind, int) and kind & 0xFFFFFFFF == 49:
-                    sub = (kind >> 32) & 0xFFFFFFFF
-                    pats = self.pats(group, sub, parsed=parsed)
-                    if pats is not None:
-                        source_key = f"{group}:{server}" if private and server and server > 0 else f"{group}:{shard}:{local}:{seq}"
-                        for index, actor, pat in pats:
-                            events.append(MessageRow(f"{source_key}:pat:{index}", group, actor, created, pat, server_id=server))
-                        cursor = next_cursor
-                        continue
-                if (not sender or sender == self.config["bot_wxid"] or not isinstance(kind, int)
-                        or private and sender != group):
-                    cursor = next_cursor
-                    continue
-                base, sub = kind & 0xFFFFFFFF, (kind >> 32) & 0xFFFFFFFF
-                if base not in (1, 3, 34, 43, 47, 48, 49):
-                    cursor = next_cursor
-                    continue
-                allow_media = not private or self.media_private is None or group in self.media_private
-                result = self.trigger(sender, body, source, base, sub, compressed, group=group,
-                                      packed=packed if allow_media else None,
-                                      created=created if allow_media else None, include_finder=allow_media,
-                                      include_forward_video=allow_media, parsed=parsed)
-                if result is None:
-                    cursor = next_cursor
-                    continue
-                text, mentions, reply_id = result[:3]
-                source_key = f"{group}:{server}" if server and server > 0 else f"{group}:{shard}:{local}:{seq}"
-                if not private and source_key in self.group_media_pending:
-                    cursor = next_cursor
-                    continue
-                attachment = None
-                if allow_media and base == 34 and text == "[语音消息]" and server and server > 0:
-                    attachment = {"type": "voice", "server": server}
-                if allow_media and base == 49:
-                    attachment = document_metadata(sender, created, sub, parsed=parsed)
-                quote_meta, ref_media = None, False
-                video = result[3] if base == 43 else None
-                finder, ref_finder = result[5:7] if len(result) > 5 else (None, None)
-                forward_videos = result[7] if len(result) > 7 else None
-                forward_cards = None
-                share_card = None
-                ref_share_card = result[8] if allow_media and len(result) > 8 else None
-                if allow_media and base == 49 and text.startswith("[合并转发："):
-                    app = parsed.node("appmsg")
-                    if app is not None:
-                        forward_cards = chat_record_cards(app, limit_items=len(text.splitlines()) - 1)
-                elif allow_media and base == 49 and not reply_id and text.startswith("[分享: "):
-                    app = parsed.node("appmsg")
-                    if app is not None:
-                        share_card = app_share_card(app, app.findtext("title") or "", parsed.node("appinfo"))
-                picture = (created, parsed, None, packed) if base == 3 and allow_media else None
-                emoji = parsed.node("emoji") if base == 47 and allow_media else None
-                ref_emoji = None
-                if base == 49 and allow_media and reply_id:
-                    for app in parsed.nodes("appmsg"):
-                        ref = app.find("refermsg")
-                        if ref is not None and (xml_int(ref, "type") & 0xFFFFFFFF) == 47 and (sub == 57 or xml_int(app, "type") == 57):
-                            ref_emoji = ref.find("content/msg/emoji")
-                            if ref_emoji is None:
-                                ref_emoji = emoji_markup(ref.findtext("content") or "")
-                            break
-                if reply_id:
-                    quote_meta, ref_media = result[3:5]
-                    target = int(reply_id)
-                    ref = reference_row(db, table, target, ref_media and allow_media) or self.other_shard_reference(
-                        shard, table, target, ref_media and allow_media)
-                    if ref is RECALL:
-                        quote_meta, ref_media, ref_emoji, ref_finder = None, False, None, None
-                        ref_share_card = None
-                    elif ref:
-                        ref_sender, ref_created, *media = ref
-                        xml_sender, xml_created, summary = quote_meta
-                        quote_meta = ref_sender or xml_sender, ref_created or xml_created, summary
-                        if media and isinstance(media[0], int):
-                            ref_type = media[0] & 0xFFFFFFFF
-                            if ref_type == 3 and ref_media is True:
-                                picture = (ref_created, Payloads(*media[1:3]), None, media[3])
-                            elif ref_type == 47 and ref_media == 47:
-                                stored_emoji = self.find_emoji(*media[1:3])
-                                if stored_emoji is not None:
-                                    ref_emoji = stored_emoji
-                                    quote_meta = (*quote_meta[:2], emoji_label(ref_emoji))
-                            elif ref_type == 43 and ref_media in (43, 62):
-                                ref_video = self.trigger(ref_sender or xml_sender, media[1], None, 43,
-                                                         compressed=media[2], packed=media[3],
-                                                         created=ref_created or xml_created)
-                                quote_meta = (*quote_meta[:2], ref_video[0], ref_video[3])
-                            elif ref_type == 49 and ref_media == 49:
-                                stored = self.trigger(ref_sender or xml_sender, media[1], None, 49,
-                                                      media[0] >> 32, media[2], include_finder=True)
-                                if stored and len(stored) > 5 and stored[5] is not None:
-                                    ref_finder = stored[5]
-                                    quote_meta = (*quote_meta[:2], stored[0])
-                image = None
-                wxgf_unavailable = False
-                if picture:
-                    if private:
-                        image = self.cached_image(table[4:], picture, allow_thumb=now - created >= 8)
-                        if image is WXGF_UNAVAILABLE:
-                            wxgf_unavailable = True
-                            image = None
-                    else:
-                        image = self.group_media(("image", group, reply_id or str(server or f"{shard}:{local}")),
-                                                 self.cached_group_image, table[4:], picture)
-                if emoji is not None:
-                    image = self.cached_emoticon(emoji, group=not private)
-                ref_image = self.cached_emoticon(ref_emoji, group=not private) if ref_emoji is not None else None
-                wants_image = allow_media and (base == 3 or ref_media is True)
-                wants_emoji = allow_media and (private and base == 47 or ref_media == 47 or ref_emoji is not None)
-                if private and image is None and -2 <= now - created < 10 and (
-                    wants_image and not wxgf_unavailable or wants_emoji and ref_image is None
-                ):
+                incoming = self._read_message(db, shard, group, row, private, allow_media, now)
+                if incoming is None:
                     pending_media = True
                     break
-                # Keep the row location even after WeChat assigns a server ID.
-                event_key = f"{group}:{shard}:{local}:{seq}"
-                event = MessageRow(event_key, group, sender, created, text, mentions, server, reply_id,
-                                   video=video, finder_meta=(finder, ref_finder) if finder or ref_finder else None,
-                                   attachment=attachment, forward_videos=forward_videos, forward_cards=forward_cards,
-                                   share_card=share_card, ref_share_card=ref_share_card)
-                if any(isinstance(job, Future) for job in (image, ref_image)) and len(self.group_media_pending) < 128:
-                    self.group_media_pending[source_key] = time.monotonic() + 20, event, base, image, quote_meta, ref_image
-                else:
-                    if attachment is not None:
-                        events.append(event)
-                    else:
-                        events.append(self.media_event(event, base, self.ready_media(image), quote_meta,
-                                                       self.ready_media(ref_image), video,
-                                                       (finder, ref_finder) if finder or ref_finder else None))
-                cursor = next_cursor
+                events.extend(incoming)
+                cursor = row[0], row[1] or 0
             points[key] = cursor
         if first_scan:
             self.shard_baselines[shard] = (file_id, historical)
-            # A saved cursor belongs to an existing table. An absent table cannot own
-            # it, including when the file was replaced while the bridge was stopped.
-            for table in saved.keys() - tables:
-                self.points.pop(saved[table])
+        # A removed or truncated table cannot own a cursor beyond its new tail.
+        if stale:
+            self._discard_locations(shard, stale)
+            self.points = {key: point for key, point in self.points.items() if key not in stale}
+            self.cursor_dirty = True
+        self._bind_late_ids(db, shard, tables, events)
         return events, points, pending_media
 
-    @staticmethod
-    def media_event(event, base, image, quote_meta, ref_image, video=None, finder_meta=None):
+    def _discard_locations(self, shard, tables):
+        self.rebased.update(tables)
+        prefixes = tuple(f"{chat}:{shard}:" for _, chat in tables)
+        self.awaiting_ids = {key for key in self.awaiting_ids if not key.startswith(prefixes)}
+        for key, (_, event, *_) in list(self.group_media_pending.items()):
+            if event.key.startswith(prefixes):
+                del self.group_media_pending[key]
+        for key in tuple(self.group_media_jobs):
+            if key[0] == "image" and (shard, key[1]) in tables and key[2].startswith(shard + ":"):
+                self.group_media_jobs.pop(key).cancel()
+
+    def _bind_late_ids(self, db, shard, tables, events):
+        # WeChat can fill in server_id without advancing either cursor column.
+        # Check both delivered messages and media still waiting for a decoder.
+        pending = {row.key.rsplit(":", 1)[0]: key for key, (_, row, *_) in self.group_media_pending.items()
+                   if not row.server_id or row.server_id < 0}
+        for key in self.awaiting_ids | pending.keys():
+            group, name, local = key.rsplit(":", 2)
+            if shard != name or (table := message_table(group)) not in tables:
+                continue
+            found = db.execute(f"SELECT server_id,create_time FROM {table} WHERE local_id=? AND server_id>0",
+                               (int(local),)).fetchone()
+            if not found:
+                continue
+            if key in pending:
+                token = pending[key]
+                expiry, event, *media = self.group_media_pending[token]
+                self.group_media_pending[token] = expiry, event._replace(server_id=found[0]), *media
+            if key in self.awaiting_ids:
+                events.append(MessageRow(key + ":0", group, None, found[1], SERVER_ID, server_id=found[0]))
+
+    def _read_message(self, db, shard, group, row, private, allow_media, now):
+        """Return events for one row. Only a pending private attachment holds the cursor."""
+        local, seq, server, kind, created, sender, body, compressed, source, packed = row
+        if not private and kind == 10000:
+            order = created, seq or 0
+            if order > self.rename_points.get(group, (0, 0)):
+                title = renamed_group_title(body, compressed)
+                if title:
+                    self.rename_points[group] = order
+                    # A delayed system message must not replace a newer contact title.
+                    self.refresh_contacts |= title != self.nicknames.get(group)
+            return ()
+        if not isinstance(kind, int):
+            return ()
+        base, sub = kind & 0xFFFFFFFF, (kind >> 32) & 0xFFFFFFFF
+        if base not in (1, 3, 34, 43, 47, 48, 49):
+            return ()
+        event_key = f"{group}:{shard}:{local}:{seq}"
+        source_key = f"{group}:{server}" if server and server > 0 else event_key
+        parsed = Payloads(body, compressed, sender=sender)
+        if base == 49 and (pats := self.pats(group, sub, parsed=parsed)) is not None:
+            pat_key = source_key if private else event_key
+            return tuple(MessageRow(f"{pat_key}:pat:{index}", group, actor, created, pat, server_id=server)
+                         for index, actor, pat in pats)
+        if not sender or sender == self.config["bot_wxid"] or private and sender != group:
+            return ()
+        result = self.trigger(sender, body, source, base, sub, compressed, group=group,
+                              packed=packed if allow_media else None,
+                              created=created if allow_media else None, include_finder=allow_media,
+                              include_forward_video=allow_media, parsed=parsed)
+        if result is None or not private and source_key in self.group_media_pending:
+            return ()
+        text, mentions, reply_id = result[:3]
+        table = message_table(group)
+        attachment = None
+        if allow_media and base == 34 and text == "[语音消息]" and server and server > 0:
+            attachment = {"type": "voice", "server": server}
+        if allow_media and base == 49:
+            attachment = document_metadata(sender, created, sub, parsed=parsed)
+        quote_meta, ref_media = None, False
+        video = result[3] if base == 43 else None
+        finder, ref_finder = result[5:7] if len(result) > 5 else (None, None)
+        forward_videos = result[7] if len(result) > 7 else None
+        forward_cards = None
+        share_card = None
+        ref_share_card = result[8] if allow_media and len(result) > 8 else None
+        if allow_media and base == 49 and (app := parsed.node("appmsg")) is not None:
+            if text.startswith("[合并转发："):
+                forward_cards = chat_record_cards(app, limit_items=len(text.splitlines()) - 1)
+            elif not reply_id and text.startswith("[分享: "):
+                share_card = app_share_card(app, app.findtext("title") or "", parsed.node("appinfo"))
+        picture = (created, parsed, None, packed) if base == 3 and allow_media else None
+        emoji = parsed.node("emoji") if base == 47 and allow_media else None
+        ref_emoji = None
+        if base == 49 and allow_media and reply_id:
+            for app in parsed.nodes("appmsg"):
+                ref = app.find("refermsg")
+                if ref is not None and (xml_int(ref, "type") & 0xFFFFFFFF) == 47 and (sub == 57 or xml_int(app, "type") == 57):
+                    ref_emoji = ref.find("content/msg/emoji")
+                    if ref_emoji is None:
+                        ref_emoji = emoji_markup(ref.findtext("content") or "")
+                    break
+        if reply_id:
+            quote_meta, ref_media = result[3:5]
+            target = int(reply_id)
+            try:
+                ref = reference_row(db, table, target, ref_media and allow_media)
+                if ref is not RECALL:
+                    ref = self.other_shard_reference(shard, table, target, ref_media and allow_media, ref)
+            except (OSError, ValueError, KeyError, sqlite3.Error):
+                # An unavailable snapshot cannot prove a withdrawal or vouch for the quote.
+                return (MessageRow(event_key, group, sender, created, text, mentions, server),)
+            if ref is RECALL:
+                # Invalidate older cached media before publishing this question.
+                return (MessageRow(f"{group}:{target}", group, None, created, RECALL, server_id=target),
+                        MessageRow(event_key, group, sender, created, text, mentions, server, reply_id))
+            if ref:
+                ref_sender, ref_created, *media = ref
+                xml_sender, xml_created, summary = quote_meta
+                quote_meta = ref_sender or xml_sender, ref_created or xml_created, summary
+                if media and isinstance(media[0], int):
+                    ref_type = media[0] & 0xFFFFFFFF
+                    if ref_type == 3 and ref_media is True:
+                        picture = (ref_created, Payloads(*media[1:3]), None, media[3])
+                    elif ref_type == 47 and ref_media == 47:
+                        stored_emoji = self.find_emoji(*media[1:3])
+                        if stored_emoji is not None:
+                            ref_emoji = stored_emoji
+                            quote_meta = (*quote_meta[:2], emoji_label(ref_emoji))
+                    elif ref_type == 43 and ref_media in (43, 62):
+                        ref_video = self.trigger(ref_sender or xml_sender, media[1], None, 43,
+                                                 compressed=media[2], packed=media[3],
+                                                 created=ref_created or xml_created)
+                        quote_meta = (*quote_meta[:2], ref_video[0], ref_video[3])
+                    elif ref_type == 49 and ref_media == 49:
+                        stored = self.trigger(ref_sender or xml_sender, media[1], None, 49,
+                                              media[0] >> 32, media[2], include_finder=True)
+                        if stored and len(stored) > 5 and stored[5] is not None:
+                            ref_finder = stored[5]
+                            quote_meta = (*quote_meta[:2], stored[0])
+        image = None
+        wxgf_unavailable = False
+        if picture:
+            if private:
+                image = self.cached_image(table[4:], picture, allow_thumb=now - created >= 8)
+                if image is WXGF_UNAVAILABLE:
+                    wxgf_unavailable = True
+                    image = None
+            else:
+                image = self.group_media(("image", group, reply_id or str(server or f"{shard}:{local}")),
+                                         self.cached_group_image, table[4:], picture)
+        if emoji is not None:
+            image = self.cached_emoticon(emoji, group=not private)
+        ref_image = self.cached_emoticon(ref_emoji, group=not private) if ref_emoji is not None else None
+        wants_image = allow_media and (base == 3 or ref_media is True)
+        wants_emoji = allow_media and (private and base == 47 or ref_media == 47 or ref_emoji is not None)
+        if private and image is None and -2 <= now - created < 10 and (
+            wants_image and not wxgf_unavailable or wants_emoji and ref_image is None
+        ):
+            return None
+        event = MessageRow(event_key, group, sender, created, text, mentions, server, reply_id,
+                           video=video, finder_meta=(finder, ref_finder) if finder or ref_finder else None,
+                           attachment=attachment, forward_videos=forward_videos, forward_cards=forward_cards,
+                           share_card=share_card, ref_share_card=ref_share_card)
+        if any(isinstance(job, Future) for job in (image, ref_image)) and len(self.group_media_pending) < 128:
+            self.group_media_pending[source_key] = time.monotonic() + 20, event, base, image, quote_meta, ref_image
+            return ()
+        return (self.media_event(event, base, image, quote_meta, ref_image),)
+
+    def media_event(self, event, base, image, quote_meta, ref_image):
+        if image is None and quote_meta is None and ref_image is None:
+            return event
+        image, ref_image = self.ready_media(image), self.ready_media(ref_image)
         text = event.text
         if base in (3, 47) and image is not None:
             text = ""
-        if not event.reply_server_id and ref_image is not None:
-            image = ref_image
-            text = text.partition("\n")[2]
-        return event._replace(text=text, image=image, quote_meta=quote_meta, ref_image=ref_image,
-                              video=video, finder_meta=finder_meta)
+        return event._replace(text=text, image=image, quote_meta=quote_meta, ref_image=ref_image)
 
     def pats(self, chat, sub, *payloads, parsed=None):
         """Return all pats in a message row, or None for an ordinary app message."""
@@ -842,18 +916,45 @@ class Reader:
             return pats
         return [] if sub == 62 else None
 
-    def other_shard_reference(self, shard, table, server_id, is_image):
+    def other_shard_reference(self, shard, table, server_id, is_image, found=None):
         for name in self.shards():
-            if name == shard or name not in self.keys:
+            if name == shard:
                 continue
-            try:
-                stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
-                with snapshot(self.root, name, self.keys, stamp) as db:
-                    if row := reference_row(db, table, server_id, is_image):
-                        return row
-            except (OSError, ValueError, KeyError, sqlite3.Error):
+            if name not in self.keys:
+                raise KeyError(name)
+            stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
+            # A withdrawal on another shard wins even after a restart. Cache only
+            # its IDs, never decrypted databases or quoted bodies.
+            key = name, table
+            cached = self._old_recalls.get(key)
+            if found and cached and cached[0] == stamp:
+                if server_id in cached[1]:
+                    return RECALL
                 continue
-        return None
+            with snapshot(self.root, name, self.keys, stamp) as db:
+                if not found:
+                    found = reference_row(db, table, server_id, is_image)
+                    if found is RECALL:
+                        return RECALL
+                    continue
+                withdrawn = set()
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'", (table,)).fetchone():
+                    for number, body, compressed in db.execute(f"""SELECT server_id,message_content,compress_content
+                            FROM {table} WHERE local_type=10000 AND server_id>0"""):
+                        if is_recall(body, compressed):
+                            withdrawn.add(number)
+                        if len(withdrawn) > 4096:
+                            break
+                if len(withdrawn) > 4096:
+                    if reference_row(db, table, server_id, False) is RECALL:
+                        return RECALL
+                    continue
+                self._old_recalls[key] = stamp, withdrawn
+                if len(self._old_recalls) > 64:
+                    self._old_recalls.popitem(last=False)
+                if server_id in withdrawn:
+                    return RECALL
+        return found
 
     @staticmethod
     def find_emoji(*payloads):
@@ -1057,8 +1158,7 @@ class Reader:
             result = finder_card(details), mentions, ""
             return (*result, None, False, details, None) if include_finder and details is not None else result
         if kind == 57:
-            question, reply_id, quote_meta, is_image, finder, ref_share_card = quote(
-                app.find("refermsg"), text, lambda user: self.display_name(user, group))
+            question, reply_id, quote_meta, is_image, finder, ref_share_card = quote(app.find("refermsg"), text)
             result = question, mentions, reply_id, quote_meta, is_image
             if include_finder:
                 if ref_share_card:

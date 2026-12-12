@@ -16,7 +16,8 @@ def settings_at(root, env):
         "import json, runtime, sys; "
         "print(json.dumps([str(runtime.STATE), sys.path[:2]]))"
     )
-    output = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=root, env=env)
+    output = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=root, env=env,
+                                     creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
     return json.loads(output)
 
 

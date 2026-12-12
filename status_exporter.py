@@ -168,18 +168,13 @@ class StatusExporter:
     async def run(self, bridge, probe):
         path = _status_js_path(bridge.c)
         dashboard = getattr(bridge, "dashboard", None)
-        if path is None and dashboard is None:
-            return
         alerts = RecentAlerts()
         logger = logging.getLogger()
         logger.addHandler(alerts)
-        acl_path = None
+        acl_path = previous = None
         try:
             while True:
                 self.changed.clear()
-                if path is None and not dashboard.watching():
-                    await self.changed.wait()
-                    continue
                 started = time.monotonic()
                 snapshot = {}
                 try:
@@ -197,8 +192,8 @@ class StatusExporter:
                     if dashboard is not None:
                         snapshot.update(ws_attempts=bridge.ws_attempts, ws_reconnects=bridge.ws_reconnects,
                                         last_decrypt_at=getattr(bridge.reader, "last_decrypt_at", None))
-                    await asyncio.to_thread(self.publish, path, acl_path, bridge.c, bridge.reader,
-                                            snapshot, probe, alerts)
+                    previous = await asyncio.to_thread(self.publish, path, acl_path, bridge.c, bridge.reader,
+                                                       snapshot, probe, alerts, previous)
                 except Exception:
                     # Leave the previous snapshot intact so its heartbeat can expire.
                     pass
@@ -207,7 +202,10 @@ class StatusExporter:
                         self.snapshot = snapshot
                         self.snapshot_at = started
                 try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=max(0, 15 - (time.monotonic() - started)))
+                    delay = 15 - (time.monotonic() - started)
+                    if previous and previous is not snapshot and "windows" in snapshot:
+                        delay = min(delay, previous["updated_at"] + 15 - time.time())
+                    await asyncio.wait_for(self.changed.wait(), timeout=max(0, delay))
                 except TimeoutError:
                     pass
                 await asyncio.sleep(max(0, 2 - (time.monotonic() - started)))
@@ -216,7 +214,7 @@ class StatusExporter:
             alerts.close()
 
     @staticmethod
-    def publish(path, acl_path, config, reader, snapshot, probe, alerts):
+    def publish(path, acl_path, config, reader, snapshot, probe, alerts, previous=None):
         uri = Path(acl_path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             targets, acl = collect_targets(config, reader, db)
@@ -225,5 +223,12 @@ class StatusExporter:
         snapshot.update(db_write_status(reader, snapshot["updated_at"]), private_acl=acl,
                         windows=describe_windows(targets, matches, snapshot["media_idle_sec"]),
                         recent_alerts=alerts.snapshot())
+        # Dashboard polls still refresh the in-memory view between disk heartbeats.
+        if previous and 0 <= snapshot["updated_at"] - previous["updated_at"] < 15:
+            changing = {"updated_at", "idle_sec", "db_quiet_sec"}
+            if (snapshot.keys() == previous.keys()
+                    and all(snapshot[k] == previous[k] for k in snapshot.keys() - changing)):
+                return previous
         if path is not None:
             write_snapshot(path, snapshot)
+        return snapshot

@@ -1,6 +1,5 @@
 from tests.bridge_fixtures import peer_key, send_request
 import asyncio
-import sys
 from pathlib import Path
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
@@ -8,8 +7,7 @@ from unittest.mock import AsyncMock, Mock
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from PIL import Image
 import pytest
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from .test_wechat_bridge import BOT, CONFIG, GROUP, OWNER, USER, add, fixture
+from .test_wechat_bridge import CONFIG, GROUP, OWNER, USER, add, fixture
 from bridge import Bridge
 from id_map import IdMap
 from wx_reader import Reader
@@ -79,7 +77,6 @@ def test_window_recovery_obeys_idle_and_cooldown(monkeypatch):
 
 def test_private_routing_and_expiry(tmp_path):
     import time
-    from aiohttp import WSMsgType
 
     async def scenario():
         ids = IdMap(':memory:', CONFIG)
@@ -153,7 +150,7 @@ def test_restore_requires_same_pid_title_and_native_identity(tmp_path, monkeypat
     assert [call.args for call in win.ShowWindow.call_args_list] == [(22, 4), (22, 0)]
     scan.return_value = (22, Mock(Name='target', ProcessId=9), True)
     assert wx_sender.reopen_chat(tmp_path, GROUP, 'target', 120, lambda: True)
-    assert scan.call_args.args == ({9}, {9: 0}, GROUP, 'target', True)
+    assert scan.call_args.args == ({9}, {9: 0}, GROUP, 'target')
 
 
 def test_revoked_while_waiting_for_sender_lock(tmp_path):

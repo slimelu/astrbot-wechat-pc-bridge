@@ -29,6 +29,7 @@ _MARKDOWN_LINK = re.compile(
     rf"\[((?:[^\[\]\r\n]|{_IPV6})*)\]\(({_HTTP}{_DESTINATION})\)",
     re.I,
 )
+_SPACE = re.compile(r"\s*")
 _TICKS = re.compile(r"\x60+")
 _BOLD = re.compile(r"(?<![\\*])\*\*([^*\r\n]+?)\*\*(?!\*)")
 _PROTECTED_URL = re.compile(rf"({_URL.pattern})", re.I)
@@ -246,40 +247,33 @@ def split_wechat_text(text: str, *, limit: int = MAX_PART_LENGTH) -> list[str]:
     slots = max(4, (len(text) + limit - 1) // limit)
     urls = iter(_URL.finditer(text))
     url = next(urls, None)
-    start = 0
+    start, end = 0, len(text)
     parts = []
-    while text and (not parts or len(text) > limit or slots > 1 and len(text) > min(400, limit)):
-        first_content = len(text) - len(text.lstrip())
-        low = max(min(220, len(text) // 3, limit), len(text) - max(1, slots - 1) * limit)
-        high = min(limit, len(text) - 1, max(450, low))
-        target = min(high, max(low, min(360, len(text) // 2)))
+    while start < end:
+        remaining = end - start
+        if parts and remaining <= limit and (slots <= 1 or remaining <= 400):
+            break
+        first = _SPACE.match(text, start).end()
+        low = max(start + min(220, remaining // 3, limit), end - max(1, slots - 1) * limit)
+        high = min(start + limit, end - 1, max(start + 450, low))
+        target = min(high, max(low, start + min(360, remaining // 2)))
         cut = target
         for breaks in _BREAKS:
-            candidates = [
-                match.end()
-                for match in breaks.finditer(text, max(0, low - 2), high + 1)
-                if low <= match.end() <= high and first_content < match.end()
-            ]
-            if candidates:
-                cut = min(candidates, key=lambda pos: abs(pos - target))
+            candidates = (m.end() for m in breaks.finditer(text, max(start, low - 2), high + 1)
+                          if low <= m.end() <= high and first < m.end())
+            if (boundary := min(candidates, key=lambda pos: abs(pos - target), default=None)) is not None:
+                cut = boundary
                 break
-
-        while url and url.end() <= start + cut:
+        while url and url.end() <= cut:
             url = next(urls, None)
-        if url and url.start() < start + cut:
-            before_url = url.start() - start
-            after_url = url.end() - start
-            if after_url <= limit or before_url <= first_content:
-                # An oversized URL at the start goes out whole.
-                cut = after_url
-            else:
-                cut = before_url
-        if cut <= 0:
+        if url and url.start() < cut:
+            # An oversized URL at the start goes out whole.
+            cut = url.end() if url.end() <= start + limit or url.start() <= first else url.start()
+        if cut <= start:
             break
-        parts.append(text[:cut])
-        text = text[cut:]
-        start += cut
+        parts.append(text[start:cut])
+        start = cut
         slots -= 1
-    if text:
-        parts.append(text)
+    if start < end:
+        parts.append(text[start:])
     return parts

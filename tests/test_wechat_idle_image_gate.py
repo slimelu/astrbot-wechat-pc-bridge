@@ -2,12 +2,13 @@ import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from PIL import Image, ImageDraw
 
 import wx_desktop
 from onebot_protocol import delivery_plan
 from .bridge_fixtures import peer_key, send_request
 from . import test_wechat_bridge as bridge_tests
-from .test_wechat_bridge import GROUP
+from .test_wechat_bridge import GROUP, OWNER
 
 
 @pytest.fixture
@@ -132,38 +133,256 @@ async def test_group_record_is_serialized_without_sending_an_at_bubble(monkeypat
     bridge.sender.send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("confirmation, cancel_post, intervention, reason, first_capsule", [
-    (False, True, None, "voice_interrupted", None),
-    (True, True, None, "voice_cancel_unconfirmed", None),
-    (None, True, None, "voice_cancel_unconfirmed", None),
-    (False, False, None, "voice_cancel_unconfirmed", None),
-    (False, True, "stamp", "input_active", None),
-    (False, True, "foreground", "input_active", None),
-    (False, True, "key", "input_active", None),
-    (False, True, "capsule_stays", "voice_cancel_unconfirmed", None),
-    (False, True, None, "voice_interrupted", (50, 70)),
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining, starts", [(35, False), (36, True)])
+async def test_bridge_preserves_full_voice_worker_budget(monkeypatch, remaining, starts):
+    import bridge as bridge_module
+    from wx_voice import VoiceGateDeferred
+
+    class Sender:
+        media_idle_sec = 30
+        last = {}
+        pace = AsyncMock()
+        run_worker = AsyncMock(return_value=True)
+        record_send_result = Mock()
+
+        def worker_busy(self):
+            return False
+
+    monkeypatch.setattr(bridge_module, "Sender", Sender)
+    monkeypatch.setattr(bridge_module, "monotonic", lambda: 100)
+    monkeypatch.setattr(bridge_module, "load_voice_pcm", lambda *_, **__: (b"pcm", 18.0))
+    bridge = bridge_tests.DeliveryV11Tests().bridge_for()
+    bridge.sender = Sender()
+    monkeypatch.setattr(bridge, "group_title", lambda _: "test window")
+    if starts:
+        await bridge.deliver_voice(GROUP, b"wav", 100 + remaining, lambda: True)
+        bridge.sender.run_worker.assert_awaited_once()
+        assert bridge.sender.run_worker.await_args.args[-1] == 112
+        assert bridge.sender.run_worker.await_args.kwargs["timeout"] == 36
+    else:
+        with pytest.raises(VoiceGateDeferred, match="voice_window_expiring"):
+            await bridge.deliver_voice(GROUP, b"wav", 100 + remaining, lambda: True)
+        bridge.sender.run_worker.assert_not_awaited()
+
+
+def voice_frames():
+    before = Image.new("RGB", (595, 551), (30, 30, 31))
+    draw = ImageDraw.Draw(before)
+    draw.rounded_rectangle((128, 382, 522, 418), radius=8, fill=(53, 210, 141))
+    draw.rounded_rectangle((135, 431, 522, 468), radius=8, fill=(53, 210, 141))
+    recording = before.copy()
+    ImageDraw.Draw(recording).rounded_rectangle((163, 472, 480, 523), radius=24, fill=(7, 193, 96))
+    return before, recording
+
+
+def test_voice_capsule_requires_new_green_pixels_after_keydown():
+    before, recording = voice_frames()
+
+    assert wx_desktop._recording_capsule(before, before.copy(), 96) is None
+    assert wx_desktop._recording_capsule(before, recording, 96) is not None
+
+
+def test_voice_capsule_rejects_history_bubble_scrolled_up_26px():
+    before, _ = voice_frames()
+    after = before.copy()
+    ImageDraw.Draw(before).rectangle((245, 459, 465, 508), fill=(149, 236, 105))
+    ImageDraw.Draw(after).rectangle((245, 433, 465, 482), fill=(149, 236, 105))
+
+    assert wx_desktop._recording_capsule(before, after, 96) is None
+
+
+def test_cancel_requires_restoration_of_recording_area():
+    before, recording = voice_frames()
+    changed = before.copy()
+    ImageDraw.Draw(changed).rectangle((160, 465, 465, 530), fill=(195, 195, 195))
+
+    assert not wx_desktop._voice_frame_restored(before, recording, 96)
+    assert not wx_desktop._voice_frame_restored(before, changed, 96)
+    assert wx_desktop._voice_frame_restored(before, before.copy(), 96)
+
+
+def test_voice_capture_discards_a_transient_blank_printwindow_frame(monkeypatch):
+    before, _ = voice_frames()
+    blank = Image.new("RGB", before.size)
+    captured = iter([blank, before])
+    monkeypatch.setattr(wx_desktop, "_capture_voice_frame", lambda _: next(captured))
+
+    assert wx_desktop._voice_frame(42) is before
+
+
+def test_voice_input_stamp_never_uses_sendinput_tick(monkeypatch):
+    monkeypatch.setattr(wx_desktop, "_INPUT_MONITOR", None)
+    delegate = Mock(return_value=(123, True))
+    monkeypatch.setattr(wx_desktop, "_raw_input_tick", delegate)
+    assert wx_desktop.human_input_stamp(monitored=True) is None
+    delegate.assert_not_called()
+    assert wx_desktop.human_input_stamp() == 123
+
+
+def test_tagged_raw_keyboard_packet_cannot_hide_a_real_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(wx_desktop, "DATA", tmp_path)
+    monitor = wx_desktop._InputMonitor()
+    human = Mock()
+    monkeypatch.setattr(monitor, "_mark_human", human)
+    monkeypatch.setattr(wx_desktop, "observe_foreground", Mock())
+
+    def packet(mark):
+        key = wx_desktop.RAWKEYBOARD(VKey=0xA5, ExtraInformation=mark)
+        size = wx_desktop.c.sizeof(wx_desktop.RAWINPUTHEADER) + wx_desktop.c.sizeof(key)
+        return bytes(wx_desktop.RAWINPUTHEADER(dwType=1, dwSize=size, hDevice=1)) + bytes(key)
+
+    monitor._raw_packet(packet(wx_desktop._SEND_INPUT_MARK), sniffing=False)
+    human.assert_not_called()
+    monitor._raw_packet(packet(0), sniffing=False)
+    human.assert_called_once()
+
+    def send_input(count, events, _):
+        assert events[0].data.keyboard.extra == wx_desktop._SEND_INPUT_MARK
+        return count
+
+    monkeypatch.setattr(wx_desktop.user32, "SendInput", send_input)
+    assert wx_desktop._send_keys([(0xA5, 1), (0xA5, 3)], [])
+
+
+@pytest.mark.parametrize("scenario", ["complete", "interrupted", "unobserved", "capture_lost", "no_frame", "expired", "late_gate", "before_focus"])
+def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch, scenario):
+    from types import SimpleNamespace
+    from wx_voice import VoiceDevice, VoiceGateDeferred
+
+    clock, held, stamp = 100.0, [], [1]
+    capturing = [scenario != "unobserved"]
+    desktop = SimpleNamespace(GetForegroundWindow=lambda: 10, GetWindow=lambda *_: 0,
+                              GetDpiForWindow=lambda _: 96, GetAsyncKeyState=lambda _: 0,
+                              PostMessageW=Mock(return_value=True))
+    monkeypatch.setattr(wx_desktop, "user32", desktop)
+    for name, value in {
+        "_keyboard_idle": True, "window_matches": True, "_activate_window": True,
+        "_desktop_locked": False, "_notification_blocked": False, "_foreground_blocked": None,
+        "_display_required": False, "_gamepad_packets": {}, "_wait_for_voice_row": True,
+    }.items():
+        monkeypatch.setattr(wx_desktop, name, Mock(return_value=value))
+    edit = SimpleNamespace(IsEnabled=True, IsOffscreen=False, HasKeyboardFocus=True, SetFocus=lambda: True,
+                           GetValuePattern=lambda: SimpleNamespace(IsReadOnly=False, Value=""))
+    before, _ = voice_frames()
+    monkeypatch.setattr(wx_desktop, "controls", lambda _: ([edit], []))
+    monkeypatch.setattr(wx_desktop, "human_input_stamp", lambda **_: stamp[0])
+    frame = Mock(side_effect=OSError("capture timed out")) if scenario == "no_frame" else Mock(return_value=before)
+    monkeypatch.setattr(wx_desktop, "_voice_frame", frame)
+    monkeypatch.setattr(wx_desktop, "_voice_capture_manager", lambda _: object(), raising=False)
+    monkeypatch.setattr(wx_desktop, "_voice_capture_active", lambda *_: bool(held) and capturing[0], raising=False)
+    monkeypatch.setattr(wx_desktop, "monotonic", lambda: clock)
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def keys(events, pressed):
+        if events[0][1] & 2:
+            expected_hold = {"complete": 118.45, "no_frame": 118.45, "interrupted": 101,
+                             "unobserved": 101.2, "capture_lost": 101, "late_gate": 101}
+            assert clock >= expected_hold[scenario]
+            pressed.clear()
+        else:
+            pressed.append(events[0][0])
+        held[:] = pressed
+        return True
+
+    pcm = b"\x00\x01\x00\x01" * (48000 * 18)
+
+    def play(_, payload, active):
+        assert held and payload is pcm and active()
+        sleep(1)
+        if scenario == "late_gate":
+            raise VoiceGateDeferred("input_active")
+        if scenario == "interrupted":
+            stamp[0] += 1
+            assert not active()
+            return False
+        if scenario == "capture_lost":
+            capturing[0] = False
+            assert not active()
+            return False
+        sleep(17)
+        return active()
+
+    monkeypatch.setattr(wx_desktop, "sleep", sleep)
+    monkeypatch.setattr(wx_desktop, "_send_keys", keys)
+    monkeypatch.setattr(wx_desktop, "play_voice_pcm", Mock(side_effect=play))
+    args = (None, GROUP, "example", 10, object(), True, 11, "test window",
+            VoiceDevice(1, "render endpoint", capture_endpoint="capture endpoint"), pcm, None, 30, lambda: True)
+    if scenario == "before_focus":
+        edit.SetFocus = Mock(return_value=True)
+
+        def takeover(_):
+            stamp[0] += 1
+            return [edit], []
+
+        monkeypatch.setattr(wx_desktop, "controls", takeover)
+        with pytest.raises(VoiceGateDeferred, match="input_active"):
+            wx_desktop._record_voice(*args)
+        edit.SetFocus.assert_not_called()
+    elif scenario in {"complete", "no_frame"}:
+        assert wx_desktop._record_voice(*args) is True
+        desktop.PostMessageW.assert_not_called()
+        assert wx_desktop._wait_for_voice_row.call_args.args[-1] == 12600
+    elif scenario == "expired":
+        with pytest.raises(VoiceGateDeferred, match="voice_window_expiring") as caught:
+            wx_desktop._record_voice(*args, latest_start=100.02)
+        assert caught.value.allow_text_fallback
+        desktop.PostMessageW.assert_not_called()
+        wx_desktop._wait_for_voice_row.assert_not_called()
+    else:
+        with pytest.raises(VoiceGateDeferred, match="voice_cancel_unconfirmed") as caught:
+            wx_desktop._record_voice(*args)
+        assert not caught.value.allow_text_fallback
+        desktop.PostMessageW.assert_called()
+        if scenario != "capture_lost":
+            wx_desktop._wait_for_voice_row.assert_not_called()
+    assert wx_desktop.play_voice_pcm.call_count == (0 if scenario in {"unobserved", "expired", "before_focus"} else 1)
+    assert not held
+
+
+@pytest.mark.parametrize("confirmation, cancel_post, intervention, reason", [
+    (False, True, None, "voice_interrupted"),
+    (True, True, None, "voice_cancel_unconfirmed"),
+    (None, True, None, "voice_cancel_unconfirmed"),
+    (False, False, None, "voice_cancel_unconfirmed"),
+    (False, True, "stamp", "input_active"),
+    (False, True, "foreground", "input_active"),
+    (False, True, "key", "input_active"),
+    (False, True, "changing_baseline", "voice_interrupted"),
+    (False, True, "capsule_stays", "voice_cancel_unconfirmed"),
+    (False, True, "capsule_returns", "voice_cancel_unconfirmed"),
 ])
 def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
-        monkeypatch, confirmation, cancel_post, intervention, reason, first_capsule):
+        monkeypatch, confirmation, cancel_post, intervention, reason):
     from types import SimpleNamespace
     from wx_voice import VoiceGateDeferred
 
     calls = []
+    permit = [True]
     desktop = SimpleNamespace(GetForegroundWindow=Mock(return_value=10), GetWindow=lambda *_: 0,
+                              GetDpiForWindow=lambda _: 96,
                               GetAsyncKeyState=Mock(return_value=0), PostMessageW=Mock(return_value=cancel_post))
     monkeypatch.setattr(wx_desktop, "user32", desktop)
     for key, value in {
         "human_input_stamp": 1, "_keyboard_idle": True, "window_matches": True,
         "_activate_window": True, "_desktop_locked": False, "_notification_blocked": False,
         "_foreground_blocked": None, "_display_required": False, "_gamepad_packets": {},
-        "_wait_for_voice_row": confirmation, "play_voice_pcm": False, "_post_click": None, "sleep": None,
+        "_wait_for_voice_row": confirmation, "_post_click": None, "sleep": None,
     }.items():
         monkeypatch.setattr(wx_desktop, key, Mock(return_value=value))
     edit = SimpleNamespace(IsEnabled=True, IsOffscreen=False, HasKeyboardFocus=True, SetFocus=lambda: True,
                            GetValuePattern=lambda: SimpleNamespace(IsReadOnly=False, Value=""))
     monkeypatch.setattr(wx_desktop, "controls", lambda _: ([edit], []))
-    clear_frames = [(50, 70)] * 4 if intervention == "capsule_stays" else [None, None]
-    frames = iter([first_capsule, (50, 70), *clear_frames])
+    before, recording = voice_frames()
+    rest = [recording] * 4 if intervention == "capsule_stays" else [before, before]
+    if intervention == "capsule_returns":
+        rest += [recording] * 4
+    else:
+        rest += [before, before]
+    frames = iter([before, recording if intervention == "changing_baseline" else before, recording, *rest])
 
     def capture(_):
         if intervention == "stamp":
@@ -174,7 +393,7 @@ def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
             desktop.GetAsyncKeyState.return_value = 0x8000
         return next(frames)
 
-    monkeypatch.setattr(wx_desktop, "_recording_capsule", capture)
+    monkeypatch.setattr(wx_desktop, "_voice_frame", capture)
 
     def keys(events, pressed):
         calls.extend(events)
@@ -185,17 +404,24 @@ def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
         return True
 
     monkeypatch.setattr(wx_desktop, "_send_keys", keys)
+
+    def interrupted_play(_device, _pcm, allowed):
+        permit[0] = False
+        assert not allowed()
+        return False
+
+    monkeypatch.setattr(wx_desktop, "play_voice_pcm", interrupted_play)
     with pytest.raises(VoiceGateDeferred, match=reason) as caught:
         wx_desktop._record_voice(None, GROUP, "example", 10, object(), True, 11, "test window",
-                                 None, b"", None, 30, lambda: True)
-    assert caught.value.allow_text_fallback is (reason != "voice_cancel_unconfirmed")
-    if intervention in {"stamp", "foreground", "key"} or first_capsule is not None:
+                                 None, b"", None, 30, lambda: permit[0])
+    assert caught.value.allow_text_fallback is (not calls)
+    if intervention in {"stamp", "foreground", "key", "changing_baseline"}:
         assert not calls
         desktop.PostMessageW.assert_not_called()
         wx_desktop._wait_for_voice_row.assert_not_called()
     else:
         assert calls == [(0xA5, 1), (0xA5, 3)]
-        if not cancel_post or intervention == "capsule_stays":
+        if not cancel_post or intervention in {"capsule_stays", "capsule_returns"}:
             wx_desktop._wait_for_voice_row.assert_not_called()
 
 
@@ -234,7 +460,7 @@ def test_voice_capture_releases_acquired_gdi_resources(monkeypatch, failure, com
         methods[failure].side_effect = OSError("fixture GDI failure")
 
     with pytest.raises(OSError):
-        wx_desktop._capture_capsule(42)
+        wx_desktop._capture_voice_frame(42)
     gui.ReleaseDC.assert_called_once_with(42, 10)
     assert capture.DeleteDC.call_count == compatible_releases
     assert gui.DeleteObject.call_count == bitmap_releases
@@ -299,7 +525,11 @@ def test_winmm_retries_and_keeps_unreturned_buffers_alive(monkeypatch, caplog, o
     if outcome == "unreturned":
         _, [(buffer, header)] = wx_voice._wave_residuals[0]
         assert header.data == wx_voice.c.addressof(buffer)
+        assert header.size == device.rate * device.channels * 2 // 10
         assert "waveOutUnprepareHeader" in caplog.text
+        with pytest.raises(OSError, match="cleanup pending"):
+            wx_voice.play_voice_pcm(device, b"\x01\x00", lambda: True)
+        winmm.waveOutOpen.assert_called_once()
     if outcome == "close_failed":
         assert not wx_voice._wave_residuals[0][1]
         assert "waveOutClose" in caplog.text
@@ -309,6 +539,21 @@ def test_winmm_retries_and_keeps_unreturned_buffers_alive(monkeypatch, caplog, o
         winmm.waveOutUnprepareHeader.return_value = 0
         assert wx_voice.play_voice_pcm(device, b"", lambda: True) is True
         assert not wx_voice._wave_residuals
+
+
+def test_winmm_removes_invalidated_output_handle(monkeypatch):
+    import wx_voice
+
+    winmm = Mock()
+    winmm.waveOutReset.return_value = 5  # MMSYSERR_INVALHANDLE
+    winmm.waveOutClose.return_value = 5
+    winmm.waveOutUnprepareHeader.return_value = 5
+    monkeypatch.setattr(wx_voice.c.windll, "winmm", winmm)
+    block = wx_voice.c.create_string_buffer(b"\x00\x00")
+    header = wx_voice._WaveHeader(wx_voice.c.addressof(block), 2)
+    monkeypatch.setattr(wx_voice, "_wave_residuals", [(wx_voice.c.c_void_p(99), [(block, header)])])
+    assert wx_voice.play_voice_pcm(wx_voice.VoiceDevice(1, "example-device"), b"", lambda: True) is True
+    assert not wx_voice._wave_residuals
 
 
 @pytest.mark.asyncio
@@ -381,15 +626,18 @@ def test_voice_cancel_database_cannot_clear_unknown_sender_in_second_shard(monke
         None if path.name.endswith("-wal") else (2, 2, 1, 1) if path.name == "message_1.db" else stamp))
     with closing(sqlite3.connect(":memory:")) as db:
         table = "Msg_" + hashlib.md5(GROUP.encode()).hexdigest()
-        db.executescript(f"""CREATE TABLE {table} (local_id, local_type, real_sender_id);
+        db.executescript(f"""CREATE TABLE {table} (local_id, local_type, real_sender_id, message_content, compress_content);
             CREATE TABLE Name2Id (user_name);
-            INSERT INTO {table} VALUES(1, 34, 9);""")
+            INSERT INTO {table} VALUES(1, 34, 9, '<msg><voicemsg voicelength="1100"/></msg>', NULL);""")
         monkeypatch.setattr(wx_desktop, "snapshot", lambda *_: nullcontext(db))
         checked = {}
         assert wx_desktop._voice_db_state(reader, GROUP, "fixture-self", baseline, checked) is None
         assert shards[1] not in checked
         db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(9, 'fixture-self')")
         assert wx_desktop._voice_db_state(reader, GROUP, "fixture-self", baseline, checked) is True
+        assert wx_desktop._voice_db_state(reader, GROUP, "fixture-self", baseline, checked, 4240) is None
+        db.execute(f"UPDATE {table} SET message_content=?", ('<msg><voicemsg voicelength="4600"/></msg>',))
+        assert wx_desktop._voice_db_state(reader, GROUP, "fixture-self", baseline, checked, 4240) is True
 
 
 def test_selfcheck_reuses_shard_results_and_refreshes_virtual_mic(monkeypatch):
@@ -450,27 +698,306 @@ def test_voice_input_ignores_untrusted_sidecars(tmp_path, monkeypatch, invalid):
 
 
 @pytest.mark.asyncio
-async def test_group_voice_status_resolves_sqlite_id_before_probing_desktop(monkeypatch):
+@pytest.mark.parametrize("chat", [GROUP, OWNER])
+@pytest.mark.parametrize(("windows", "expected"), [([(7, True)], "idle"), ([(7, False)], "window_missing"),
+                                                  ([(8, True)], "window_missing"),
+                                                  ([(7, True), (7, True)], "window_missing"),
+                                                  ([], "window_missing")])
+async def test_voice_preflight_uses_native_window_probe(monkeypatch, tmp_path, chat, windows, expected):
     from types import SimpleNamespace
 
     import bridge as bridge_module
+    import wx_sender
     from aiohttp import WSMsgType
     from wx_sender import Sender
 
     bridge = bridge_tests.DeliveryV11Tests().bridge_for()
-    bridge.reader.names[GROUP] = "Fixture group"
-    bridge.sender = Mock(spec=Sender, pending=None, media_idle_sec=30, root=None)
+    title = "Fixture chat"
+    bridge.reader.names[chat] = title
+    message_dir = tmp_path / "message"
+    message_dir.mkdir()
+    (message_dir / "message_0.db").touch()
+    bridge.sender = Mock(spec=Sender, pending=None, media_idle_sec=30, root=tmp_path)
     bridge.respond = AsyncMock()
-    monkeypatch.setattr(bridge_module, "account_pids", lambda _: (None, []))
-    monkeypatch.setattr(wx_desktop, "status_voice", lambda *_: (True, "idle"))
-    probe = Mock(return_value=object())
-    monkeypatch.setattr(wx_desktop, "_target", probe)
+    monkeypatch.setattr(bridge_module, "account_pids", lambda _: ({7}, {7, 8}))
+    voice_gate = Mock(return_value=(True, "idle"))
+    monkeypatch.setattr(wx_desktop, "status_voice", voice_gate)
+
+    monkeypatch.setattr(wx_desktop, "_target", Mock(side_effect=AssertionError("unexpected UIA call")))
+    probe = Mock(return_value=[(hwnd, pid, title, visible)
+                               for hwnd, (pid, visible) in enumerate(windows, start=99)])
+    monkeypatch.setattr(wx_sender, "_native_chat_windows", probe)
 
     async def frames():
+        kind, numeric_id = peer_key(bridge, chat)
+        param = "group_id" if kind == "group" else "user_id"
         yield SimpleNamespace(type=WSMsgType.TEXT, json=lambda: {
-            "action": "get_status", "params": {"group_id": peer_key(bridge, GROUP)[1]}, "echo": "fixture",
+            "action": "get_status", "params": {param: numeric_id}, "echo": "fixture",
         })
 
     await bridge.receive(frames(), None)
-    assert bridge.respond.await_args.args[3]["wx_voice_ready"] is True
-    assert probe.call_args.args[1] == GROUP
+    assert bridge.respond.await_args.args[3] == {
+        "online": True, "good": True, "wx_voice_ready": expected == "idle", "wx_voice_gate_reason": expected,
+    }
+    wx_desktop._target.assert_not_called()
+    probe.assert_called_once_with({7, 8}, {title}, chat_class=True)
+    if expected == "idle":
+        voice_gate.assert_called_once_with(30, {7}, bridge.c)
+    else:
+        voice_gate.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["waveOutReset", "waveOutUnprepareHeader", "waveOutClose", None])
+def test_winmm_ring_cleanup_after_driver_exception(monkeypatch, failure):
+    import wx_voice as voice
+
+    driver = Mock()
+    for name in ("Open", "PrepareHeader", "UnprepareHeader", "Reset", "Close"):
+        getattr(driver, "waveOut" + name).return_value = 0
+    monkeypatch.setattr(voice.c.windll, "winmm", driver)
+    monkeypatch.setattr(voice, "_wave_endpoint", lambda *_: "test-device")
+    monkeypatch.setattr(voice, "_wave_residuals", [])
+    blocks = []
+    device = voice.VoiceDevice(1, "test-device", 100, 1)
+    pcm = bytes(range(113)) + b"\x00"
+
+    def write(_, pointer, size):
+        h = pointer._obj
+        blocks.append(voice.c.string_at(h.data, h.size))
+        assert driver.waveOutPrepareHeader.call_count - driver.waveOutUnprepareHeader.call_count <= 3
+        h.flags = 1
+        return 0
+
+    driver.waveOutWrite.side_effect = write
+    if failure:
+        # Fail in final cleanup, after older buffers have already been returned.
+        driver.waveOutReset.side_effect = lambda _: setattr(getattr(driver, failure), "side_effect", OSError()) or 0
+        if failure == "waveOutReset":
+            driver.waveOutReset.side_effect = OSError()
+        with pytest.raises(OSError):
+            voice.play_voice_pcm(device, pcm, lambda: True)
+        _, pending = voice._wave_residuals[0]
+        assert len(pending) == (0 if failure == "waveOutClose" else 3)
+        assert all(header.data == voice.c.addressof(block) for block, header in pending)
+        driver.waveOutReset.side_effect = getattr(driver, failure).side_effect = None
+        assert voice.play_voice_pcm(device, b"", lambda: True)
+    else:
+        assert voice.play_voice_pcm(device, pcm, lambda: True)
+    assert b"".join(blocks) == bytes(20) + pcm + bytes(20)
+    assert not voice._wave_residuals
+
+
+def test_voice_source_checks_decoded_byte_limit(monkeypatch):
+    import wx_voice as voice
+
+    monkeypatch.setattr(voice, "MAX_VOICE_BYTES", 1)
+    assert voice.voice_source("base64://YQ==") == b"a"
+    with pytest.raises(voice.VoiceGateDeferred, match="voice_too_long"):
+        voice.voice_source("base64://YWJj")
+
+
+def test_capture_thread_start_failure_does_not_block_later_capture(monkeypatch):
+    from threading import Lock
+    lock = Lock()
+    monkeypatch.setattr(wx_desktop, "_VOICE_CAPTURE_LOCK", lock)
+    monkeypatch.setattr(wx_desktop, "Thread", Mock(side_effect=OSError()))
+    with pytest.raises(OSError):
+        wx_desktop._voice_frame(123)
+    assert not lock.locked()
+
+
+def test_core_audio_released_before_uninitializing_on_failure(monkeypatch):
+    events = []
+
+    class Device:
+        @staticmethod
+        def Activate(*args):
+            raise OSError()
+
+        def __del__(self):
+            events.append("device")
+
+    class Enumerator:
+        @staticmethod
+        def GetDefaultAudioEndpoint(*args):
+            return Device()
+
+        def __del__(self):
+            events.append("enumerator")
+
+    monkeypatch.setattr(wx_desktop, "CoCreateInstance", lambda *a, **k: Enumerator())
+    monkeypatch.setattr(wx_desktop, "CoInitializeEx", lambda: events.append("init"))
+    monkeypatch.setattr(wx_desktop, "CoUninitialize", lambda: events.append("uninit"))
+    with pytest.raises(OSError):
+        wx_desktop._audio_peak()
+    assert sorted(events[1:-1]) == ["device", "enumerator"]
+    assert events[-1] == "uninit"
+
+
+@pytest.mark.parametrize("windows", [[(7, True), (7, False)], [(8, True)]])
+def test_voice_dashboard_rejects_ambiguous_or_non_owner_window(tmp_path, monkeypatch, windows):
+    import bridge as mod
+    import wx_sender
+    from dashboard import DashboardState
+
+    bridge = bridge_tests.DeliveryV11Tests().bridge_for()
+    bridge.dashboard = DashboardState()
+    bridge.dashboard.watch_until = float("inf")
+    bridge.sender = wx_sender.Sender(tmp_path, 0)
+    (tmp_path / "message").mkdir()
+    (tmp_path / "message/message_0.db").touch()
+    monkeypatch.setattr(mod, "account_pids", lambda _: ({7}, {7, 8}))
+    monkeypatch.setattr(wx_sender, "_native_chat_windows",
+                        lambda *a, **kw: [(i, pid, "peer", visible) for i, (pid, visible) in enumerate(windows)])
+    monkeypatch.setattr(mod, "virtual_mic_status", lambda *_: (True, "idle"))
+    monkeypatch.setattr(wx_desktop, "_desktop_locked", lambda: False)
+    monkeypatch.setattr(wx_desktop, "status_input", lambda *a, **kw: {"can_send_media": True,
+                                                                    "media_gate_reason": "idle"})
+    health, _ = bridge.status_probe({"peer"}, 30)
+    assert not health["can_send_voice"]
+    assert health["wx_voice_gate_reason"] == "window_missing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["status", "media", "prepare"])
+async def test_slow_probe_cannot_pile_up_after_timeout(monkeypatch, tmp_path, operation):
+    import asyncio
+    from threading import Event
+    from types import SimpleNamespace
+    from aiohttp import WSMsgType
+
+    bridge = bridge_tests.DeliveryV11Tests().bridge_for()
+    bridge.respond = AsyncMock()
+    started, release = Event(), Event()
+
+    def block(*_):
+        started.set()
+        release.wait(3)
+
+    async def frames():
+        for _ in range(3):
+            yield SimpleNamespace(type=WSMsgType.TEXT, json=lambda: {"action": "get_status"})
+
+    probe = Mock(side_effect=block)
+    try:
+        with bridge_tests.timeout_after(started, budget=0.65 if operation == "status" else None):
+            if operation == "prepare":
+                from wx_sender import Sender
+                monkeypatch.setattr("wx_media.materialize_images", probe)
+                bridge.sender = Sender(tmp_path, 0)
+                bridge.reader.names[GROUP] = "Fixture"
+                for _ in range(3):
+                    with pytest.raises(TimeoutError):
+                        await bridge.deliver_images(GROUP, "fixture", time.monotonic() + 3, lambda: True)
+            elif operation == "media":
+                monkeypatch.setattr(wx_desktop, "check_send_idle", probe)
+                image = [{"type": "image", "data": {"file": "base64://AAAA"}}]
+                for _ in range(3):
+                    assert await bridge._delivery_plan(GROUP, "group", image) == ([], "idle_probe_timeout")
+            else:
+                monkeypatch.setattr(bridge, "voice_status", probe)
+                await bridge.receive(frames(), None)
+                assert [c.args[3]["wx_voice_gate_reason"] for c in bridge.respond.await_args_list] == [
+                    "idle_probe_timeout"] * 3
+        probe.assert_called_once()
+    finally:
+        release.set()
+        await asyncio.gather(*bridge._probes.values())
+    assert not bridge._probes
+
+
+def test_replaced_sidecar_survives_long_voice_attempt(tmp_path, monkeypatch):
+    import bridge as mod
+    monkeypatch.setattr(mod, "VOICE_TEMP", tmp_path)
+    wav = tmp_path / "deepseek-example1.wav"
+    wav.write_bytes(b"RIFF" + bytes(4) + b"WAVE" + bytes(64))
+    sidecar = wav.with_suffix(".wav.txt")
+    sidecar.write_bytes(b"first")
+    with mod.voice_input(str(wav)) as (_, fallback):
+        assert fallback == "first"
+        fresh = tmp_path / "next"
+        fresh.write_bytes(b"second")
+        fresh.replace(sidecar)
+    assert sidecar.read_bytes() == b"second"
+
+
+@pytest.mark.asyncio
+async def test_unknown_text_outcome_never_sends_deferred_image_notice(monkeypatch):
+    bridge = bridge_tests.DeliveryV11Tests().bridge_for(sent=False)
+    bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
+    monkeypatch.setattr(wx_desktop, "check_send_idle", lambda *_: (False, "screen_locked"))
+    request = send_request(bridge, GROUP, [
+        {"type": "text", "data": {"text": "one"}},
+        {"type": "image", "data": {"file": "base64://AAAA", "dsh_requested_image": True}},
+    ])
+    reply = await bridge.send_action(request)
+    assert reply["retcode"] == 1500
+    bridge.sender.send.assert_awaited_once()
+    assert not bridge.image_notices
+
+
+def test_audio_meter_failure_is_not_mistaken_for_no_endpoint(monkeypatch):
+    error = wx_desktop.COMError(-2147023728, "not found", None)
+    meter = Mock()
+    meter.GetPeakValue.side_effect = error
+    enum = Mock()
+    enum.GetDefaultAudioEndpoint.return_value.Activate.return_value.QueryInterface.return_value = meter
+    monkeypatch.setattr(wx_desktop, "CoCreateInstance", lambda *a, **kw: enum)
+    with pytest.raises(wx_desktop.COMError):
+        wx_desktop._read_audio_peak()
+    enum.GetDefaultAudioEndpoint.side_effect = error
+    assert wx_desktop._read_audio_peak() == 0
+
+
+@pytest.mark.parametrize("trigger", ["left", "right"])
+def test_held_gamepad_trigger_is_unsigned(monkeypatch, trigger):
+    def read(index, state):
+        if index:
+            return 1167
+        setattr(state._obj.pad, trigger, 255)
+        return 0
+
+    monkeypatch.setattr(wx_desktop, "xinput", Mock(XInputGetState=read))
+    assert wx_desktop._gamepad_packets() is None
+
+
+def test_misaligned_endpoint_length_is_rejected_before_copy():
+    import wx_voice
+
+    def query(_, code, result, size):
+        assert code == 0x0812
+        result._obj.value = 3
+        return 0
+
+    assert wx_voice._wave_endpoint(Mock(waveOutMessage=query), "Out", 3) == ""
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_voice_requires_target_binding_and_observes_account_family(monkeypatch, tmp_path, bound):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from wx_voice import VoiceGateDeferred
+    import wx_desktop as d
+
+    reader = SimpleNamespace(root=tmp_path)
+    window = SimpleNamespace(ProcessId=7, Name="Fixture")
+    monkeypatch.setattr(d.auto, "UIAutomationInitializerInThread", nullcontext)
+    monkeypatch.setattr(d, "dpi_context", lambda *_: nullcontext())
+    monkeypatch.setattr(d, "_desktop_locked", lambda: False)
+    monkeypatch.setattr(d, "check_send_idle", lambda *_: (True, "idle"))
+    monkeypatch.setattr(d, "account_pids", lambda _: ({7}, {7: 8, 8: 0}))
+    monkeypatch.setattr(d, "find_group_window", lambda *_, **kw: (1, window, True))
+    monkeypatch.setattr(d, "_voice_db_state", Mock(return_value={}))
+    monkeypatch.setattr(d, "_record_voice", Mock(return_value=True))
+    policy = Mock(side_effect=lambda pids, _: ((object(), "idle") if bound or 8 in pids
+                                               else (None, "virtual_mic_unbound")))
+    monkeypatch.setattr(d, "voice_device", policy)
+    args = (reader, GROUP, "Fixture", "self", b"pcm", {}, 30, 100, lambda: True)
+    if bound:
+        assert d.send_voice(*args)
+        assert d._record_voice.call_args.kwargs["pids"] == {7, 8}
+    else:
+        with pytest.raises(VoiceGateDeferred, match="virtual_mic_unbound"):
+            d.send_voice(*args)
+        d._record_voice.assert_not_called()
+    policy.assert_called_once_with({7}, {})

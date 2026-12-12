@@ -10,24 +10,19 @@ import os
 from pathlib import Path
 import sqlite3
 import struct
-import subprocess
-import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import runtime
 
 
 from runtime import ROOT, TMP
 from aiohttp import web
 from bridge import Bridge
 from id_map import FIRST_ID, IdMap
-from wx_reader import CONTACT, MessageRow, Reader, fingerprint, read_keys, snapshot
+from wx_reader import CONTACT, MessageRow, Reader
 from wx_sender import Sender, send_uia
 import zstandard
 
@@ -397,6 +392,19 @@ class DatabaseTests(unittest.TestCase):
             generated = json.loads((root / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(list(generated["owner_wxids"]), [OWNER])
 
+def timeout_after(started, *, budget=None):
+    """Expire the actual shield only after the worker reaches its test checkpoint."""
+    wait = asyncio.wait_for
+
+    async def expire(job, timeout):
+        if budget is not None:
+            assert timeout < budget
+        assert await asyncio.to_thread(started.wait, 2)
+        return await wait(job, 0)
+
+    return patch("asyncio.wait_for", new=expire)
+
+
 class WebSocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_disconnected_poll_and_partial_batch_failure_retry(self):
         rows = [MessageRow(f"source-{i}", GROUP, USER, int(time.time()), str(i)) for i in range(3)]
@@ -425,9 +433,17 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
                 ids.db.executemany("INSERT INTO seen(source_key) VALUES (?)",
                                    [(f"old-{i}",) for i in range(2000)])
             bridge = Bridge(CONFIG, ids, reader, Mock())
+            polled = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def poll():
+                loop.call_soon_threadsafe(polled.set)
+                return rows, commit
+
+            reader.poll.side_effect = poll
             task = asyncio.create_task(bridge.poll())
             try:
-                await asyncio.sleep(0.03)
+                await asyncio.wait_for(polled.wait(), 2)
                 reader.poll.assert_called()
                 commit.assert_not_called()
                 bridge.ws = first
@@ -453,6 +469,10 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    @patch("wx_desktop.start_input_monitor", new=lambda: None)
+    @patch("wx_desktop.stop_input_monitor", new=lambda: None)
+    @patch("bridge.account_pids", new=lambda _: (set(), {}))
+    @patch("wx_desktop.status_voice", new=lambda *_: (False, "virtual_mic_unavailable"))
     async def test_websocket_handshake_queries_events_and_group_replies(self):
         class MockReader(Reader):
             names = {BOT: "示例助手", USER: "成员", GROUP: "Fixture Group"}
@@ -593,7 +613,8 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         try:
-            self.assertTrue(await sender.run_worker(worker, time.monotonic() + 2, timeout=0.05))
+            with timeout_after(submitted):
+                self.assertTrue(await sender.run_worker(worker, time.monotonic() + 3, timeout=2))
             self.assertTrue(submitted.is_set())
             self.assertTrue(sender.worker_busy())
         finally:
@@ -601,25 +622,27 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
             await sender.pending
 
     async def test_sender_failure_and_timeout_do_not_retry(self):
-        calls, released = [], threading.Event()
+        calls, started, released = [], threading.Event(), threading.Event()
         def worker(_, group, title, text, active):
             calls.append(text)
             if text == "failure":
                 raise OSError
             if text == "timeout":
-                released.wait(1)
+                started.set()
+                released.wait(3)
                 self.assertFalse(active())
             return True
         sender = Sender(TMP, 0, worker)
         until = time.monotonic() + 5
         sender.timeout = 1
         self.assertFalse(await sender.send(GROUP, "Fixture Group", "failure", until))
-        sender.timeout = 0.03
-        self.assertFalse(await sender.send(GROUP, "Fixture Group", "timeout", until))
-        self.assertFalse(await sender.send(GROUP, "Fixture Group", "still working", until))
-        released.set()
-        await sender.pending
-        sender.timeout = 1
+        try:
+            with timeout_after(started):
+                self.assertFalse(await sender.send(GROUP, "Fixture Group", "timeout", until))
+            self.assertFalse(await sender.send(GROUP, "Fixture Group", "still working", until))
+        finally:
+            released.set()
+            await sender.pending
         self.assertTrue(await sender.send(GROUP, "Fixture Group", "ok", until))
         self.assertEqual(calls, ["failure", "timeout", "ok"])
 
@@ -704,6 +727,8 @@ class UiaTests(unittest.TestCase):
         self.assertEqual(trace.count((0x0101, 13)), 1)
         self.assertFalse(any(msg in (0x0200, 0x0201, 0x0202) for msg, _ in trace))
 
+    @patch("wx_desktop.human_input_stamp", new=lambda **_: 1)
+    @patch("wx_sender._idle_for_post", new=lambda _: True)
     def test_target_account_has_priority_and_draft_is_never_overwritten(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
@@ -1447,6 +1472,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 quota.assert_not_called()
                 self.assertEqual(len(bridge.sends), 1)
 
+    @patch("wx_desktop.human_input_stamp", new=lambda **_: 1)
     @patch("wx_desktop._notification_blocked", return_value=None)
     async def test_dropfiles_paste_counts_only_success_and_restores_desktop(self, _notification):
         from aiohttp import WSMsgType
@@ -1595,6 +1621,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([(13, 0), (13, 2)] in actions, sent)
                 worker.assert_not_called()
 
+    @patch("wx_desktop.human_input_stamp", new=lambda **_: 1)
     @patch("wx_desktop._notification_blocked", return_value=None)
     async def test_astra_v12_blind_review_regressions(self, _notification):
         from aiohttp import WSMsgType
@@ -1739,8 +1766,6 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 return 1 if len(combo) == 4 else cnt  # First call only presses Ctrl (0x11)
 
             d_partial.GetForegroundWindow.side_effect = lambda: fg
-            getattr(d_partial, "Set" + "ForegroundWindow").side_effect = lambda h: (
-                globals() if False else None) or True
             def set_fg(h):
                 nonlocal fg
                 fg = h
@@ -1926,7 +1951,9 @@ class MediaTests(unittest.TestCase):
             self.assertIsNone(decrypt_dat(raw[:16], key, 0x91))
         v1 = framed(self.JPG, 16, b"cfcd208495d565ef", b"1")
         self.assertEqual(decrypt_dat(v1, None, 0x91), (self.JPG, "jpg"))
-        self.assertIsNone(decrypt_dat(framed(b"wxgf" + self.JPG[4:], 16, key, b"2"), key, 0x91))
+        with patch("wx_media._wxgf_png", return_value=None) as decode:
+            self.assertIsNone(decrypt_dat(framed(b"wxgf" + self.JPG[4:], 16, key, b"2"), key, 0x91))
+            decode.assert_called_once()
         self.assertIsNone(decrypt_dat(b"broken", key, 0x91))
 
     def test_new_reply_to_old_image_waits_for_local_media(self):
@@ -1981,9 +2008,10 @@ class MediaTests(unittest.TestCase):
             with patch("wx_media.DATA", root / "bridge_data"):
                 rows, _, _ = reader.messages(db, "shard")
             row, = rows
-            event = bridge.message(1, row.chat, row.sender, row.created, row.text, row.mentions,
-                                   reply_svrid=row.reply_server_id, image=row.image, quote_meta=row.quote_meta,
-                                   ref_image=row.image)
+            self.assertIsNotNone(row.image)
+            bridge.ws = Mock(closed=False, send_json=AsyncMock())
+            self.assertTrue(asyncio.run(bridge._report_rows(bridge.ws, rows)))
+            event = bridge.ws.send_json.await_args.args[0]
             reply_id = int(event["message"][0]["data"]["id"])
             original = bridge.query_events("get_msg", {"message_id": reply_id})
             self.assertEqual(original["message"][0]["type"], "image")
@@ -2020,22 +2048,20 @@ class MediaTests(unittest.TestCase):
                                                        lambda: True), expected)
                     self.assertFalse(os_api.mock_calls)
 
-    def test_real_uia_sta_audio_peak(self):
+    def test_audio_peak_sta_and_existing_mta(self):
         import wx_desktop as media
 
-        # 1) Real COM STA thread (UIAutomationInitializerInThread) + CoreAudio peak must NOT fail with 0x80010106
-        outcome = []
-
-        def worker():
-            with media.auto.UIAutomationInitializerInThread():
-                peak = media._audio_peak()
-                outcome.append(peak)
-
-        thread = threading.Thread(target=worker)
-        thread.start()
-        thread.join(5)
-        self.assertEqual(len(outcome), 1)
-        self.assertTrue(0.0 <= outcome[0] <= 1.0)
+        changed = OSError()
+        changed.winerror = -2147417850  # RPC_E_CHANGED_MODE
+        with (patch.object(media, "CoInitializeEx", side_effect=[None, changed, None]),
+              patch.object(media, "CoUninitialize") as uninit,
+              patch.object(media, "_read_audio_peak", side_effect=[0.5, 0.0, OSError()])):
+            self.assertEqual(media._audio_peak(), 0.5)
+            self.assertEqual(media._audio_peak(), 0.0)
+            self.assertEqual(uninit.call_count, 1)
+            with self.assertRaises(OSError):
+                media._audio_peak()
+            self.assertEqual(uninit.call_count, 2)
 
     def test_url_ssrf_guards(self):
         import wx_media as media
@@ -2067,6 +2093,7 @@ class InputMonitorTests(unittest.TestCase):
 
         for obj, name, options in (
             (wx_media, "DATA", {"new": Path(temp.name)}),
+            (wx_media, "_notification_blocked", {"return_value": None}),
             (wx_media, "_KEY_SUPPRESS_UNTIL", {"new": 0.0}),
             (wx_media, "monotonic", {"side_effect": lambda: self.now}),
             (wx_media, "time", {"side_effect": lambda: self.epoch}),

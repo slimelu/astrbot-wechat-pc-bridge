@@ -1,6 +1,8 @@
 """Load one voice row from a scoped media snapshot and decode with pysilk."""
 
+from contextlib import ExitStack
 from io import BytesIO
+from itertools import chain
 import base64
 import ctypes as c
 from ctypes import wintypes as w
@@ -88,6 +90,7 @@ class VoiceDevice(NamedTuple):
     rate: int = 48000
     channels: int = 2
     driver: str = ""
+    capture_endpoint: str = ""
 
 
 def voice_source(source):
@@ -97,12 +100,15 @@ def voice_source(source):
     if len(encoded) > (MAX_VOICE_BYTES + 2) // 3 * 4:
         raise VoiceGateDeferred("voice_too_long")
     try:
-        return base64.b64decode(encoded, validate=True)
+        raw = base64.b64decode(encoded, validate=True)
     except ValueError as exc:
         raise VoiceGateDeferred("voice_source_unavailable") from exc
+    if len(raw) > MAX_VOICE_BYTES:
+        raise VoiceGateDeferred("voice_too_long")
+    return raw
 
 
-def load_voice_pcm(raw, config, *, rate=24000, channels=1):
+def load_voice_pcm(raw, config=None, *, rate=24000, channels=1):
     """Read WAV directly, converting to signed 16-bit PCM for the output device."""
     try:
         with wave.open(BytesIO(raw), "rb") as wav:
@@ -155,8 +161,11 @@ def _wave_endpoint(winmm, direction, index):
     size = w.DWORD()
     if message(c.c_void_p(index), 0x0812, c.byref(size), 0) or not 2 <= size.value <= 4096:
         return ""
-    value = c.create_unicode_buffer(size.value // c.sizeof(c.c_wchar))
-    if message(c.c_void_p(index), 0x0811, value, size.value):
+    length, remainder = divmod(size.value, c.sizeof(c.c_wchar))
+    if remainder:
+        return ""
+    value = c.create_unicode_buffer(length)
+    if message(c.c_void_p(index), 0x0811, value, c.sizeof(value)):
         return ""
     return value.value.casefold()
 
@@ -205,11 +214,16 @@ def persisted_capture_endpoints(pids):
     initialized = combase.RoInitialize(1)
     if initialized < 0 and initialized & 0xffffffff != 0x80010106:
         raise OSError("audio policy initialization failed")
-    try:
-        if (combase.WindowsCreateString(c.c_wchar_p(cls), len(cls), c.byref(hstring)) < 0
-                or combase.RoGetActivationFactory(hstring, c.byref(iid), c.byref(factory)) < 0):
+    with ExitStack() as cleanup:
+        if initialized >= 0:
+            cleanup.callback(combase.RoUninitialize)
+        if combase.WindowsCreateString(c.c_wchar_p(cls), len(cls), c.byref(hstring)) < 0:
+            raise OSError("audio policy unavailable")
+        cleanup.callback(combase.WindowsDeleteString, hstring)
+        if combase.RoGetActivationFactory(hstring, c.byref(iid), c.byref(factory)) < 0 or not factory:
             raise OSError("audio policy unavailable")
         table = c.cast(factory, c.POINTER(c.POINTER(c.c_void_p))).contents
+        cleanup.callback(c.WINFUNCTYPE(w.ULONG, c.c_void_p)(table[2]), factory)
         # IInspectable (6 slots), 19 policy methods, setter (25), getter (26).
         get = c.WINFUNCTYPE(c.c_long, c.c_void_p, w.DWORD, c.c_int, c.c_int,
                             c.POINTER(c.c_void_p))(table[26])
@@ -233,13 +247,6 @@ def persisted_capture_endpoints(pids):
                         combase.WindowsDeleteString(value)
             endpoints[pid] = tuple(roles)
         return endpoints
-    finally:
-        if factory:
-            c.WINFUNCTYPE(w.ULONG, c.c_void_p)(table[2])(factory)
-        if hstring:
-            combase.WindowsDeleteString(hstring)
-        if initialized >= 0:
-            combase.RoUninitialize()
 
 
 def voice_device(pids, config):
@@ -251,7 +258,7 @@ def voice_device(pids, config):
         if not pids or not any(all(role == mic.endpoint for role in roles)
                                for roles in persisted_capture_endpoints(pids).values()):
             return None, "virtual_mic_unbound"
-        return out, "idle"
+        return out._replace(capture_endpoint=mic.endpoint), "idle"
     except (AttributeError, OSError, TypeError, ValueError):
         return None, "virtual_mic_unavailable"
 
@@ -291,37 +298,45 @@ class _WaveHeader(c.Structure):
 
 
 _WAVERR_STILLPLAYING = 33
-_MAX_WAVE_RESIDUALS = 4
+_MMSYSERR_INVALHANDLE = 5
 _wave_residuals = []
 _wave_playback_lock = Lock()
 
 
 def _cleanup_wave_output(winmm, handle, buffers, retries):
+    # The live handle and every prepared header are pinned until individually returned.
     reset = winmm.waveOutReset(handle)
+    if reset == _MMSYSERR_INVALHANDLE:
+        _wave_residuals.clear()
+        return
     if reset:
         logging.warning("waveOutReset failed (MMRESULT=%s)", reset)
-    pending = []
     size = c.sizeof(_WaveHeader)
-    for block, header in buffers:
+    for pair in buffers.copy():
+        header = pair[1]
         result = winmm.waveOutUnprepareHeader(handle, c.byref(header), size)
         while result == _WAVERR_STILLPLAYING and retries:
             retries -= 1
             sleep(0.005)
             result = winmm.waveOutUnprepareHeader(handle, c.byref(header), size)
+        if result == _MMSYSERR_INVALHANDLE:
+            _wave_residuals.clear()
+            return
         if result:
             logging.warning("waveOutUnprepareHeader failed (MMRESULT=%s)", result)
-            pending.append((block, header))
-    if pending:
-        return pending
+        else:
+            buffers.remove(pair)
+    if buffers:
+        return
     close = winmm.waveOutClose(handle)
-    if close:
+    if close and close != _MMSYSERR_INVALHANDLE:
         logging.warning("waveOutClose failed (MMRESULT=%s)", close)
-        return pending
-    return None
+    else:
+        _wave_residuals.clear()
 
 
 def play_voice_pcm(device, pcm, active):
-    """Keep two 40 ms buffers queued and reset immediately on interruption."""
+    """Keep up to three 100 ms blocks queued and reset on interruption."""
     if not active():
         return False
     if not _wave_playback_lock.acquire(blocking=False):
@@ -334,15 +349,12 @@ def play_voice_pcm(device, pcm, active):
 
 def _play_voice_pcm(device, pcm, active):
     winmm = c.windll.winmm
-    for index in range(len(_wave_residuals) - 1, -1, -1):
-        handle, buffers = _wave_residuals[index]
-        pending = _cleanup_wave_output(winmm, handle, buffers, 0)
-        if pending is None:
-            del _wave_residuals[index]
-        else:
-            _wave_residuals[index] = handle, pending
-    if len(_wave_residuals) >= _MAX_WAVE_RESIDUALS:
-        raise OSError("virtual output cleanup pending")
+    if _wave_residuals:
+        _cleanup_wave_output(winmm, *_wave_residuals[0], 0)
+        if _wave_residuals:
+            raise OSError("virtual output cleanup pending")
+    if not pcm:
+        return active()
     fmt = _WaveFormat(1, device.channels, device.rate, device.rate * device.channels * 2,
                       device.channels * 2, 16, 0)
     handle = c.c_void_p()
@@ -353,14 +365,19 @@ def _play_voice_pcm(device, pcm, active):
     if winmm.waveOutOpen(c.byref(handle), device.index, c.byref(fmt), None, None, 0):
         raise OSError("cannot open virtual wave output")
     size = c.sizeof(_WaveHeader)
-    step = fmt.byte_rate // 25
+    step = fmt.alignment * (fmt.rate // 10)
     buffers = []
+    _wave_residuals.append((handle, buffers))
     try:
-        for pos in range(0, len(pcm), step):
-            if len(buffers) == 2:
-                block, header = buffers[0]
+        # Leave room for the driver to start and drain the virtual cable at the edges.
+        padding = bytes(step)
+        view = memoryview(pcm)
+        chunks = (view[pos:pos + step] for pos in range(0, len(view), step))
+        for chunk in chain((padding,), chunks, (padding,)):
+            if len(buffers) == 3:
+                _, header = buffers[0]
                 deadline = monotonic() + 1.0
-                while not header.flags & 1:
+                while not header.flags & 1:  # WHDR_DONE
                     if not active():
                         return False
                     if monotonic() >= deadline:
@@ -371,12 +388,13 @@ def _play_voice_pcm(device, pcm, active):
                 buffers.pop(0)
             if not active():
                 return False
-            chunk = pcm[pos:pos + step]
-            block = c.create_string_buffer(chunk)
+            block = (c.c_char * len(chunk)).from_buffer_copy(chunk)
             header = _WaveHeader(c.addressof(block), len(chunk))
             if winmm.waveOutPrepareHeader(handle, c.byref(header), size):
                 raise OSError("cannot prepare virtual audio block")
             buffers.append((block, header))
+            if not active():
+                return False
             if winmm.waveOutWrite(handle, c.byref(header), size):
                 raise OSError("cannot queue virtual audio block")
         deadline = monotonic() + 1.0
@@ -388,9 +406,7 @@ def _play_voice_pcm(device, pcm, active):
             sleep(0.01)
         return active()
     finally:
-        pending = _cleanup_wave_output(winmm, handle, buffers, 10)
-        if pending is not None:
-            _wave_residuals.append((handle, pending))
+        _cleanup_wave_output(winmm, handle, buffers, 10)
 
 
 if __name__ == "__main__":

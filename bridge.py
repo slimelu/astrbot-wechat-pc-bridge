@@ -14,7 +14,7 @@ from uuid import uuid4
 import re
 import time
 from collections import OrderedDict, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from time import monotonic
 from typing import NamedTuple
 
@@ -25,7 +25,8 @@ from dashboard import DashboardState, SNAPSHOT_TTL, serve_dashboard
 from id_map import IdMap
 import wx_desktop
 import wx_media
-from wx_reader import RECALL, Pat, Reader
+import wx_sender
+from wx_reader import RECALL, SERVER_ID, Pat, Reader
 from wx_document import OWNER_DOCUMENT_SUFFIXES, find_document, is_supported_document
 from wx_history import group_history, quoted_document
 from wx_voice import MAX_VOICE_BYTES, VoiceGateDeferred, find_voice, load_voice_pcm, virtual_mic_status, voice_source
@@ -37,7 +38,7 @@ VOICE_TEMP = Path(os.environ.get("ASTRBOT_ROOT") or ROOT.parent / "AstrBot") / "
 STELLA_WAV = re.compile(r"deepseek-[a-z0-9_]{8}\.wav")
 
 
-def voice_local_file(path, limit):
+def voice_local_file(path, limit, *, consume=False):
     if path.resolve() != path:
         return None
     info = path.lstat()
@@ -51,7 +52,17 @@ def voice_local_file(path, limit):
         if not os.path.samestat(info, opened) or opened.st_nlink != 1:
             return None
         data = stream.read(limit + 1)
-    return data if len(data) <= limit else None
+    if len(data) > limit:
+        return None
+    if consume:
+        latest = path.lstat()
+        if not os.path.samestat(latest, opened) or latest.st_mtime_ns != opened.st_mtime_ns or latest.st_nlink != 1:
+            return None
+        try:
+            path.unlink()
+        except OSError:
+            logging.warning("微信语音旁路文件清理失败")
+    return data
 
 
 def voice_wav_name(raw):
@@ -67,54 +78,42 @@ def voice_wav_name(raw):
 
 @contextmanager
 def voice_input(source):
-    sidecar = None
-    try:
-        root = VOICE_TEMP.resolve()
-        if source.startswith("base64://"):
-            raw = voice_source(source)
-            if (name := voice_wav_name(raw)) is not None:
-                try:
-                    wav = root / name
-                    if voice_local_file(wav, MAX_VOICE_BYTES) == raw:
-                        sidecar = wav.with_suffix(".wav.txt")
-                except OSError:
-                    pass
-        else:
-            wav = Path(source)
+    root = VOICE_TEMP.resolve()
+    if source.startswith("base64://"):
+        raw = voice_source(source)
+        name = voice_wav_name(raw)
+        wav = root / name if name else None
+        if wav is not None:
             try:
-                raw = (voice_local_file(wav, MAX_VOICE_BYTES)
-                       if wav.parent == root and STELLA_WAV.fullmatch(wav.name) else None)
-            except (OSError, ValueError):
-                raw = None
-            if not raw or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-                raise VoiceGateDeferred("voice_source_unavailable")
-            sidecar = wav.with_suffix(".wav.txt")
-        fallback = ""
-        if sidecar is not None:
-            try:
-                text = voice_local_file(sidecar, 64 * 1024)
+                if voice_local_file(wav, MAX_VOICE_BYTES) != raw:
+                    wav = None
             except OSError:
-                text = None
-            if text is None:
-                sidecar = None
-            else:
-                try:
-                    fallback = text.decode("utf-8").strip()
-                except UnicodeError:
-                    pass
-        yield raw, fallback
-    finally:
-        if sidecar is not None:
-            try:
-                sidecar.unlink(missing_ok=True)
-            except OSError:
-                logging.warning("微信语音旁路文件清理失败")
+                wav = None
+    else:
+        wav = Path(source)
+        try:
+            raw = (voice_local_file(wav, MAX_VOICE_BYTES)
+                   if wav.parent == root and STELLA_WAV.fullmatch(wav.name) else None)
+        except (OSError, ValueError):
+            raw = None
+        if not raw or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+            raise VoiceGateDeferred("voice_source_unavailable")
+    # Consume the verified companion file now, never unlink by name after a long recording.
+    fallback = ""
+    if wav is not None:
+        try:
+            if text := voice_local_file(wav.with_suffix(".wav.txt"), 64 * 1024, consume=True):
+                fallback = text.decode("utf-8").strip()
+        except (OSError, UnicodeError):
+            pass
+    yield raw, fallback
 
 
 MAX_MESSAGE_ID = 2_147_483_647
 RECALL_INDEX_TTL = 600
 REPLY_PART_WINDOW = 15.0
 CACHE_LIMIT = 4096
+CACHE_MEDIA_LIMIT = 32 * 1024 * 1024
 OWNER_COMMAND = re.compile(r"/wx(批准|通过|忽略|屏蔽|移除|名单)(?=\s|$)")
 WS_MAX_MSG_SIZE = 32 * 1024 * 1024
 
@@ -154,6 +153,7 @@ class RecallSource(NamedTuple):
     user_id: int
     group_id: int | None
     reported: bool = False
+    server_key: tuple | None = None
 
 
 class QueuedSend(NamedTuple):
@@ -178,21 +178,22 @@ class Bridge:
         self.read_workers = {name: ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
                              for name in ("history", "attachment", "voice")}
         self.read_tasks, self.voice_jobs = {}, {}
+        self._probes = {}
         self.server_ids = {}
-        self.group_row_ids = {}
-        self.recall_sources = {}
+        self._inline_bytes = 0
+        self.recall_sources = OrderedDict()
+        self.recall_keys = {}
         self.recall_message_ids = set()
         self.recalled_ids = set()
         self.recalled_servers = OrderedDict()
         self.sends = deque()
         self.send_limits = tuple((seconds, int(config.get(f"max_sends_per_{name}", default)))
                                  for name, seconds, default in (("5min", 300, 24), ("hour", 3600, 90), ("day", 86400, 360)))
-        self.reporting_id = None
-        self._reporting_message = None
+        self._reporting_message = {}
         self.system_queue = asyncio.Queue(maxsize=64)
         self.notifying = set()
         self.private_generation = {}
-        self.seen = {}
+        self.seen = OrderedDict()
         # Older readers persisted the changing sort sequence as part of the row key.
         recent = ids.db.execute("SELECT source_key FROM seen ORDER BY seq DESC LIMIT 2001").fetchall()
         self.seen_spilled = len(recent) > 2000
@@ -255,7 +256,11 @@ class Bridge:
 
     async def system_delivery(self):
         while True:
-            await self.send_system(*await self.system_queue.get())
+            item = await self.system_queue.get()
+            try:
+                await self.send_system(*item)
+            finally:
+                self.system_queue.task_done()
 
     def owner_command(self, text, match):
         command = match[1]
@@ -336,7 +341,7 @@ class Bridge:
         self.seen.update(dict.fromkeys(keys))
         while len(self.seen) > 2000:
             self.seen_spilled = True
-            del self.seen[next(iter(self.seen))]
+            self.seen.popitem(last=False)
 
     def has_seen(self, key):
         # An interrupted poll can have more reported rows than fit in memory.
@@ -388,10 +393,12 @@ class Bridge:
         if action == "get_group_info" and group:
             return self.group(group)
         if action in ("get_group_member_list", "get_group_member_info"):
-            members = [dict(self.member(group, u), group_id=int(p["group_id"]))
-                       for u in self.reader.members.get(group, [])]
-            return members if action.endswith("_list") else next(
-                (u for u in members if u["user_id"] == int(p["user_id"])), None)
+            members = self.reader.members.get(group, ())
+            group_id = int(p["group_id"])
+            if action == "get_group_member_info":
+                user = self.ids.to_wxid("user", int(p["user_id"]))
+                return dict(self.member(group, user), group_id=group_id) if user and user in members else None
+            return [dict(self.member(group, user), group_id=group_id) for user in members]
         if action == "get_stranger_info":
             user = self.ids.to_wxid("user", int(p["user_id"]))
             return self.user(user, group) if user else None
@@ -400,7 +407,7 @@ class Bridge:
             quoted = p.get("quoted")
             if quoted is not None and not isinstance(quoted, bool):
                 raise ValueError("invalid quote selector")
-            event = self._reporting_message if message_id == self.reporting_id else self.cache.get(message_id)
+            event = self.event(message_id)
             direct, embedded = (event or {}).get("_finder", (None, None))
             ref = next((int(s["data"]["id"]) for s in (event or {}).get("message", ())
                         if s["type"] == "reply"), None)
@@ -411,9 +418,8 @@ class Bridge:
 
     def message_id(self, seed, *, exclude=None):
         message_id = seed % MAX_MESSAGE_ID + 1
-        while (message_id in (self.reporting_id, exclude) or message_id in self.cache
-               or message_id in self.server_ids.values() or message_id in self.recall_message_ids
-              ):
+        while (message_id in (self._reporting_message.get("message_id"), exclude) or message_id in self.cache
+               or message_id in self.recalled_ids or message_id in self.recall_message_ids):
             message_id = message_id % MAX_MESSAGE_ID + 1
         return message_id
 
@@ -445,7 +451,7 @@ class Bridge:
         # Serve that material only through the live original message.
         if not reply_svrid:
             parts.extend(image_parts if image_parts is not None else pack_images(image))
-        recalled = self.recalled_servers.get((group, str(reply_svrid)))
+        recalled = self.recalled_servers.get((group, str(reply_svrid)), (None,))[0]
         reply_id = recalled or self.server_ids.get((group, str(reply_svrid)))
         if (reply_svrid and str(reply_svrid).isascii() and str(reply_svrid).isdecimal()
                 and len(str(reply_svrid)) <= 19 and 0 < int(reply_svrid) <= 0x7FFFFFFFFFFFFFFF):
@@ -464,6 +470,7 @@ class Bridge:
                 self.remember(original, group, reply_svrid)
             elif original is not None and ref_image and not any(s["type"] == "image" for s in original["message"]):
                 original["message"] = [*(ref_image_part or [image_segment(ref_image)]), *original["message"]]
+                self.remember(original, group, reply_svrid)
         quoted_attachment = (original or {}).get("_wx_attachment")
         reply_video = (original or {}).get("wx_video")
         if recalled is not None or reply_id in self.recalled_ids:
@@ -507,45 +514,133 @@ class Bridge:
             event["target_id"] = self.user(group)["user_id"]
         return event
 
+    def _bind_server(self, event, group, server_id):
+        mid = event["message_id"]
+        previous = event.get("_server_key")
+        if self.server_ids.get(previous) == mid:
+            del self.server_ids[previous]
+        key = event["_server_key"] = group, str(server_id)
+        self.server_ids[key] = mid
+
+    def _forget(self, mid):
+        event = self.cache.pop(mid, None)
+        if event is None:
+            return
+        self._inline_bytes -= event.get("_inline_bytes", 0)
+        server = event.get("_server_key")
+        if self.server_ids.get(server) == mid:
+            del self.server_ids[server]
+        peer = self.event_peer(event)
+        if self.pending_mentions.get(peer) == mid:
+            del self.pending_mentions[peer]
+
     def remember(self, event, group=None, server_id=None):
+        mid = event["message_id"]
+        if self.cache.get(mid) is event:
+            self._inline_bytes -= event.pop("_inline_bytes", 0)
+        elif mid in self.cache:
+            self._forget(mid)
         if server_id:
-            event["_server_key"] = (group, str(server_id))
-        message_id = event["message_id"]
-        self.cache[message_id] = event
-        if server_id:
-            self.server_ids[group, str(server_id)] = message_id
-        if len(self.cache) > CACHE_LIMIT:
-            evicted, _ = self.cache.popitem(last=False)
-            for index in (self.server_ids, self.group_row_ids):
-                for key in [key for key, mid in index.items() if mid == evicted]:
-                    del index[key]
+            self._bind_server(event, group, server_id)
+        inline = sum(len(file) for item in event["message"] if item["type"] == "image"
+                     and (file := item["data"].get("file", "")).startswith("data:"))
+        if inline:
+            event["_inline_bytes"] = inline
+            self._inline_bytes += inline
+        self.cache[mid] = event
+        while len(self.cache) > CACHE_LIMIT or self._inline_bytes > CACHE_MEDIA_LIMIT:
+            self._forget(next(iter(self.cache)))
+
+    def _trim_recalls(self):
+        cutoff = monotonic() - RECALL_INDEX_TTL
+        for key, source in list(self.recall_sources.items()):
+            if source.message_id not in self.cache and (
+                    source.delivered_at < cutoff or len(self.recall_sources) > CACHE_LIMIT * 2):
+                del self.recall_sources[key]
+        if getattr(self.reader, "awaiting_ids", None):
+            self.reader.awaiting_ids.intersection_update(
+                key for key, source in self.recall_sources.items() if source.delivered_at >= cutoff)
+        self.recall_message_ids = {s.message_id for s in self.recall_sources.values()}
+        self.recall_keys = {s.server_key: k for k, s in self.recall_sources.items() if s.server_key}
+        self.recalled_ids.intersection_update(
+            self.recall_message_ids | {mid for ids in self.recalled_servers.values() for mid in ids})
+
+    def _rebase_rows(self, tables):
+        # Only local row numbers can be reused after a table is replaced.
+        prefixes = tuple(f"{chat}:{shard}:" for shard, chat in tables)
+        with self.ids.db:
+            stale = [key for key, in self.ids.db.execute("SELECT source_key FROM seen")
+                     if key.startswith(prefixes)]
+            self.ids.db.executemany("DELETE FROM seen WHERE source_key=?", ((key,) for key in stale))
+        for key in stale:
+            self.seen.pop(key, None)
+        for key in tuple(self.recall_sources):
+            if key.startswith(prefixes):
+                source = self.recall_sources.pop(key)
+                if source.server_key:
+                    self.recall_sources[":".join(source.server_key)] = source
+        for key in tuple(self.voice_jobs):
+            if key.startswith(prefixes):
+                self.voice_jobs.pop(key).cancel()
+        self._trim_recalls()
+        tables.clear()
+
+    def _index_rows(self, rows):
+        # Bind late server IDs before processing any recall, even if the body
+        # has already been evicted or the recall arrived on a different shard.
+        identities, recalls, late = {}, {}, []
+        for row in rows:
+            if row.text is RECALL:
+                continue
+            normal = not isinstance(row.text, Pat)
+            keys = identities[row.key] = self.group_source_keys(
+                row.key, row.chat, row.server_id, private_message=normal)
+            if normal and len(keys) == 2 and (source := self.recall_sources.get(keys[-1])):
+                server = row.chat, str(row.server_id)
+                if not source.server_key:
+                    self.recall_sources[keys[-1]] = source._replace(server_key=server)
+                    self.recall_keys[server] = keys[-1]
+                    if cached := self.cache.get(source.message_id):
+                        self._bind_server(cached, row.chat, row.server_id)
+                if server in self.recalled_servers and not source.reported:
+                    late.append(row._replace(text=RECALL, key=keys[-1]))
+        if late:
+            rows = [*rows, *late]
+        for row in rows:
+            if row.text is not RECALL:
+                continue
+            server = (row.chat, str(row.server_id)) if row.server_id and row.server_id > 0 else None
+            key = recalls[row.key] = self.recall_keys.get(server, row.key)
+            source = self.recall_sources.get(key)
+            if source:
+                server = server or source.server_key
+            if server not in self.recalled_servers or source and source.message_id not in self.recalled_ids:
+                self.purge_recall(source.message_id if source else None, server)
+        return rows, identities, recalls
 
     def purge_recall(self, mid, server_key=None):
         event = self.cache.get(mid)
         server_key = server_key or (event or {}).get("_server_key")
         if server_key is not None:
-            mid = mid or self.recalled_servers.get(server_key) or self.server_ids.get(server_key)
-            if mid is None:
-                mid = self.ids.quote_id(server_key[0], int(server_key[1]))
-            self.recalled_servers[server_key] = mid
+            previous = self.recalled_servers.get(server_key, ())
+            mid = mid or (previous[0] if previous else self.server_ids.get(server_key))
+            alias = self.ids.quote_id(server_key[0], int(server_key[1]), create=mid is None)
+            mid = mid or alias
+            # Both the provisional quote ID and the later real ID must remain blocked.
+            mids = {mid, *previous, *(ident for ident, item in self.cache.items()
+                                     if item.get("_server_key") == server_key)}
+            if alias is not None:
+                mids.add(alias)
+            self.recalled_servers[server_key] = (mid, *(mids - {mid}))
             if len(self.recalled_servers) > CACHE_LIMIT:
                 self.recalled_servers.popitem(last=False)
-        if mid is None:
+        elif mid is None:
             return
-        mids = {mid, *(ident for ident, event in self.cache.items()
-                       if server_key is not None and event.get("_server_key") == server_key)}
+        else:
+            mids = {mid}
         self.recalled_ids.update(mids)
-        # Quote tombstones are bounded by the server-key index.
-        self.recalled_ids.intersection_update(self.recall_message_ids | set(self.recalled_servers.values()) | mids)
         for ident in mids:
-            event = self.cache.pop(ident, None)
-            if event:
-                key = self.event_peer(event)
-                if self.pending_mentions.get(key) == ident:
-                    self.pending_mentions.pop(key, None)
-        for index in (self.server_ids, self.group_row_ids):
-            for key in [key for key, value in index.items() if value in mids]:
-                del index[key]
+            self._forget(ident)
         for event in self.cache.values():
             if any(s["type"] == "reply" and int(s["data"]["id"]) in mids for s in event["message"]):
                 event.pop("wx_reply_video", None)
@@ -625,13 +720,18 @@ class Bridge:
 
     async def poll(self):
         next_cleanup = float("-inf")
+        acl_revision = None
         while True:
             observe_foreground()
             if monotonic() >= next_cleanup:
                 await asyncio.to_thread(wx_media.cleanup_media)
+                self._trim_recalls()
                 next_cleanup = monotonic() + 60
             ws = self.ws
-            if isinstance(self.reader, Reader):
+            if isinstance(self.reader, Reader) and (acl_revision != self.ids.db.total_changes
+                                                    or self.reader.config is not self.c):
+                # ACL writes share this connection. Hot configuration swaps the dict.
+                acl_revision = self.ids.db.total_changes
                 acl = dict(self.ids.db.execute("SELECT wxid, status FROM private_acl "
                                                "WHERE status IN ('approved', 'ignored')"))
                 self.reader.media_private = (
@@ -644,167 +744,150 @@ class Bridge:
             rows, commit = await asyncio.to_thread(self.reader.poll)
             if names_before is not None and names_before is not self.reader.names:
                 self.health.changed.set()
-            complete, voice_pending = True, False
-            cutoff = monotonic() - RECALL_INDEX_TTL
-            for key, source in tuple(self.recall_sources.items()):
-                if source.delivered_at >= cutoff:
-                    break
-                mid = source.message_id
-                if mid in self.cache:
-                    continue
-                self.recall_message_ids.discard(mid)
-                self.recalled_ids.discard(mid)
-                del self.recall_sources[key]
-            current_keys = {row.key for row in rows if row.text is not RECALL}
-            for key in self.voice_jobs.keys() - current_keys:
-                self.voice_jobs.pop(key).cancel()
-            # Close the outbound guard as soon as this snapshot exposes a recall.
-            for row in rows:
-                if row.text is RECALL:
-                    source = self.recall_sources.get(row.key)
-                    server_key = (row.chat, str(row.server_id)) if row.server_id and row.server_id > 0 else None
-                    if server_key not in self.recalled_servers or source and source.message_id not in self.recalled_ids:
-                        self.purge_recall(source.message_id if source else None, server_key)
-            for row in rows:
-                started = monotonic()
-                key, group, user, created = row.key, row.chat, row.sender, row.created
-                text, mention, server_id, reply_svrid = row.text, row.mentions, row.server_id, row.reply_server_id
-                if text is RECALL:
-                    notice = self.recall_notice(key, group)
-                    if notice is None:
-                        continue
-                    if not complete or ws is None or self.ws is not ws or ws.closed:
-                        complete = False
-                        continue
-                    try:
-                        await ws.send_json(notice)
-                    except (ClientError, OSError):
-                        self.record_flow("in", "recall", started, 1500)
-                        logging.warning("OneBot 撤回上报中断")
-                        complete = False
-                        continue
-                    self.record_flow("in", "recall", started, 0)
-                    self.recall_sources[key] = self.recall_sources[key]._replace(reported=True)
-                    continue
-                is_pat = isinstance(text, Pat)
-                keys = self.group_source_keys(key, group, server_id, private_message=not is_pat)
-                missing = [source for source in keys if not self.has_seen(source)]
-                if len(missing) < len(keys):
-                    # Record the new identity when the same row gains its server ID.
-                    if missing:
-                        self.mark_seen(*missing)
-                    if not is_pat and server_id and len(keys) == 2:
-                        cached_id = self.group_row_ids.get(keys[-1])
-                        if cached_id is not None:
-                            self.server_ids[group, str(server_id)] = cached_id
-                    continue
-                if is_pat:
-                    notice = self.pat_notice(keys[0], group, user, created, text)
-                    handled = notice is None
-                else:
-                    handled = self.handle_local(group, user, text)
-                if handled:
-                    self.mark_seen(*keys)
-                    continue
-                if not complete or ws is None or self.ws is not ws or ws.closed:
-                    complete = False
-                    continue
-                if is_pat:
-                    try:
-                        if notice["sub_type"] == "poke":
-                            peer = notice.get("group_id", notice["user_id"])
-                            kind = "group" if "group_id" in notice else "private"
-                            with self.reply_window((kind, peer)):
-                                await ws.send_json(notice)
-                        else:
-                            await ws.send_json(notice)
-                    except (ClientError, OSError):
-                        self.record_flow("in", "pat", started, 1500)
-                        logging.warning("OneBot 拍一拍上报中断")
-                        complete = False
-                        continue
-                    self.record_flow("in", "pat", started, 0)
-                    self.mark_seen(*keys)
-                    continue
-                wav = None
-                if row.attachment and row.attachment["type"] == "voice":
-                    if key not in self.voice_jobs and len(self.voice_jobs) < 4:
-                        self.voice_jobs[key] = asyncio.create_task(self.decode_voice(group, row.attachment))
-                    job = self.voice_jobs.get(key)
-                    if job is None or not job.done():
-                        voice_pending = True
-                        continue
-                    wav = job.result()
-                seed = int.from_bytes(hashlib.blake2b(keys[0].encode(), digest_size=6).digest(), "big")
-                message_id = self.message_id(seed)
-                attachment = row.attachment
-                ref = row.quote_meta
-                if self.document_wake(group, created, text, ref, attachment):
-                    mention = (*mention, self.c["bot_wxid"])
-                was_group = group in self.c["allowed_groups"]
-                generation = self.private_generation.get(group, 0)
-                owner_document = await self.owner_document_path(group, user, created, attachment, reply_svrid)
-                image, ref_image = row.image, row.ref_image
-                prepared, prepared_ref = await asyncio.to_thread(
-                    lambda: (pack_images(image), pack_images(ref_image))
-                ) if image is not None or ref_image is not None else ([], [])
-                if (self.private_generation.get(group, 0) != generation
-                        or was_group and group not in self.c["allowed_groups"]
-                        or not was_group and self.private_status(group) != "approved"):
-                    self.mark_seen(*keys)
-                    continue
-                event = self.message(message_id, group, user, created, text, mention, reply_svrid=reply_svrid,
-                                     image_parts=prepared, ref_image_part=prepared_ref,
-                                     image=image, quote_meta=ref, ref_image=ref_image,
-                                     wx_video=row.video, finder_meta=row.finder_meta, forward_videos=row.forward_videos,
-                                     forward_cards=row.forward_cards, share_card=row.share_card,
-                                     ref_share_card=row.ref_share_card)
-                if attachment:
-                    event["_wx_attachment"] = attachment
-                if wav:
-                    event["message"].append({"type": "record", "data": {"file": Path(wav).resolve().as_uri()}})
-                flow_kind = ("voice" if attachment and attachment["type"] == "voice" else
-                             "forward" if "_wx_forward" in event else
-                             "image" if image or ref_image else "video" if row.video else
-                             "file" if attachment else
-                             "card" if row.finder_meta or row.share_card or row.ref_share_card else "text")
-                self.reporting_id = message_id
-                self._reporting_message = event
-                try:
-                    with self.reporting(event, owner_document_path=owner_document) as public:
-                        await ws.send_json(public)
-                except (ClientError, OSError):
-                    self.record_flow("in", flow_kind, started, 1500)
-                    logging.warning("OneBot 上报中断")
-                    complete = False
-                    continue
-                finally:
-                    self.reporting_id = None
-                    self._reporting_message = None
-                self.record_flow("in", flow_kind, started, 0)
-                self.mark_seen(*keys)
-                self.voice_jobs.pop(key, None)
-                self.remember(event, group, server_id)
-                if event["message_type"] == "group":
-                    peer = ("group", event["group_id"])
-                    if mention is True or self.c["bot_wxid"] in (mention or ()):
-                        self.pending_mentions[peer] = message_id
-                    else:
-                        self.pending_mentions.pop(peer, None)
-                self.recall_sources[keys[-1]] = RecallSource(
-                    monotonic(), message_id, event["user_id"], event.get("group_id"),
-                )
-                self.recall_message_ids.add(message_id)
-                if event["message_type"] == "group":
-                    self.group_row_ids[keys[-1]] = message_id
-            if complete and not voice_pending:
+            if isinstance(self.reader, Reader) and (rebased := getattr(self.reader, "rebased", None)):
+                self._rebase_rows(rebased)
+            if await self._report_rows(ws, rows):
                 commit()
                 if self.seen_spilled:
                     with self.ids.db:
                         self.ids.db.execute("DELETE FROM seen WHERE seq < (SELECT seq FROM seen ORDER BY seq DESC LIMIT 1 OFFSET 1999)")
-                    self.seen = dict.fromkeys(row[0] for row in self.ids.db.execute("SELECT source_key FROM seen ORDER BY seq"))
+                    self.seen = OrderedDict.fromkeys(row[0] for row in self.ids.db.execute("SELECT source_key FROM seen ORDER BY seq"))
                     self.seen_spilled = False
             await asyncio.sleep(self.c["poll_interval_sec"])
+
+    async def _report_rows(self, ws, rows):
+        complete, voice_pending = True, set()
+        rows, identities, recalled_rows = self._index_rows(rows)
+        for row in rows:
+            started = monotonic()
+            key, group, user, created = row.key, row.chat, row.sender, row.created
+            text, mention, server_id, reply_svrid = row.text, row.mentions, row.server_id, row.reply_server_id
+            if text is RECALL:
+                key = recalled_rows[key]
+                notice = self.recall_notice(key, group)
+                if notice is None:
+                    continue
+                complete = complete and await self._report(ws, notice, "recall", started)
+                if complete:
+                    self.recall_sources[key] = self.recall_sources[key]._replace(reported=True)
+                continue
+            is_pat = isinstance(text, Pat)
+            keys = identities[key]
+            missing = [source for source in keys if not self.has_seen(source)]
+            if (text is SERVER_ID or len(missing) < len(keys)
+                    or not is_pat and (keys[-1] in recalled_rows or (group, str(server_id)) in self.recalled_servers)):
+                # Record the new identity when the same row gains its server ID.
+                if missing:
+                    self.mark_seen(*missing)
+                continue
+            if is_pat:
+                notice = self.pat_notice(keys[0], group, user, created, text)
+                handled = notice is None
+            else:
+                handled = self.handle_local(group, user, text)
+            if handled:
+                self.mark_seen(*keys)
+                continue
+            if not complete or ws is None or self.ws is not ws or ws.closed:
+                complete = False
+                continue
+            if is_pat:
+                complete = await self._report(ws, notice, "pat", started)
+                if complete:
+                    self.mark_seen(*keys)
+                continue
+            wav = None
+            if row.attachment and row.attachment["type"] == "voice":
+                if key not in self.voice_jobs and len(self.voice_jobs) < 4:
+                    self.voice_jobs[key] = asyncio.create_task(self.decode_voice(group, row.attachment))
+                job = self.voice_jobs.get(key)
+                if job is None or not job.done():
+                    voice_pending.add(key)
+                    continue
+                wav = job.result()
+            seed = int.from_bytes(hashlib.blake2b(keys[0].encode(), digest_size=6).digest(), "big")
+            attachment = row.attachment
+            ref = row.quote_meta
+            if self.document_wake(group, created, text, ref, attachment):
+                mention = (*mention, self.c["bot_wxid"])
+            was_group = group in self.c["allowed_groups"]
+            generation = self.private_generation.get(group, 0)
+            owner_document = await self.owner_document_path(group, user, created, attachment, reply_svrid)
+            image, ref_image = row.image, row.ref_image
+            if reply_svrid and image is not None and ref_image is None:
+                image, ref_image = None, image
+            prepared, prepared_ref = await asyncio.to_thread(
+                lambda: (pack_images(image), pack_images(ref_image))
+            ) if image is not None or ref_image is not None else ([], [])
+            if (self.private_generation.get(group, 0) != generation
+                    or was_group and group not in self.c["allowed_groups"]
+                    or not was_group and self.private_status(group) != "approved"):
+                self.mark_seen(*keys)
+                continue
+            if self.ws is not ws or ws.closed:
+                complete = False
+                continue
+            message_id = self.message_id(seed)
+            event = self.message(message_id, group, user, created, text, mention, reply_svrid=reply_svrid,
+                                 image_parts=prepared, ref_image_part=prepared_ref,
+                                 image=image, quote_meta=ref, ref_image=ref_image,
+                                 wx_video=row.video, finder_meta=row.finder_meta, forward_videos=row.forward_videos,
+                                 forward_cards=row.forward_cards, share_card=row.share_card,
+                                 ref_share_card=row.ref_share_card)
+            if attachment:
+                event["_wx_attachment"] = attachment
+            if wav:
+                event["message"].append({"type": "record", "data": {"file": Path(wav).resolve().as_uri()}})
+            flow_kind = ("voice" if attachment and attachment["type"] == "voice" else
+                         "forward" if "_wx_forward" in event else
+                         "image" if image or ref_image else "video" if row.video else
+                         "file" if attachment else
+                         "card" if row.finder_meta or row.share_card or row.ref_share_card else "text")
+            if not await self._report(ws, event, flow_kind, started, owner_document):
+                complete = False
+                continue
+            self.mark_seen(*keys)
+            self.voice_jobs.pop(key, None)
+            self.remember(event, group, server_id)
+            if event["message_type"] == "group":
+                peer = ("group", event["group_id"])
+                if mention is True or self.c["bot_wxid"] in (mention or ()):
+                    self.pending_mentions[peer] = message_id
+                else:
+                    self.pending_mentions.pop(peer, None)
+            server = event.get("_server_key")
+            self.recall_sources[keys[-1]] = RecallSource(
+                monotonic(), message_id, event["user_id"], event.get("group_id"), server_key=server)
+            self.recall_message_ids.add(message_id)
+            if server:
+                self.recall_keys[server] = keys[-1]
+            elif key != keys[-1] and isinstance(self.reader, Reader):
+                self.reader.awaiting_ids.add(keys[-1])
+        for key in self.voice_jobs.keys() - voice_pending:
+            self.voice_jobs.pop(key).cancel()
+        if len(self.recall_sources) > CACHE_LIMIT * 2:
+            self._trim_recalls()
+        return complete and not voice_pending
+
+    async def _report(self, ws, event, kind, started, owner_document=None):
+        if ws is None or self.ws is not ws or ws.closed:
+            return False
+        if event.get("sub_type") == "poke":
+            peer = ("group", event["group_id"]) if "group_id" in event else ("private", event["user_id"])
+            window = self.reply_window(peer, event)
+        elif event["post_type"] == "notice":
+            window = nullcontext(event)
+        else:
+            window = self.reporting(event, owner_document_path=owner_document)
+        try:
+            with window as payload:
+                await ws.send_json(payload)
+        except (ClientError, OSError):
+            self.record_flow("in", kind, started, 1500)
+            logging.warning("OneBot %s上报中断", {"recall": "撤回", "pat": "拍一拍"}.get(kind, ""))
+            return False
+        self.record_flow("in", kind, started, 0)
+        return True
 
     async def respond(self, ws, echo, code, data=None, *, message=None):
         response = dict(status="failed" if code else "ok", retcode=code, data=data, echo=echo)
@@ -821,14 +904,18 @@ class Bridge:
             payload = public_message(event)
             if owner_document_path is not None:
                 payload["wx_document_path"] = str(owner_document_path)
-            yield payload
+            self._reporting_message = event
+            try:
+                yield payload
+            finally:
+                self._reporting_message = {}
 
     @contextmanager
-    def reply_window(self, key):
+    def reply_window(self, key, payload=None):
         previous = self.inbound.get(key)
         stamp = self.inbound[key] = monotonic()
         try:
-            yield
+            yield payload
         except BaseException:
             if self.inbound.get(key) == stamp:
                 if previous is None:
@@ -838,7 +925,7 @@ class Bridge:
             raise
 
     def event(self, mid):
-        return (self._reporting_message if mid == self.reporting_id else self.cache.get(mid))
+        return self._reporting_message if mid == self._reporting_message.get("message_id") else self.cache.get(mid)
 
     def event_peer(self, event):
         return event["message_type"], event.get("group_id", event.get("target_id", event["user_id"]))
@@ -894,7 +981,7 @@ class Bridge:
     def scoped_message(self, message_id, group, user_id):
         if message_id in self.recalled_ids:
             return None
-        event = self._reporting_message if message_id == self.reporting_id else self.cache.get(message_id)
+        event = self.event(message_id)
         if not event or event.get("post_type") != "message":
             return None
         if group:
@@ -1036,10 +1123,9 @@ class Bridge:
                         targets = self.c["allowed_groups"] if kind == "group" else self.c["owner_wxids"]
                         target = chat, self.group_title(chat) if chat in targets else None
                     try:
-                        data = await asyncio.wait_for(asyncio.to_thread(self.voice_status, target), 0.65)
+                        data = await self._probe(0.60, self.voice_status, target)
                     except TimeoutError:
-                        data = dict(online=True, good=True, wx_voice_ready=False,
-                                    wx_voice_gate_reason="idle_probe_timeout")
+                        data = dict(online=True, good=True, wx_voice_ready=False, wx_voice_gate_reason="idle_probe_timeout")
                 else:
                     data = self.query(action, params, group)
                 if data is None:
@@ -1062,7 +1148,8 @@ class Bridge:
         sender = self.sender
         if self.images_paused():
             raise ImageGateDeferred("manual_pause")
-        await sender.pace(chat)
+        if not await sender.pace(chat, until):
+            raise RuntimeError("image delivery expired")
         title = self.group_title(chat)
 
         def active():
@@ -1077,10 +1164,7 @@ class Bridge:
             raise RuntimeError("image delivery unavailable")
         if sender.worker_busy():
             raise ImageGateDeferred("worker_busy")
-        paths = await asyncio.wait_for(
-            asyncio.to_thread(wx_media.materialize_images, [source]),
-            timeout=max(0.01, until - monotonic()),
-        )
+        paths = await self._probe(max(0.01, until - monotonic()), wx_media.materialize_images, [source])
         if self.images_paused():
             raise ImageGateDeferred("manual_pause")
         if not paths or not active() or monotonic() >= until:
@@ -1158,6 +1242,20 @@ class Bridge:
     def images_paused(self):
         return self.dashboard is not None and self.dashboard.pause_remaining() > 0
 
+    async def _probe(self, timeout, check, *args):
+        # Cancelling a waiter does not stop a blocked native call.
+        if check in self._probes:
+            raise TimeoutError
+        job = self._probes[check] = asyncio.create_task(asyncio.to_thread(check, *args))
+
+        def finished(task):
+            self._probes.pop(check, None)
+            if not task.cancelled():
+                task.exception()
+
+        job.add_done_callback(finished)
+        return await asyncio.wait_for(asyncio.shield(job), timeout)
+
     def voice_status(self, target=None):
         sender = self.sender
         if not isinstance(sender, Sender):
@@ -1168,12 +1266,15 @@ class Bridge:
             ready, reason = False, "worker_busy"
         else:
             try:
-                _, pids = account_pids(sender.root)
-                ready, reason = wx_desktop.status_voice(sender.media_idle_sec, pids, self.c)
-                if ready and target is not None:
-                    chat, title = target
-                    if not title or wx_desktop._target(sender.root, chat, title) is None:
-                        ready, reason = False, "window_missing"
+                holders, family = account_pids(sender.root)
+                if target is not None:
+                    _, title = target
+                    # Keep this probe native. send_voice verifies the chat identity via UI Automation.
+                    windows = wx_sender._native_chat_windows(family, {title}, chat_class=True) if holders and title else []
+                    if len(windows) != 1 or windows[0][1] not in holders or not windows[0][3]:
+                        return dict(online=True, good=True, wx_voice_ready=False, wx_voice_gate_reason="window_missing")
+                    family = {windows[0][1]}
+                ready, reason = wx_desktop.status_voice(sender.media_idle_sec, family, self.c)
             except (OSError, RuntimeError, ValueError):
                 ready, reason = False, "virtual_mic_unavailable"
         return dict(online=True, good=True, wx_voice_ready=ready, wx_voice_gate_reason=reason)
@@ -1194,18 +1295,24 @@ class Bridge:
             return (guard() and not self.images_paused() and self.group_title(chat) == title
                     and (chat in self.c["owner_wxids"] or chat in self.c["allowed_groups"]))
 
-        await sender.pace(chat)
+        if not await sender.pace(chat, until):
+            raise VoiceGateDeferred("voice_window_expiring")
         try:
             pcm, duration = await asyncio.wait_for(
-                asyncio.to_thread(load_voice_pcm, raw, self.c, rate=48000, channels=2), 12)
+                asyncio.to_thread(load_voice_pcm, raw, rate=48000, channels=2), 12)
         except TimeoutError as exc:
             raise VoiceGateDeferred("voice_source_unavailable") from exc
         timeout = min(75.0, max(25.0, duration + 18.0))
-        if not active() or monotonic() >= until:
+        if not active():
             raise VoiceGateDeferred("voice_interrupted")
+        deadline = monotonic() + timeout
+        if deadline > until:
+            raise VoiceGateDeferred("voice_window_expiring")
+        # Reserve time for the capsule, virtual-cable drain, release and database check.
+        latest_start = deadline - duration - 6.0
         try:
-            sent = await sender.run_worker(wx_desktop.send_voice, until, self.reader, chat, title,
-                                           self.c["bot_wxid"], pcm, self.c, sender.media_idle_sec,
+            sent = await sender.run_worker(wx_desktop.send_voice, deadline, self.reader, chat, title,
+                                           self.c["bot_wxid"], pcm, self.c, sender.media_idle_sec, latest_start,
                                            guard=active, timeout=timeout)
             if sent is not True:
                 raise RuntimeError("voice outcome unknown")
@@ -1225,6 +1332,54 @@ class Bridge:
         if name and text and not re.match(rf"^[@＠]{re.escape(name)}(?!\w)", text):
             return [*segments(f"＠{name} ", True), *chain]
         return chain
+
+    async def _send_record(self, chat, source, record, guard, until, arrived, echo):
+        """Only an explicit pre-send deferral can authorize a text replacement."""
+        fallback = ""
+        try:
+            with voice_input(source) as (raw, fallback):
+                await self.deliver_voice(chat, raw, until, guard)
+        except VoiceGateDeferred as exc:
+            reason = str(exc)
+            if exc.allow_text_fallback and fallback and record["data"].get("wx_voice_fallback") is not False:
+                logging.info("微信语音已避让 (%s)", reason)
+                return None, fallback
+            self.record_flow("out", "voice", arrived, 1500)
+            if not exc.allow_text_fallback:
+                logging.warning("微信语音发送结果待确认 (%s)", reason)
+                return response(echo, 1500, {"wx_voice_deferred": reason}, "voice outcome unknown"), None
+            logging.info("微信语音发送已跳过 (%s)", reason)
+            if not fallback:
+                return response(echo, 1500, {"wx_voice_deferred": reason}, "voice deferred"), None
+        except (TimeoutError, OSError, RuntimeError):
+            logging.warning("微信语音发送结果待确认")
+            self.record_flow("out", "voice", arrived, 1500)
+            return response(echo, 1500, message="voice outcome unknown"), None
+        else:
+            self.sends.append(monotonic())
+            self.record_flow("out", "voice", arrived, 0)
+        return response(echo, 0, {"message_id": self.message_id(time.time_ns())}), None
+
+    async def _delivery_plan(self, chat, kind, chain):
+        def nickname(qq):
+            user = self.ids.to_wxid("user", int(qq)) if qq.isascii() and qq.isdecimal() else None
+            return self.reader.display_name(user, chat) if user and kind == "group" else None
+
+        if any(self.c.get(key) for key in ("quiet_text_input", "quiet_text_fullscreen", "pause_on_lock")):
+            if await asyncio.to_thread(wx_desktop.text_quiet, self.c):
+                raise PermissionError
+        idle, reason = True, "idle"
+        if (any(s["type"] == "image" for s in chain)
+                or all(s["type"] in {"face", "reply"} for s in chain)):
+            try:
+                idle, reason = await self._probe(5, wx_desktop.check_send_idle,
+                    getattr(self.sender, "media_idle_sec", 30), self.sender.root, chat, self.group_title(chat))
+            except TimeoutError:
+                idle, reason = False, "idle_probe_timeout"
+        paused = self.images_paused()
+        planned_chain = [item for item in chain if item["type"] != "image"] if paused else chain
+        blocked = "manual_pause" if paused else None if idle else reason
+        return delivery_plan(planned_chain, idle, reason, nickname=nickname), blocked
 
     async def send_chain(self, queued):
         request, arrived, inbound, generation = queued
@@ -1285,10 +1440,6 @@ class Bridge:
                                     and not wx_desktop.user32.GetForegroundWindow()
                                     and wx_desktop._desktop_locked(confirmed=True))
 
-        def nickname(qq):
-            user = self.ids.to_wxid("user", int(qq)) if qq.isascii() and qq.isdecimal() else None
-            return self.reader.display_name(user, chat) if user and kind == "group" else None
-
         window = self.c.get("reply_window_sec", 180)
         until = (arrived if cron else inbound) + window
         async with self.send_lock:
@@ -1308,56 +1459,17 @@ class Bridge:
                 raise PermissionError
             if records:
                 self.rate_check(now)
-                fallback = ""
-                try:
-                    with voice_input(source) as (raw, fallback):
-                        await self.deliver_voice(chat, raw, until, guard)
-                except VoiceGateDeferred as exc:
-                    reason = str(exc)
-                    if not exc.allow_text_fallback:
-                        logging.warning("微信语音发送结果待确认 (%s)", reason)
-                        self.record_flow("out", "voice", arrived, 1500)
-                        return response(echo, 1500, {"wx_voice_deferred": reason}, "voice outcome unknown")
-                    if fallback and records[0]["data"].get("wx_voice_fallback") is False:
-                        logging.info("微信语音发送已跳过 (%s)", reason)
-                        self.record_flow("out", "voice", arrived, 1500)
-                        return response(echo, 0, {"message_id": self.message_id(time.time_ns())})
-                    if fallback:
-                        logging.info("微信语音已避让 (%s)", reason)
-                        chain = [segments(fallback, True)[0] if item["type"] == "record" else item
-                                 for item in chain if item["type"] != "text"]
-                    else:
-                        logging.info("微信语音发送已跳过 (%s)", reason)
-                        self.record_flow("out", "voice", arrived, 1500)
-                        return response(echo, 1500, {"wx_voice_deferred": reason}, "voice deferred")
-                except (TimeoutError, OSError, RuntimeError):
-                    logging.warning("微信语音发送结果待确认")
-                    self.record_flow("out", "voice", arrived, 1500)
-                    return response(echo, 1500, message="voice outcome unknown")
-                else:
-                    self.sends.append(monotonic())
-                    self.record_flow("out", "voice", arrived, 0)
-                    return response(echo, 0, {"message_id": self.message_id(time.time_ns())})
+                receipt, fallback = await self._send_record(chat, source, records[0], guard, until, arrived, echo)
+                if receipt is not None:
+                    return receipt
+                chain = [segments(fallback, True)[0] if item["type"] == "record" else item
+                         for item in chain if item["type"] != "text"]
             if part is not None:
                 self.reply_parts.pop(part_key, None)
             chain = self._prepend_reply_mention(chain, replies, kind)
 
-            if any(self.c.get(key) for key in ("quiet_text_input", "quiet_text_fullscreen", "pause_on_lock")):
-                if await asyncio.to_thread(wx_desktop.text_quiet, self.c):
-                    raise PermissionError
-            idle, reason = True, "idle"
-            if (any(s["type"] == "image" for s in chain)
-                    or all(s["type"] in {"face", "reply"} for s in chain)):
-                try:
-                    idle, reason = await asyncio.wait_for(asyncio.to_thread(
-                        wx_desktop.check_send_idle, getattr(self.sender, "media_idle_sec", 30),
-                        self.sender.root, chat, self.group_title(chat)), 5)
-                except TimeoutError:
-                    idle, reason = False, "idle_probe_timeout"
+            plan, blocked = await self._delivery_plan(chat, kind, chain)
             pending_mention = self.pending_mentions.get(key)
-            paused = self.images_paused()
-            planned_chain = [item for item in chain if item["type"] != "image"] if paused else chain
-            plan = delivery_plan(planned_chain, idle, reason, nickname=nickname)
             if part is not None and (len(plan) != 1 or plan[0]["type"] != "text"):
                 raise ValueError("reply part must contain one text bubble")
             mid, deferred, notice_key = None, None, None
@@ -1399,10 +1511,10 @@ class Bridge:
                                            text, post_type="message_sent", image=paths))
                 return message_id
 
-            if paused or not idle:
+            if blocked:
                 for item in chain:
                     if item["type"] == "image":
-                        defer(item, "manual_pause" if paused else reason)
+                        defer(item, blocked)
             failure = None
             for item in plan:
                 try:
@@ -1412,7 +1524,7 @@ class Bridge:
                 except (PermissionError, RuntimeError, OSError, TimeoutError) as exc:
                     failure = exc
                     break
-            if notice_key is not None and notice_key not in self.image_notices:
+            if failure is None and notice_key is not None and notice_key not in self.image_notices:
                 self.image_notices[notice_key] = None
                 if len(self.image_notices) > CACHE_LIMIT:
                     self.image_notices.popitem(last=False)
@@ -1447,11 +1559,7 @@ class Bridge:
         while True:
             request = await queue.get()
             try:
-                response = await self.send_action(request)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                await self.respond(ws, request.get("echo"), 1400)
-            else:
-                await ws.send_json(response)
+                await ws.send_json(await self.send_action(request))
             finally:
                 queue.task_done()
 
@@ -1479,10 +1587,7 @@ class Bridge:
                         receiver = asyncio.create_task(self.receive(ws, queue))
                         delivery = asyncio.create_task(self.deliver(ws, queue))
                         try:
-                            done, pending = await asyncio.wait({receiver, delivery}, return_when=asyncio.FIRST_COMPLETED)
-                            for task in pending:
-                                task.cancel()
-                            await asyncio.gather(*pending, return_exceptions=True)
+                            done, _ = await asyncio.wait({receiver, delivery}, return_when=asyncio.FIRST_COMPLETED)
                             for task in done:
                                 task.result()
                         finally:
@@ -1505,7 +1610,7 @@ class Bridge:
             virtual_mic, voice_reason = virtual_mic_status(family, self.c)
             input_status = wx_desktop.status_input(threshold, include_gate_reason=True)
             locked = wx_desktop._desktop_locked()
-            visible_chat = any(any(found) for found in windows.values())
+            visible_chat = any(found == [True] for found in windows.values())
             if virtual_mic:
                 voice_reason = ("screen_locked" if locked else "window_missing" if not visible_chat else
                                 input_status["media_gate_reason"])
@@ -1551,8 +1656,8 @@ class Bridge:
         return result
 
     async def run(self):
-        wx_desktop.start_input_monitor()
         try:
+            wx_desktop.start_input_monitor()
             await asyncio.to_thread(self.reader.poll, contacts_only=True)
             async with serve_dashboard(self), asyncio.TaskGroup() as tasks:
                 tasks.create_task(self.poll())
@@ -1561,10 +1666,17 @@ class Bridge:
                 tasks.create_task(self.health.run(self, self.status_probe))
         finally:
             wx_desktop.stop_input_monitor()
-            for job in self.voice_jobs.values():
+            jobs = [*self.voice_jobs.values(), *self.read_tasks.values(), *self._probes.values()]
+            for job in jobs:
                 job.cancel()
             for worker in self.read_workers.values():
                 worker.shutdown(wait=False, cancel_futures=True)
+            if pool := getattr(self.reader, "group_media_pool", None):
+                pool.shutdown(wait=False, cancel_futures=True)
+            await asyncio.gather(*jobs, return_exceptions=True)
+            self.read_tasks.clear()
+            self.voice_jobs.clear()
+            self._probes.clear()
 
 
 async def run_configured(config):

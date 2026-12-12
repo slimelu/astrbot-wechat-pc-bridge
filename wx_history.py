@@ -2,9 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
-import hashlib
 import re
-import sqlite3
 import time
 
 
@@ -20,10 +18,10 @@ def clean(text):
 
 
 @contextmanager
-def group_table(reader, group, name, keys):
-    from wx_crypto.reader_snapshot import fingerprint, snapshot
+def group_table(reader, group, name, keys, since=None):
+    from wx_crypto.reader_snapshot import fingerprint, message_table, snapshot
 
-    table = "Msg_" + hashlib.md5(group.encode(), usedforsecurity=False).hexdigest()
+    table = message_table(group)
     with ExitStack() as opened:
         for attempt in range(2):
             try:
@@ -34,29 +32,44 @@ def group_table(reader, group, name, keys):
                 if str(exc) != "snapshot_changed" or attempt:
                     raise RuntimeError("history_snapshot_unavailable") from exc
         available = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
-        if available:
+        if available and (since is None or db.execute(
+                f"SELECT 1 FROM {table} WHERE create_time>=? LIMIT 1", (since,)).fetchone()):
             yield db, table
             return
     yield None, table
 
 
-def quoted_document(reader, chat, server):
-    from wx_crypto.app_metadata import document_metadata
+def _sources(reader):
     from wx_crypto.reader_snapshot import read_keys
 
-    keys = read_keys()
-    for name in reader.shards():
-        if name not in keys:
-            continue
+    keys, shards = read_keys(), list(reader.shards())
+    if any(name not in keys for name in shards):
+        raise RuntimeError("history_snapshot_unavailable")
+    return keys, shards
+
+
+def quoted_document(reader, chat, server):
+    from wx_crypto.app_metadata import document_metadata
+
+    from wx_reader import is_recall
+
+    keys, shards = _sources(reader)
+    document = None
+    for name in shards:
         with group_table(reader, chat, name, keys) as (db, table):
             if db is None:
                 continue
-            row = db.execute(f'''SELECT m.create_time,n.user_name,m.local_type,m.message_content,m.compress_content
-                FROM {table} m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
-                WHERE m.server_id=? AND m.local_type & 4294967295=49 LIMIT 1''', (server,)).fetchone()
-            if row:
-                return document_metadata(row[1], row[0], row[2] >> 32, *row[3:])
-    return None
+            for created, sender, kind, body, compressed in db.execute(f"""
+                    SELECT m.create_time,n.user_name,m.local_type,m.message_content,m.compress_content
+                    FROM {table} m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
+                    WHERE m.server_id=? AND (m.local_type=10000 OR (m.local_type & 0xFFFFFFFF)=49)
+                    ORDER BY m.local_id DESC""", (server,)):
+                if kind == 10000:
+                    if is_recall(body, compressed):
+                        return None
+                elif document is None:
+                    document = document_metadata(sender, created, kind >> 32, body, compressed)
+    return document
 
 
 def rows(db, table, start, end, cap, ascending=False, anchor=None):
@@ -115,7 +128,6 @@ def summarize(row, names, reply_lookup=None):
 
 
 def group_history(reader, group, hours, limit, keyword=None, *, now=None):
-    from wx_crypto.reader_snapshot import read_keys
     from wx_reader import is_recall
 
     if not group or not group.endswith("@chatroom") or group not in reader.config["allowed_groups"]:
@@ -126,37 +138,47 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
     end = int(time.time() if now is None else now)
     start = end - hours * 3600
     needle = (keyword or "").strip().casefold()
-    keys = read_keys()
-    shards = [shard for shard in reader.shards() if shard in keys]
+    keys, shards = _sources(reader)
     names = dict(reader.nicknames)
     names.update({member: card for (chat, member), card in reader.cards.copy().items() if chat == group and card})
     found = {}
-    hits = {}
+    hits, quoted, withdrawn = {}, {}, set()
+    max_hits = min(5, max(1, limit // 3))
+
+    def note_recalls(db, table):
+        records = db.execute(f"""SELECT server_id,message_content,compress_content FROM {table}
+            WHERE create_time>=? AND local_type=10000 AND server_id>0""", (start,))
+        withdrawn.update(server for server, body, compressed in records if is_recall(body, compressed))
 
     def lookup(server, sources):
-        first = None
+        if server in withdrawn:
+            return None
+        # note_recalls has already checked every snapshot used for this lookup.
         for _, db, table in sources:
             row = db.execute(f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
                 m.local_type,m.message_content,m.compress_content FROM {table} m
                 LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
-                WHERE m.server_id=? ORDER BY m.local_id DESC LIMIT 1""", (server,)).fetchone()
-            if row is None:
-                continue
-            if row[4] == 10000 and is_recall(*row[5:]):
-                return None
-            if first is None:
-                first = row
-        return first
+                WHERE m.server_id=? AND m.create_time BETWEEN ? AND ?
+                ORDER BY m.local_id DESC LIMIT 1""", (server, start, end)).fetchone()
+            if row is not None:
+                return row
+        return None
 
     def collect(source, windows, cap, target, match=False, ascending=False, *, sources=None):
         shard, db, table = source
         def reply_lookup(server):
-            return lookup(server, sources if sources is not None else (source,))
+            original = lookup(server, sources if sources is not None else (source,))
+            if original and not needle:
+                # In streaming mode a later shard can still retract the quoted body.
+                quoted[key] = server, clean(summarize(row, names)[2])[:1000]
+            return original
+
+        initial = len(target)
 
         for low, high, anchor in windows:
             for row in rows(db, table, low, high, cap, ascending, anchor):
                 key = ("server", row[0]) if row[0] else (shard, row[1])
-                if key in target:
+                if key in target or row[0] in withdrawn:
                     continue
                 entry = summarize(row, names, reply_lookup)
                 if entry is None:
@@ -167,17 +189,20 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
                     continue
                 if text := clean(raw)[:1000]:
                     target[key] = (stamp, row[1], shard, name, text, matched)
+                    if match and len(target) - initial >= max_hits:
+                        return  # DESC scan, no older hit can outrank these anchors.
 
     if needle:
         with ExitStack() as opened:
             snapshots = []
             for shard in shards:
-                db, table = opened.enter_context(group_table(reader, group, shard, keys))
+                db, table = opened.enter_context(group_table(reader, group, shard, keys, start))
                 if db is not None:
+                    note_recalls(db, table)
                     snapshots.append((shard, db, table))
             for source in snapshots:
                 collect(source, [(start, end, None)], 12_000, hits, match=True, sources=snapshots)
-            anchors = sorted(hits.values(), reverse=True)[:min(5, max(1, limit // 3))]
+            anchors = sorted(hits.values(), reverse=True)[:max_hits]
             if not anchors:
                 return "所选时间内未找到该关键词。"
             # Use the same snapshots for both windows around each global anchor.
@@ -203,7 +228,13 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
         for shard in shards:
             with group_table(reader, group, shard, keys) as (db, table):
                 if db is not None:
+                    note_recalls(db, table)
                     collect((shard, db, table), [(start, end, None)], limit * 5, found)
+        for server in withdrawn:
+            found.pop(("server", server), None)
+        for key, (server, plain) in quoted.items():
+            if server in withdrawn and key in found:
+                found[key] = (*found[key][:4], plain, False)
         chosen = sorted(found.values(), reverse=True)[:limit]
     lines = []
     for stamp, _, _, name, body, matched in sorted(chosen):

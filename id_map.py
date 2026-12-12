@@ -6,6 +6,13 @@ class IdMap:
     def __init__(self, path, config):
         self.first_id = config.get("id_map_start_id", FIRST_ID)
         self.db = sqlite3.connect(path)
+        try:
+            self._setup(config)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _setup(self, config):
         self.db.executescript("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL;")
         self.users = {**config.get("private_ids", {}), config["bot_wxid"]: config["bot_self_id"], **config["owner_wxids"]}
         self.fixed = {num: wxid for wxid, num in self.users.items()}
@@ -49,13 +56,15 @@ class IdMap:
             self.db.execute("INSERT INTO ids(num,kind,wxid) VALUES (?,?,?)", (num, kind, wxid))
             return num
 
-    def quote_id(self, chat, server):
+    def quote_id(self, chat, server, *, create=True):
         # Negative IDs are reserved for source references with no retained message body.
         source = f"{chat}:{server}"
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO ids SELECT COALESCE(MIN(num)-1,-1),'quote',?"
-                            " FROM ids WHERE num<0", (source,))
-            return self.db.execute("SELECT num FROM ids WHERE kind='quote' AND wxid=?", (source,)).fetchone()[0]
+        if create:
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO ids SELECT COALESCE(MIN(num)-1,-1),'quote',?"
+                                " FROM ids WHERE num<0", (source,))
+        row = self.db.execute("SELECT num FROM ids WHERE kind='quote' AND wxid=?", (source,)).fetchone()
+        return row[0] if row else None
 
     def to_wxid(self, kind, num_id):
         if kind == "user" and num_id in self.fixed:

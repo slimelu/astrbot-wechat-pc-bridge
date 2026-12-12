@@ -31,22 +31,24 @@ def accounts(config, *, for_binding=False):
     except (ValueError, KeyError, OSError, RuntimeError):
         keys = {}
     rows = []
+    parents = _weixin_parents()
     for folder in runtime.account_folders(config.get("xwechat_files_dir")):
         root = folder / "db_storage"
         bot = runtime.folder_account(folder.name)
         shards = {Path(name).name: probe_shard(root / name, keys.get(name)) for name in SHARDS}
         label = "••••" + bot[-4:]
         required = [shards[Path(name).name] for name in (SHARDS[0], CONTACT)]
-        row = {"id": hashlib.sha256(str(folder).casefold().encode()).hexdigest(), "label": label,
+        selector = hashlib.sha256(str(folder).casefold().encode()).hexdigest()
+        row = {"id": selector, "label": label,
                "nickname": "", "data_dir": "…/db_storage", "db_ok": all(s["readable"] for s in required),
                "key_ok": all(s["matched"] for s in required), "active": bot == config.get("bot_wxid"),
-               "last_seen": None, "folder": folder.name, "account": bot, "running": bool(account_pids(root)[0]), "shards": shards,
-               "selector": hashlib.sha256(str(folder).casefold().encode()).hexdigest(),
+               "last_seen": None, "folder": folder.name, "account": bot, "running": bool(account_pids(root, parents=parents)[0]), "shards": shards,
+               "selector": selector,
                "location": ("文档" if folder.parent == Path.home() / "Documents/xwechat_files" else "本机数据目录")}
         if for_binding:
             row["parent"] = str(folder.parent)
         rows.append(row)
-    pids = sorted(_weixin_parents())
+    pids = sorted(parents)
     return {"weixin_running": bool(pids), "pids": pids, "processes": len(pids), "items": rows}
 
 
@@ -54,17 +56,22 @@ def contacts(bridge, query, page, kind="all", limit=30):
     reader = bridge.reader
     names, notes, nicks = reader.names, reader.remarks, reader.nicknames
     q = query.casefold().strip()
-    rows = []
+    start = (page - 1) * limit
+    total, rows = 0, []
     for peer in sorted(names.keys() | notes.keys() | nicks.keys()):
         peer_type = "group" if peer.endswith("@chatroom") else "private"
         if kind not in ("all", peer_type):
             continue
         item = {"type": peer_type, "id": peer, "name": names.get(peer, ""), "remark": notes.get(peer, ""),
                 "nickname": nicks.get(peer, "")}
-        if any(q in field.casefold() for field in item.values()):
-            rows.append(item)
-    start = (page - 1) * limit
-    return {"items": rows[start:start + limit], "total": len(rows), "available": bool(names or notes or nicks)}
+        if not q or any(q in field.casefold() for field in item.values()):
+            if start <= total < start + limit:
+                rows.append(item)
+            total += 1
+    return {"items": rows, "total": total, "available": bool(names or notes or nicks)}
+
+
+_LOG_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),([0-9]{3}) (INFO|WARNING|ERROR|CRITICAL) (.*)$")
 
 
 def logs(path, level):
@@ -75,17 +82,20 @@ def logs(path, level):
             size = stream.seek(0, 2)
             stream.seek(max(0, size - 65536))
             if size > 65536:
-                stream.readline()
+                stream.readline(65536)
             lines = stream.read(65536).decode("utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return []
     rows = []
     previous = 0
     for line in lines:
-        match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),([0-9]{3}) (INFO|WARNING|ERROR|CRITICAL) (.*)$", line)
+        match = _LOG_LINE.match(line)
         if match:
             at, millis, severity, msg = match.groups()
-            stamp = datetime.fromisoformat(at).timestamp()
+            try:
+                stamp = datetime.fromisoformat(at).timestamp()
+            except (OSError, OverflowError, ValueError):
+                continue
             previous = max(previous + 1, (int(stamp) * 1000 + int(millis)) * 1024)
             severity = {"WARNING": "WARN", "CRITICAL": "ERROR"}.get(severity, severity)
             if not level or severity == level:

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 import hashlib
@@ -19,7 +20,8 @@ import subprocess
 from pathlib import Path
 import socket
 import struct
-from threading import Lock
+import stat
+from threading import BoundedSemaphore, Lock
 from time import monotonic, time
 from uuid import uuid4
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -45,6 +47,7 @@ MAX_PIXELS = 25_000_000
 WXGF_UNAVAILABLE = object()
 _WXGF_CACHE = OrderedDict()
 _WXGF_CACHE_LOCK = Lock()
+_PIL_IMPORT_LOCK = Lock()
 DAT_V1 = b"\x07\x08V1\x08\x07"
 DAT_V2 = b"\x07\x08V2\x08\x07"
 IMAGE_MAGIC = {
@@ -98,6 +101,10 @@ def decrypt_dat(raw: bytes, aes_key: bytes | None, xor_key: int | None) -> tuple
     return decoded
 
 
+def _xor(data, key):
+    return data.translate(bytes(b ^ key for b in range(256)))
+
+
 def _decrypt_dat(raw: bytes, aes_key: bytes | None, xor_key: int | None) -> tuple[bytes, str] | None:
     if xor_key is not None and not 0 <= xor_key <= 255:
         return None
@@ -115,7 +122,7 @@ def _decrypt_dat(raw: bytes, aes_key: bytes | None, xor_key: int | None) -> tupl
         if padded[a:] != bytes([pad]) * pad:
             return None
         tail = len(raw) - x
-        plain = padded[:a] + raw[end:tail] + (bytes(b ^ xor_key for b in raw[tail:]) if x else b"")
+        plain = padded[:a] + raw[end:tail] + (_xor(raw[tail:], xor_key) if x else b"")
     else:
         if not raw:
             return None
@@ -125,7 +132,7 @@ def _decrypt_dat(raw: bytes, aes_key: bytes | None, xor_key: int | None) -> tupl
         for key in candidates:
             prefix = bytes(b ^ key for b in raw[:12])
             if ext := ("wxgf" if prefix.startswith(b"wxgf") else image_ext(prefix)):
-                return bytes(b ^ key for b in raw), ext
+                return _xor(raw, key), ext
         return None
     ext = "wxgf" if plain.startswith(b"wxgf") else image_ext(plain)
     return (plain, ext) if ext else None
@@ -152,38 +159,47 @@ def _cache_dir(name):
 def cleanup_media():
     cutoff = time() - 3600
     for name in ("inbound_media", "outbound_media", "inbound_voice"):
-        folder = DATA / "tmp" / name
         try:
-            for path in folder.iterdir():
-                try:
-                    if path.is_file() and path.stat().st_mtime < cutoff:
-                        path.unlink()
-                except OSError:
-                    continue
+            with os.scandir(DATA / "tmp" / name) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
+                            os.unlink(entry.path)
+                    except OSError:
+                        continue
         except FileNotFoundError:
             pass
         except OSError:
             logging.warning("临时图片目录清理失败")
-
-    folder = DATA / "tmp/emoticons"
     files = []
     try:
-        for path in folder.glob("emoticon_*.png"):
-            try:
-                stat = path.stat()
-                files.append((stat.st_mtime_ns, stat.st_size, path))
-            except FileNotFoundError:
-                continue
-        size = sum(item[1] for item in files)
-        count = len(files)
-        for _, length, path in sorted(files):
-            if count <= MAX_EMOTICON_FILES and size <= MAX_EMOTICON_CACHE:
-                break
-            path.unlink(missing_ok=True)
-            size -= length
-            count -= 1
+        with os.scandir(DATA / "tmp/emoticons") as entries:
+            for entry in entries:
+                if not entry.name.startswith("emoticon_") or not entry.name.endswith(".png"):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode):
+                        files.append((info.st_mtime_ns, info.st_size, entry.path))
+                except OSError:
+                    continue
+    except FileNotFoundError:
+        return
     except OSError:
         logging.warning("表情缓存清理失败")
+        return
+    size, count = sum(item[1] for item in files), len(files)
+    if count <= MAX_EMOTICON_FILES and size <= MAX_EMOTICON_CACHE:
+        return
+    for _, length, path in sorted(files):
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            continue
+        size -= length
+        count -= 1
+        if count <= MAX_EMOTICON_FILES and size <= MAX_EMOTICON_CACHE:
+            break
 
 
 def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = True):
@@ -208,13 +224,13 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
             try:
                 with path.open("rb") as src:
                     stat = os.fstat(src.fileno())
-                    stamp = stat.st_size, stat.st_mtime_ns
+                    stamp = stat.st_size, stat.st_mtime_ns, stat.st_ino
                     cache_key = path, DATA, aes, xor
                     with _WXGF_CACHE_LOCK:
                         cached = _WXGF_CACHE.get(cache_key)
                         if cached is not None:
                             _WXGF_CACHE.move_to_end(cache_key)
-                    if cached is not None and cached[0] == stamp and cached[1].is_file():
+                    if cached is not None and cached[0] == stamp:
                         try:
                             os.utime(cached[1])
                         except FileNotFoundError:
@@ -227,7 +243,7 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
                     plain, ext = decoded
                     if ext == "wxgf":
                         latest = os.fstat(src.fileno())
-                        if stamp != (latest.st_size, latest.st_mtime_ns):
+                        if stamp != (latest.st_size, latest.st_mtime_ns, latest.st_ino):
                             continue
                 transcoded = ext == "wxgf"
                 if transcoded:
@@ -240,9 +256,10 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
                     ext = "png"
                 folder = _cache_dir("inbound_media")
                 out = folder / (hashlib.sha1(plain).hexdigest() + "." + ext)
-                if not out.exists():
+                try:
+                    os.utime(out)
+                except FileNotFoundError:
                     atomic_write(out, plain)
-                os.utime(out)
                 if transcoded:
                     with _WXGF_CACHE_LOCK:
                         _WXGF_CACHE[cache_key] = stamp, out
@@ -325,12 +342,30 @@ def cached_emoticon_path(digest):
         return None
     out = DATA / "tmp/emoticons" / f"emoticon_{digest.lower()}.png"
     try:
-        if out.is_file() and 0 < out.stat().st_size <= MAX_EMOTICON_PNG:
+        info = out.stat()
+        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_EMOTICON_PNG:
             os.utime(out)
             return out
     except OSError:
         pass
     return None
+
+
+# A cancelled download may leave getaddrinfo running after its loop closes.
+_dns_slots = BoundedSemaphore(4)
+
+
+class _DownloadExecutor(ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        if not _dns_slots.acquire(blocking=False):
+            raise OSError("CDN resolver busy")
+        try:
+            job = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            _dns_slots.release()
+            raise
+        job.add_done_callback(lambda _: _dns_slots.release())
+        return job
 
 
 class _EmoticonResolver(ThreadedResolver):
@@ -432,6 +467,7 @@ def cache_emoticon(account, digest, aeskey, length, *, urls=(), load_db=None):
             if not png and (urls or db_urls):
                 # Closing this worker's event loop does not wait for a stalled OS DNS lookup.
                 with closing(asyncio.new_event_loop()) as loop:
+                    loop.set_default_executor(_DownloadExecutor(max_workers=2, thread_name_prefix="wx-cdn"))
                     png = loop.run_until_complete(download_emoticon((*urls, *db_urls), (aeskey, db_key), length, digest))
         if png:
             atomic_write(out, png)
@@ -548,28 +584,31 @@ def _media_site_packages():
 
 
 def webp_png(raw, *, white_background=False):
-    # Load Pillow in this process, borrowing the selected environment if needed.
-    packages = _media_site_packages()
-    path = str(packages)
-    added = packages.is_dir() and path not in sys.path
-    if added:
-        sys.path.append(path)
     try:
         from PIL import Image
-    finally:
-        if added and path in sys.path:
-            sys.path.remove(path)
+    except ImportError:
+        # Serialize the optional fallback only. Normal conversions never touch sys.path.
+        with _PIL_IMPORT_LOCK:
+            packages = _media_site_packages()
+            path = str(packages)
+            if not packages.is_dir() or path in sys.path:
+                raise
+            sys.path.append(path)
+            try:
+                from PIL import Image
+            finally:
+                sys.path.remove(path)
     try:
         with Image.open(BytesIO(raw)) as image:
             if image.width * image.height > MAX_PIXELS:
                 raise ValueError("image dimensions too large")
             with _CappedBuffer(MAX_EMOTICON_PNG if white_background else MAX_IMAGE) as out:
                 if white_background:
-                    frame = image.convert("RGBA")
-                    frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
-                    white = Image.new("RGB", frame.size, "white")
-                    white.paste(frame, mask=frame.getchannel("A"))
-                    white.save(out, format="PNG")
+                    with image.convert("RGBA") as frame:
+                        frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                        with Image.new("RGB", frame.size, "white") as white:
+                            white.paste(frame, mask=frame.getchannel("A"))
+                            white.save(out, format="PNG")
                 else:
                     image.save(out, format="PNG")
                 return out.getvalue()

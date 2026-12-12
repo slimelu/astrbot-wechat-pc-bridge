@@ -200,10 +200,14 @@ def decrypt_snapshot(database: bytes, key: bytes, wal: bytes | None = None) -> S
             pending[frame.page_number] = _decrypt_authenticated(
                 frame.data, enc_key, salt, mac_key, frame.page_number, explicit)
             if frame.database_pages:
-                pages.update(pending)
-                pending.clear()
                 size = frame.database_pages
-                pages = {number: page for number, page in pages.items() if number <= size}
+                # A validated commit is dense. Touch only the truncated tail and dirty pages.
+                for number in range(size + 1, len(pages) + 1):
+                    del pages[number]
+                for number, page in pending.items():
+                    if number <= size:
+                        pages[number] = page
+                pending.clear()
                 # Positive unique keys, all <= size, so count==size proves no
                 # holes. Check before allocating any size-controlled buffer.
                 if len(pages) != size:

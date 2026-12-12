@@ -922,7 +922,7 @@ def test_group_history_matches_raw_body_then_redacts(monkeypatch):
     reader = SimpleNamespace(config={"allowed_groups": [group]}, shards=lambda: ["test"],
                              nicknames={}, cards={})
     monkeypatch.setattr(reader_snapshot, "read_keys", lambda: {"test": object()})
-    monkeypatch.setattr(wx_history, "group_table", lambda *_: nullcontext((object(), "test")))
+    monkeypatch.setattr(wx_history, "group_table", lambda *_: nullcontext((Mock(execute=lambda *_: ()), "test")))
     monkeypatch.setattr(wx_history, "rows", lambda *args: [row])
 
     output = wx_history.group_history(reader, group, 1, 6, hidden, now=60)
@@ -958,3 +958,509 @@ def test_restored_window_class_accepts_only_qt_icon_variants(cls, expected):
     assert wx_sender.check_restored((12, window, False), (12, 2), "fixture-title") is expected
     assert not wx_sender.check_restored((12, window, False), (12, 3), "fixture-title")
     assert not wx_sender.check_restored((12, window, False), (12, 2), "other-title")
+
+
+@pytest.mark.parametrize("phase", ["before_edit", "after_edit", "before_rollback", "writing"])
+def test_uia_rechecks_draft_after_guard(monkeypatch, tmp_path, phase, uia_target):
+    value, button = uia_target
+    import wx_desktop
+    stamp = [1]
+    monkeypatch.setattr(wx_desktop, "human_input_stamp", lambda **_: stamp[0])
+    checks = 0
+
+    def guard():
+        nonlocal checks
+        checks += 1
+        if phase == "writing":
+            if checks == 2:
+                value.Value = "human"
+                stamp[0] += 1
+            return True
+        if phase == "before_edit" or value.Value:
+            if phase == "before_rollback":
+                stamp[0] += 1
+                return False
+            value.Value = "human"
+        return True
+
+    with pytest.raises(wx_sender.SendFailure):
+        wx_sender.send_uia(tmp_path, "sample", "title", "bot", guard)
+    button.GetInvokePattern.return_value.Invoke.assert_not_called()
+    assert value.Value == ("bot" if phase == "before_rollback" else "human")
+
+
+@pytest.fixture
+def uia_target(monkeypatch):
+    from contextlib import nullcontext
+
+    value = Mock(Value="", IsReadOnly=False)
+    value.SetValue.side_effect = lambda text: setattr(value, "Value", text)
+    edit = Mock(IsEnabled=True, IsOffscreen=False)
+    edit.GetValuePattern.return_value = value
+    button = Mock(IsEnabled=True, IsOffscreen=False)
+    monkeypatch.setattr(wx_sender.auto, "UIAutomationInitializerInThread", nullcontext)
+    monkeypatch.setattr(wx_sender, "find_group_window", lambda *_: (12, object(), True))
+    monkeypatch.setattr(wx_sender, "controls", lambda _: ([edit], [button]))
+    monkeypatch.setattr(wx_sender.user32, "GetForegroundWindow", lambda: 12)
+    monkeypatch.setattr(wx_sender, "_idle_for_post", lambda _: True)
+    return value, button
+
+
+@pytest.mark.parametrize("state", ["locked", "unconfirmed", "recent", "unlock", "new_input", "mouse", "click"])
+def test_uia_background_input_policy(tmp_path, monkeypatch, uia_target, state):
+    import wx_desktop as d
+    value, button = uia_target
+    tick, locked = [2000 if state == "recent" else 100], [state != "unconfirmed"]
+    reading = [(object(), 1, 2) if state in {"mouse", "click"} else None]
+    monkeypatch.setattr(wx_sender.user32, "GetForegroundWindow", lambda: 23)
+    monkeypatch.setattr(d, "human_input_stamp", lambda **_: reading[0])
+    monkeypatch.setattr(d, "_session_locked", lambda: locked[0])
+    monkeypatch.setattr(d, "_raw_input_tick", lambda: (tick[0], True))
+    monkeypatch.setattr(d.kernel, "GetTickCount", lambda: 4000)
+
+    def guard():
+        if value.Value:
+            if state == "unlock":
+                locked[0] = False
+            if state == "new_input":
+                tick[0] = 4000
+            if state in {"mouse", "click"}:
+                reading[0] = (reading[0][0], 3, 4 if state == "click" else 2)
+        return True
+
+    if state in {"locked", "mouse"}:
+        assert wx_sender.send_uia(tmp_path, "sample", "title", "bot", guard)
+        button.GetInvokePattern.return_value.Invoke.assert_called_once()
+    else:
+        with pytest.raises(wx_sender.SendFailure):
+            wx_sender.send_uia(tmp_path, "sample", "title", "bot", guard)
+        button.GetInvokePattern.return_value.Invoke.assert_not_called()
+        assert value.Value == ("bot" if state in {"unlock", "new_input", "click"} else "")
+
+
+def test_submit_guard_cannot_dispatch_after_takeover(postmessage_window, tmp_path, monkeypatch):
+    import wx_desktop
+    desktop, _, _ = postmessage_window
+    stamp = [1]
+    monkeypatch.setattr(wx_desktop, "human_input_stamp", lambda **_: stamp[0])
+    wx_sender._FOCUSED_HWNDS[42] = 1
+
+    def active():
+        return True
+
+    def submitting(ready):
+        desktop.GetForegroundWindow.return_value = 42
+        stamp[0] += 1
+        wx_sender.observe_foreground()
+        desktop.GetForegroundWindow.return_value = 24
+        return ready()
+
+    active.submitting = submitting
+    assert not wx_sender.send_postmessage(tmp_path, 42, "AB", active)
+    assert posted_messages(desktop) == POST_KEYS[:2]
+
+
+@pytest.mark.asyncio
+async def test_sender_never_recovers_a_dispatched_message_and_releases_task(monkeypatch, tmp_path):
+    from time import monotonic
+
+    def submit(*args, **kwargs):
+        assert args[-1].submitting()
+        raise wx_sender.WindowMissing("lost after submit")
+
+    sender = wx_sender.Sender(tmp_path, 0, Mock(side_effect=submit))
+    monkeypatch.setattr(sender, "ensure_window", Mock(return_value=True))
+    await sender.send("chat", "title", "hello", monotonic() + 5)
+    sender.ensure_window.assert_not_called()
+    sender.worker.assert_called_once()
+    assert sender.pending is None
+
+
+@pytest.mark.asyncio
+async def test_sender_expires_before_pacing_cannot_block_other_chats(tmp_path, monkeypatch):
+    from time import monotonic
+    from unittest.mock import AsyncMock
+
+    sender = wx_sender.Sender(tmp_path, 60, Mock(return_value=True))
+    sender.last["chat"] = monotonic()
+    pause = AsyncMock()
+    monkeypatch.setattr(wx_sender.asyncio, "sleep", pause)
+    assert not await sender.send("chat", "title", "hello", monotonic() + 1)
+    pause.assert_not_awaited()
+    sender.worker.assert_not_called()
+
+
+@pytest.fixture
+def paste_target(monkeypatch):
+    import wx_desktop as d
+
+    api = Mock()
+    api.GetForegroundWindow.return_value = 9
+    api.GetClipboardSequenceNumber.return_value = 7
+    stamp, keys = [1], []
+    monkeypatch.setattr(d, "user32", api)
+    monkeypatch.setattr(d, "human_input_stamp", lambda **_: stamp[0])
+    monkeypatch.setattr(d, "pc_is_truly_idle", lambda *_: (True, "idle"))
+    monkeypatch.setattr(d, "_notification_blocked", lambda: None)
+    monkeypatch.setattr(d, "_keyboard_idle", lambda _: True)
+    monkeypatch.setattr(d, "_snapshot_clipboard", lambda: [])
+    monkeypatch.setattr(d, "_write_clipboard_items", Mock())
+    monkeypatch.setattr(d, "sleep", Mock())
+    monkeypatch.setattr(d, "_send_keys", lambda events, _: keys.append(events) or True)
+    return d, stamp, keys
+
+
+@pytest.mark.parametrize("expires", [False, True, "target_changed"])
+def test_paste_takeover_before_enter_or_rollback(tmp_path, paste_target, expires):
+    d, stamp, keys = paste_target
+    allowed = True
+
+    def valid():
+        nonlocal allowed
+        if keys and expires == "target_changed":
+            allowed = False
+        return True
+
+    def active():
+        if keys and expires != "target_changed":
+            stamp[0] += 1
+            return not expires
+        return allowed
+
+    assert not d._paste(9, Mock(), [tmp_path / "sample.png"], 0, active, target_valid=valid)[0]
+    assert keys[0][0] == (0x11, 0)
+    assert not any(key == 0x0D for events in keys for key, _ in events)
+    if expires != "target_changed":
+        assert len(keys) == 1
+
+
+def test_monitor_shutdown_does_not_restart_from_stale_worker(monkeypatch, tmp_path):
+    import wx_desktop as d
+
+    monkeypatch.setattr(d, "DATA", tmp_path)
+    monitor = d._InputMonitor()
+    monkeypatch.setattr(d, "_INPUT_MONITOR", monitor)
+    monkeypatch.setattr(d, "start_input_monitor", Mock())
+
+    def stale():
+        d._INPUT_MONITOR = None
+        return False
+
+    monkeypatch.setattr(monitor.thread, "is_alive", stale)
+    assert not d._keyboard_idle(0)
+    d.start_input_monitor.assert_not_called()
+
+
+def test_monitor_invalidation_wins_over_inflight_publish(monkeypatch, tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import wx_desktop as d
+
+    monkeypatch.setattr(d, "DATA", tmp_path)
+    monkeypatch.setattr(d, "_desktop_locked", lambda: False)
+    monitor = d._InputMonitor()
+    monitor.monitor_ready = True
+    writing, invalidating = Event(), Event()
+    original = d.atomic_write
+
+    def write(path, data):
+        if json.loads(data)["updated_at"]:
+            writing.set()
+            assert invalidating.wait(2)
+            # Give the invalidation a chance to finish if the two writers are not serialized.
+            invalidated.wait(0.08)
+        original(path, data)
+
+    def invalidate():
+        invalidating.set()
+        monitor._invalidate_state(preserve_last=True)
+        invalidated.set()
+
+    invalidated = Event()
+    monkeypatch.setattr(d, "atomic_write", write)
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(monitor._publish)
+        assert writing.wait(2)
+        b = pool.submit(invalidate)
+        a.result(timeout=2)
+        b.result(timeout=2)
+    assert json.loads(monitor.state_file.read_bytes())["updated_at"] == 0
+
+
+def test_failed_thread_detach_still_detaches_foreground(monkeypatch):
+    import wx_desktop as d
+
+    api = Mock()
+    api.GetForegroundWindow.return_value = 7
+    api.SetForegroundWindow.return_value = False
+    api.GetWindowThreadProcessId.side_effect = [17, 19]
+    api.AttachThreadInput.side_effect = [True, True, OSError(), True]
+    monkeypatch.setattr(d, "user32", api)
+    monkeypatch.setattr(d.kernel, "GetCurrentThreadId", lambda: 15)
+    monkeypatch.setattr(d, "_send_keys", Mock())
+    with pytest.raises(OSError):
+        d._activate_window(9, 7, lambda: True)
+    assert api.AttachThreadInput.call_args.args == (15, 17, False)
+
+
+def test_locked_emoticon_does_not_block_cache_eviction(monkeypatch, tmp_path):
+    import os
+
+    monkeypatch.setattr(wx_media, "DATA", tmp_path)
+    monkeypatch.setattr(wx_media, "MAX_EMOTICON_FILES", 1)
+    folder = tmp_path / "tmp/emoticons"
+    folder.mkdir(parents=True)
+    paths = [folder / f"emoticon_{i}.png" for i in range(3)]
+    for i, path in enumerate(paths):
+        path.write_bytes(b"img")
+        os.utime(path, (100 + i, 100 + i))
+    original = Path.unlink
+
+    def locked(path, *args, **kwargs):
+        if path == paths[0]:
+            raise PermissionError()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    wx_media.cleanup_media()
+    assert list(folder.iterdir()) == paths[:1]
+
+
+def test_successful_atomic_write_needs_no_second_delete(tmp_path, monkeypatch):
+    from wx_files import atomic_write
+
+    monkeypatch.setattr(Path, "unlink", Mock(side_effect=AssertionError("deleted after move")))
+    target = tmp_path / "status"
+    atomic_write(target, b"value")
+    assert target.read_bytes() == b"value"
+
+
+def test_split_long_prose_preserves_urls_and_unicode_boundaries():
+    from onebot_text import split_wechat_text
+
+    url = "https://example.org/" + "x" * 320
+    text = ("👋 welcome. " + "节" * 103 + "\n" + url + "\n\n") * 180
+    parts = split_wechat_text(text, limit=127)
+    assert "".join(parts) == text.strip()
+    assert sum(part.count(url) for part in parts) == 180
+    assert all(len(part) <= 127 or url in part for part in parts)
+
+
+def test_restart_manager_bounds_repeated_resize_and_ends_session(monkeypatch):
+    api = Mock()
+    api.RmStartSession.return_value = api.RmRegisterResources.return_value = 0
+
+    def growing(session, needed, *args):
+        needed._obj.value += 1
+        assert needed._obj.value <= 4
+        return 234
+
+    api.RmGetList.side_effect = growing
+    monkeypatch.setattr(wx_sender.c, "WinDLL", lambda _: api)
+    with pytest.raises(OSError, match="RmGetList"):
+        wx_sender._restart_manager_pids(["test.db"])
+    api.RmEndSession.assert_called_once()
+
+
+def test_uia_does_not_commit_before_potentially_blocking_draft_check(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import wx_desktop
+
+    allowed = True
+
+    class Value:
+        IsReadOnly = False
+        text = ""
+
+        @property
+        def Value(self):
+            nonlocal allowed
+            if self.text:
+                allowed = False  # The worker timed out during this COM round trip.
+            return self.text
+
+        def SetValue(self, text):
+            self.text = text
+
+    value = Value()
+    edit = Mock(IsEnabled=True, IsOffscreen=False)
+    edit.GetValuePattern.return_value = value
+    button = Mock(IsEnabled=True, IsOffscreen=False)
+    monkeypatch.setattr(wx_sender.auto, "UIAutomationInitializerInThread", nullcontext)
+    monkeypatch.setattr(wx_sender, "find_group_window", lambda *_: (1, object(), True))
+    monkeypatch.setattr(wx_sender, "controls", lambda _: ([edit], [button]))
+    monkeypatch.setattr(wx_sender, "_idle_for_post", lambda _: True)
+    monkeypatch.setattr(wx_desktop, "human_input_stamp", lambda **_: 1)
+    committed = []
+
+    def active():
+        return allowed
+
+    def submit(ready):
+        if not allowed or not ready():
+            return False
+        committed.append(True)
+        return True
+
+    active.submitting = submit
+    with pytest.raises(wx_sender.SendFailure):
+        wx_sender.send_uia(tmp_path, "sample", "title", "bot", active)
+    assert not committed
+    button.GetInvokePattern.return_value.Invoke.assert_not_called()
+
+
+def test_emoticon_dns_slots_outlive_cancelled_download_loops(monkeypatch):
+    from threading import BoundedSemaphore, Event
+
+    slot, unblock = BoundedSemaphore(1), Event()
+    monkeypatch.setattr(wx_media, "_dns_slots", slot)
+    stalled = wx_media._DownloadExecutor(max_workers=1)
+    future = stalled.submit(unblock.wait, 3)
+    stalled.shutdown(wait=False)
+    with wx_media._DownloadExecutor(max_workers=1) as next_loop:
+        try:
+            with pytest.raises(OSError):
+                next_loop.submit(int)
+        finally:
+            unblock.set()
+            stalled.shutdown()
+        assert future.result()
+        assert next_loop.submit(int).result(1) == 0
+
+
+@pytest.mark.parametrize("stage", ["before", "after", "focus", "takeover"])
+def test_image_paste_safely_handles_focus_and_observation(tmp_path, monkeypatch, paste_target, stage):
+    d, stamp, keys = paste_target
+    edit = Mock(HasKeyboardFocus=stage != "focus")
+    checks = 0
+    monkeypatch.setattr(d, "_db_stamp", Mock(side_effect=[[], OSError()] if stage == "after" else OSError()))
+
+    def valid():
+        nonlocal checks
+        checks += 1
+        if stage == "takeover" and checks == 2:
+            stamp[0] += 1
+        return True
+
+    result = d._paste(9, edit, [tmp_path / "fixture.png"], 0, lambda: True, root=tmp_path, target_valid=valid)
+    if stage in ("before", "after"):
+        assert result == (True, "sent")
+        assert sum(key == 0x0D and flags == 0 for events in keys for key, flags in events) == 1
+    else:
+        assert not result[0] and not keys
+        if stage == "takeover":
+            edit.SetFocus.assert_not_called()
+
+
+def test_monitored_input_recovers_dead_thread_for_background_text(monkeypatch):
+    import wx_desktop as d
+
+    dead = SimpleNamespace(thread=Mock(), monitor_ready=False)
+    dead.thread.is_alive.return_value = False
+    alive = SimpleNamespace(thread=Mock(), monitor_ready=True, last_human_mono=3, last_action_mono=2)
+    monkeypatch.setattr(d, "_INPUT_MONITOR", dead)
+    restart = Mock(side_effect=lambda: setattr(d, "_INPUT_MONITOR", alive))
+    monkeypatch.setattr(d, "start_input_monitor", restart)
+    assert d.human_input_stamp(monitored=True) == (alive, 3, 2)
+    restart.assert_called_once()
+
+
+def test_clipboard_snapshot_caps_total_bytes_across_formats(monkeypatch):
+    import ctypes
+    import wx_desktop as d
+
+    sample = ctypes.create_string_buffer(b"small")
+    api, kernel = Mock(), Mock()
+    api.EnumClipboardFormats.side_effect = [13, 1, 0]
+    kernel.GlobalLock.return_value = ctypes.addressof(sample)
+    kernel.GlobalSize.return_value = 5
+    monkeypatch.setattr(d, "user32", api)
+    monkeypatch.setattr(d, "kernel", kernel)
+    monkeypatch.setattr(d, "MAX_CLIPBOARD_BYTES", 8)
+    assert d._snapshot_clipboard() is None
+    assert kernel.GlobalUnlock.call_count == 2
+    api.EmptyClipboard.assert_not_called()
+
+
+def test_controls_read_uia_type_once_and_ignore_foreign_process(monkeypatch):
+    from unittest.mock import PropertyMock
+
+    root, edit, button, foreign = [Mock(ProcessId=pid) for pid in (3, 3, 3, 4)]
+    edit.AutomationId = "chat_input_field"
+    button.Name = "发送"
+    edit_type = PropertyMock(return_value="EditControl")
+    button_type = PropertyMock(return_value="ButtonControl")
+    type(edit).ControlTypeName = edit_type
+    type(button).ControlTypeName = button_type
+    type(foreign).ControlTypeName = PropertyMock(side_effect=AssertionError("foreign process"))
+    monkeypatch.setattr(wx_sender.auto, "WalkControl", lambda _: [(n, 1) for n in (foreign, edit, button)])
+    assert wx_sender.controls(root) == ([edit], [button])
+    edit_type.assert_called_once()
+    button_type.assert_called_once()
+
+
+@pytest.mark.parametrize("sequence", [0, 8])
+@pytest.mark.parametrize("allowed", [False, True])
+def test_clipboard_replaced_after_paste_never_sends_or_deletes(tmp_path, paste_target, allowed, sequence):
+    d, _, keys = paste_target
+    d.user32.GetClipboardSequenceNumber.side_effect = lambda: sequence if keys else 7
+    result = d._paste(9, Mock(), [tmp_path / "sample.png"], 0, lambda: allowed or not keys)
+    assert result == (False, "clipboard_changed")
+    assert len(keys) == 1 and keys[0][0] == (0x11, 0)
+    d._write_clipboard_items.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_uia_final_takeover_does_not_mark_submit_before_rollback(tmp_path, monkeypatch, uia_target):
+    import time
+    import wx_desktop as d
+
+    value, button = uia_target
+    stamp = [1]
+    after_edit = 0
+    monkeypatch.setattr(d, "human_input_stamp", lambda **_: stamp[0])
+
+    def guard():
+        nonlocal after_edit
+        if value.Value:
+            after_edit += 1
+            if after_edit > 1:
+                stamp[0] += 1
+        return True
+
+    def worker(active):
+        with pytest.raises(wx_sender.SendFailure):
+            wx_sender.send_uia(tmp_path, "sample", "title", "bot", active)
+        return active.submitted.is_set()
+
+    sender = wx_sender.Sender(tmp_path, 0)
+    assert not await sender.run_worker(worker, time.monotonic() + 3, guard=guard)
+    button.GetInvokePattern.return_value.Invoke.assert_not_called()
+    assert value.Value == "bot"
+
+
+@pytest.mark.asyncio
+async def test_rejected_return_clears_submission_before_rollback(postmessage_window, tmp_path):
+    from time import monotonic
+
+    desktop, _, _ = postmessage_window
+    wx_sender._FOCUSED_HWNDS[42] = None
+    sender = wx_sender.Sender(tmp_path, 0)
+
+    def worker(active):
+        def post(_, msg, key, param):
+            if (msg, key) == (0x0100, 13):
+                assert active.submitted.is_set()
+                return False
+            if key == 8:
+                assert not active.submitted.is_set()
+            return True
+
+        desktop.PostMessageW.side_effect = post
+        with pytest.raises(wx_sender.SendFailure):
+            wx_sender.send_postmessage(tmp_path, 42, "AB", active)
+        return active.submitted.is_set()
+
+    assert not await sender.run_worker(worker, monotonic() + 3)
+    assert posted_messages(desktop) == POST_KEYS[:3] + [(0x0100, 8), (0x0101, 8)] * 2
