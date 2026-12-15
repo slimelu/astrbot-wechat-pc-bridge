@@ -91,6 +91,17 @@ def validate(cfg):
         raise ValueError("请填写有效的 ws 或 wss 地址")
 
 
+def approved_contacts(cfg, bridge):
+    peers = dict.fromkeys(cfg.get("allowed_private_wxids", ()))
+    if bridge.ids is not None and cfg["bot_wxid"] == bridge.c["bot_wxid"]:
+        for peer, status in bridge.ids.db.execute("SELECT wxid,status FROM private_acl ORDER BY short_id"):
+            if status == "approved":
+                peers[peer] = None
+            elif status == "ignored":
+                peers.pop(peer, None)
+    return [peer for peer in peers if peer not in cfg["owner_wxids"]]
+
+
 def public_config(cfg, raw, bridge):
     view = {k: cfg.get(k, default) for k, default in DEFAULTS.items()}
     for k in ("owner_wxids", "group_ids"):
@@ -135,7 +146,7 @@ def apply_live(bridge, cfg):
         updated[key] = cfg.get(key, DEFAULTS[key])
     # A group with a new fixed number becomes available under that number after restart.
     mapping = cfg.get("group_ids", {})
-    updated["allowed_groups"] = [p for p in updated["allowed_groups"] if p not in mapping or
+    updated["allowed_groups"] = [p for p in updated["allowed_groups"] if p in bridge.c["allowed_groups"] or p not in mapping or
         bridge.ids.db.execute("SELECT num FROM ids WHERE kind='group' AND wxid=?", (p,)).fetchone() == (mapping[p],)]
     bridge.ids.reserved = set(bridge.ids.fixed) | set(cfg.get("private_ids", {}).values()) | {cfg["bot_self_id"], *cfg["owner_wxids"].values(), *mapping.values()}
     before = set(bridge.c.get("allowed_private_wxids", [])) | set(bridge.c["allowed_groups"])

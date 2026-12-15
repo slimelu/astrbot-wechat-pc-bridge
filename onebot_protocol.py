@@ -11,7 +11,7 @@ from onebot_text import redact_links as redact_links
 LOG = logging.getLogger(__name__)
 FORWARD = {"send_group_forward_msg", "send_private_forward_msg"}
 SEND = {"send_group_msg", "send_private_msg", "send_msg"} | FORWARD
-QUERY = {"get_group_msg_history", "get_msg", "get_forward_msg", "get_wx_finder"}
+QUERY = {"get_group_msg_history", "get_friend_msg_history", "get_image", "get_msg", "get_forward_msg", "get_wx_finder"}
 CQ = re.compile(r"\[CQ:(\w+)((?:,[^\[\]]*)?)\]")
 
 
@@ -40,8 +40,9 @@ def segments(message, auto_escape=False):
             result.append({"type": "text", "data": {"text": decode(message[start:match.start()])}})
         fields = {}
         for item in match[2].split(",")[1:]:
-            key, value = item.split("=", 1)
-            fields[key] = decode(value, True)
+            key, sep, value = item.partition("=")
+            if sep and key:
+                fields[key] = decode(value, True)
         result.append({"type": match[1], "data": fields})
         start = match.end()
     if start < len(message):
@@ -69,7 +70,6 @@ def delivery_plan(chain, idle, reason="idle_gate", *, nickname=lambda qq: "群�
         pending.clear()
         after_mention = False
 
-    visible_face = idle or any(s["type"] in ("text", "at") for s in chain)
     for segment in chain:
         kind, data = segment["type"], segment["data"]
         if kind == "text":
@@ -90,11 +90,8 @@ def delivery_plan(chain, idle, reason="idle_gate", *, nickname=lambda qq: "群�
                 pending.append(f"＠{name}")
                 after_mention = True
         elif kind == "face":
-            if visible_face:
-                pending.append(" [表情] ")
-                after_mention = False
-            else:
-                skipped = True
+            pending.append(" [表情] ")
+            after_mention = False
         elif kind == "reply":
             continue
         elif kind == "image" and not idle:
@@ -103,7 +100,7 @@ def delivery_plan(chain, idle, reason="idle_gate", *, nickname=lambda qq: "群�
             flush()
             parts.append(segment)
         else:
-            raise ValueError("unsupported message segment")
+            continue
     flush()
     if skipped:
         LOG.info("微信安全门禁跳过随附媒体 reason=%s", reason)
@@ -115,8 +112,8 @@ def send_target(action, params):
         "send_group_msg": "group", "send_group_forward_msg": "group",
         "send_private_msg": "private", "send_private_forward_msg": "private",
     }.get(action)
-    kind = kind or params.get("message_type") or ("group" if "group_id" in params else "private")
-    if kind not in ("group", "private") or params.get("message_type", kind) != kind:
+    kind = kind or params.get("message_type") or ("group" if params.get("group_id") is not None else "private")
+    if kind not in ("group", "private") or params.get("message_type") not in (None, kind):
         raise ValueError("invalid message type")
     return kind, int(params["group_id" if kind == "group" else "user_id"])
 

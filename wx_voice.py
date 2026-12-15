@@ -299,12 +299,13 @@ class _WaveHeader(c.Structure):
 
 _WAVERR_STILLPLAYING = 33
 _MMSYSERR_INVALHANDLE = 5
+_MMSYSERR_NODRIVER = 6
 _wave_residuals = []
 _wave_playback_lock = Lock()
 
 
 def _cleanup_wave_output(winmm, handle, buffers, retries):
-    # The live handle and every prepared header are pinned until individually returned.
+    # A failed unprepare leaves ownership with the driver until close succeeds.
     reset = winmm.waveOutReset(handle)
     if reset == _MMSYSERR_INVALHANDLE:
         _wave_residuals.clear()
@@ -312,6 +313,7 @@ def _cleanup_wave_output(winmm, handle, buffers, retries):
     if reset:
         logging.warning("waveOutReset failed (MMRESULT=%s)", reset)
     size = c.sizeof(_WaveHeader)
+    playing = False
     for pair in buffers.copy():
         header = pair[1]
         result = winmm.waveOutUnprepareHeader(handle, c.byref(header), size)
@@ -324,14 +326,15 @@ def _cleanup_wave_output(winmm, handle, buffers, retries):
             return
         if result:
             logging.warning("waveOutUnprepareHeader failed (MMRESULT=%s)", result)
+            playing |= result == _WAVERR_STILLPLAYING
         else:
             buffers.remove(pair)
-    if buffers:
+    if playing:
         return
     close = winmm.waveOutClose(handle)
     if close and close != _MMSYSERR_INVALHANDLE:
         logging.warning("waveOutClose failed (MMRESULT=%s)", close)
-    else:
+    if close in (0, _MMSYSERR_INVALHANDLE, _MMSYSERR_NODRIVER):
         _wave_residuals.clear()
 
 

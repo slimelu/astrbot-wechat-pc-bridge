@@ -17,9 +17,10 @@ from wx_crypto.mention_metadata import parse_source_mentions
 from wx_crypto.reader_snapshot import CONTACT, fingerprint, message_table, read_keys, snapshot
 from wx_crypto.message_content import Payloads, decode_text, strip_sender_prefix, xml_node
 from wx_crypto.sqlcipher_snapshot import SnapshotError
-from wx_document import valid_title
+from wx_document import IMAGE_SUFFIXES, valid_title
 from wx_crypto.app_metadata import document_metadata, finder_card, finder_details, xml_int
-from wx_media import WXGF_UNAVAILABLE, cache_emoticon, cache_image, cached_emoticon_path, media_keys, video_files
+from wx_media import (WXGF_UNAVAILABLE, cache_emoticon, cache_image, cache_image_file,
+                      cached_emoticon_path, media_keys, video_files)
 
 EMOTICON_DB = "emoticon/emoticon.db"
 GROUP_MEDIA_WAIT = 0.65
@@ -63,6 +64,7 @@ class MessageRow(NamedTuple):
     forward_cards: dict[int, dict[str, str]] | None = None
     share_card: dict[str, str] | None = None
     ref_share_card: dict[str, str] | None = None
+    forward_images: dict | None = None
 
 
 class Pat(NamedTuple):
@@ -330,7 +332,7 @@ def quote(ref, question, display_name=None):
         server_id = int(raw_id)
         if 0 < server_id <= 0x7FFFFFFFFFFFFFFF:
             media_kind = kind if kind in (43, 47, 62) else kind == 3
-            if finder is None and kind == 49 and (inner is None or subtype == 51 or inner_kind == 51):
+            if finder is None and kind == 49 and (inner is None or subtype in (6, 51) or inner_kind in (6, 51)):
                 media_kind = 49
             result = question, str(server_id), (sender, xml_int(ref, "createtime"), summary), media_kind
             return (*result, finder, ref_share_card)
@@ -426,6 +428,7 @@ class Reader:
         self.media_private = None
         self.points, self.stamps = {}, {}
         self.shard_baselines = {}
+        self.startup_shards = None
         self.rebased = set()
         self.awaiting_ids = set()
         self._old_recalls = OrderedDict()
@@ -530,7 +533,10 @@ class Reader:
         names = (CONTACT,)
         if not contacts_only:
             try:
-                names += tuple(self.shards())
+                shards = tuple(self.shards())
+                if self.startup_shards is None:
+                    self.startup_shards = set(shards)
+                names += shards
                 self.warned.discard(("message",))
             except OSError as exc:
                 if ("message",) not in self.warned:
@@ -541,14 +547,21 @@ class Reader:
                 stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
                 if not stamp[0] or stamp == self.stamps.get(name):
                     continue
-                with snapshot(self.root, name, self.keys, stamp) as db:
-                    if self.decrypt_stamps.get(name) != stamp:
-                        self.last_decrypt_at = time.time()
-                        self.decrypt_stamps[name] = stamp
-                    if name == CONTACT:
-                        self.contacts(db)
-                    else:
-                        rows, next_points, pending_media = self.messages(db, name, file_id=stamp[0][2:])
+                for attempt in range(2):
+                    try:
+                        with snapshot(self.root, name, self.keys, stamp) as db:
+                            if self.decrypt_stamps.get(name) != stamp:
+                                self.last_decrypt_at = time.time()
+                                self.decrypt_stamps[name] = stamp
+                            if name == CONTACT:
+                                self.contacts(db)
+                            else:
+                                rows, next_points, pending_media = self.messages(db, name, file_id=stamp[0][2:])
+                        break
+                    except (PermissionError, sqlite3.OperationalError):
+                        if attempt:
+                            raise
+                        time.sleep(0.05)
                 self.warned = {warning for warning in self.warned if warning[0] != name}
                 if name == CONTACT:
                     self.stamps[name] = stamp
@@ -576,8 +589,12 @@ class Reader:
         delivered_media = []
         if not contacts_only:
             now = time.monotonic()
+            blocked = set()
             for key, (expiry, event, base, image, quote_meta, ref_image) in self.group_media_pending.items():
+                if event.chat in blocked:
+                    continue
                 if now < expiry and any(isinstance(job, Future) and not job.done() for job in (image, ref_image)):
+                    blocked.add(event.chat)
                     continue
                 events.append(self.media_event(event, base, image, quote_meta, ref_image))
                 delivered_media.append(key)
@@ -630,8 +647,10 @@ class Reader:
                 previous.update((shard, peer) for peer in peers if peer and message_table(peer) in tables)
                 self._discard_locations(shard, previous)
             tails = {table: self._tail(db, table) for table in tables if _TABLE.fullmatch(table)}
+            new_shard = known is None and self.startup_shards is not None and shard not in self.startup_shards
             historical = {table: tail for table, tail in tails.items()
-                          if table not in saved or tail < self.points[saved[table]]}
+                          if (table not in saved and not new_shard)
+                          or (table in saved and tail < self.points[saved[table]])}
             stale = {key for table, key in saved.items() if table not in tables or table in historical}
         else:
             historical = known[1]
@@ -728,12 +747,15 @@ class Reader:
             if key in pending:
                 token = pending[key]
                 expiry, event, *media = self.group_media_pending[token]
-                self.group_media_pending[token] = expiry, event._replace(server_id=found[0]), *media
+                attachment = event.attachment
+                if attachment and attachment["type"] == "voice":
+                    attachment = dict(attachment, server=found[0])
+                self.group_media_pending[token] = expiry, event._replace(server_id=found[0], attachment=attachment), *media
             if key in self.awaiting_ids:
                 events.append(MessageRow(key + ":0", group, None, found[1], SERVER_ID, server_id=found[0]))
 
     def _read_message(self, db, shard, group, row, private, allow_media, now):
-        """Return events for one row. Only a pending private attachment holds the cursor."""
+        """Return events for one row, or None to retry from this chat's cursor."""
         local, seq, server, kind, created, sender, body, compressed, source, packed = row
         if not private and kind == 10000:
             order = created, seq or 0
@@ -762,13 +784,16 @@ class Reader:
                               packed=packed if allow_media else None,
                               created=created if allow_media else None, include_finder=allow_media,
                               include_forward_video=allow_media, parsed=parsed)
-        if result is None or not private and source_key in self.group_media_pending:
+        if result is None or source_key in self.group_media_pending:
             return ()
         text, mentions, reply_id = result[:3]
         table = message_table(group)
         attachment = None
-        if allow_media and base == 34 and text == "[语音消息]" and server and server > 0:
-            attachment = {"type": "voice", "server": server}
+        if allow_media and base == 34 and text == "[语音消息]":
+            if not (server and server > 0) and -2 <= now - created < 10:
+                return None
+            # Keep a locator for late binding even after the short transcription wait.
+            attachment = {"type": "voice", "server": max(0, server or 0)}
         if allow_media and base == 49:
             attachment = document_metadata(sender, created, sub, parsed=parsed)
         quote_meta, ref_media = None, False
@@ -776,16 +801,21 @@ class Reader:
         finder, ref_finder = result[5:7] if len(result) > 5 else (None, None)
         forward_videos = result[7] if len(result) > 7 else None
         forward_cards = None
+        forward_items = []
         share_card = None
         ref_share_card = result[8] if allow_media and len(result) > 8 else None
         if allow_media and base == 49 and (app := parsed.node("appmsg")) is not None:
             if text.startswith("[合并转发："):
-                forward_cards = chat_record_cards(app, limit_items=len(text.splitlines()) - 1)
+                count = len(text.splitlines()) - 1
+                forward_cards = chat_record_cards(app, limit_items=count)
+                forward_items = [(index, item) for index, item in enumerate(record_items(app, count))
+                                 if record_item_kind(item) == 2]
             elif not reply_id and text.startswith("[分享: "):
                 share_card = app_share_card(app, app.findtext("title") or "", parsed.node("appinfo"))
         picture = (created, parsed, None, packed) if base == 3 and allow_media else None
         emoji = parsed.node("emoji") if base == 47 and allow_media else None
         ref_emoji = None
+        image_file = attachment if attachment and attachment["type"] == "document" else None
         if base == 49 and allow_media and reply_id:
             for app in parsed.nodes("appmsg"):
                 ref = app.find("refermsg")
@@ -801,7 +831,7 @@ class Reader:
                 ref = reference_row(db, table, target, ref_media and allow_media)
                 if ref is not RECALL:
                     ref = self.other_shard_reference(shard, table, target, ref_media and allow_media, ref)
-            except (OSError, ValueError, KeyError, sqlite3.Error):
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                 # An unavailable snapshot cannot prove a withdrawal or vouch for the quote.
                 return (MessageRow(event_key, group, sender, created, text, mentions, server),)
             if ref is RECALL:
@@ -827,37 +857,54 @@ class Reader:
                                                  created=ref_created or xml_created)
                         quote_meta = (*quote_meta[:2], ref_video[0], ref_video[3])
                     elif ref_type == 49 and ref_media == 49:
+                        # Only trust attachment metadata from this chat's original database row.
+                        image_file = document_metadata(ref_sender, ref_created, media[0] >> 32, *media[1:3])
                         stored = self.trigger(ref_sender or xml_sender, media[1], None, 49,
                                               media[0] >> 32, media[2], include_finder=True)
                         if stored and len(stored) > 5 and stored[5] is not None:
                             ref_finder = stored[5]
                             quote_meta = (*quote_meta[:2], stored[0])
         image = None
-        wxgf_unavailable = False
+        media_started = time.monotonic()
         if picture:
-            if private:
-                image = self.cached_image(table[4:], picture, allow_thumb=now - created >= 8)
-                if image is WXGF_UNAVAILABLE:
-                    wxgf_unavailable = True
-                    image = None
-            else:
-                image = self.group_media(("image", group, reply_id or str(server or f"{shard}:{local}")),
-                                         self.cached_group_image, table[4:], picture)
+            key = ("image", group, reply_id or str(server or f"{shard}:{local}"))
+            image = self.group_media(key, self.cached_group_image, table[4:], picture,
+                                     private_age=now - created if private else None)
+            if private and image is None and -2 <= now - created < 10:
+                # The database can publish the row before filling its attachment hash.
+                self.group_media_jobs.pop(key, None)
+                return None
+        if image_file and image_file["title"].lower().endswith(IMAGE_SUFFIXES):
+            image = self.group_media(("file", group, reply_id or source_key), cache_image_file,
+                                     self.root.parent, image_file)
+        expiry = media_started + (10 if private else 20)
+        partial = {} if forward_items else None
+        if forward_items:
+            image = self.group_media(("record", group, source_key), self.forward_images,
+                                     table[4:], created, forward_items, deadline=expiry - 0.25, images=partial)
+        rescue = private and -2 <= now - created < 10
+        rescue_until = media_started + min(10, 10 - (now - created)) if rescue else None
         if emoji is not None:
-            image = self.cached_emoticon(emoji, group=not private)
-        ref_image = self.cached_emoticon(ref_emoji, group=not private) if ref_emoji is not None else None
-        wants_image = allow_media and (base == 3 or ref_media is True)
+            image = self.cached_emoticon(emoji, group=not private, rescue_until=rescue_until)
+        ref_image = (self.cached_emoticon(ref_emoji, group=not private, rescue_until=rescue_until)
+                     if ref_emoji is not None else None)
+        wants_image = allow_media and ref_media is True and picture is None
         wants_emoji = allow_media and (private and base == 47 or ref_media == 47 or ref_emoji is not None)
-        if private and image is None and -2 <= now - created < 10 and (
-            wants_image and not wxgf_unavailable or wants_emoji and ref_image is None
+        if rescue and image is None and (
+            wants_image or wants_emoji and ref_image is None
         ):
             return None
         event = MessageRow(event_key, group, sender, created, text, mentions, server, reply_id,
                            video=video, finder_meta=(finder, ref_finder) if finder or ref_finder else None,
                            attachment=attachment, forward_videos=forward_videos, forward_cards=forward_cards,
-                           share_card=share_card, ref_share_card=ref_share_card)
-        if any(isinstance(job, Future) for job in (image, ref_image)) and len(self.group_media_pending) < 128:
-            self.group_media_pending[source_key] = time.monotonic() + 20, event, base, image, quote_meta, ref_image
+                           share_card=share_card, ref_share_card=ref_share_card,
+                           forward_images=partial)
+        # Reuse the ordered pending buffer so later questions cannot overtake their image.
+        waiting = any(row.chat == group for _, row, *_ in self.group_media_pending.values())
+        if waiting or any(isinstance(job, Future) for job in (image, ref_image)):
+            if len(self.group_media_pending) >= 128:
+                return None
+            self.group_media_pending[source_key] = expiry, event, base, image, quote_meta, ref_image
             return ()
         return (self.media_event(event, base, image, quote_meta, ref_image),)
 
@@ -865,10 +912,15 @@ class Reader:
         if image is None and quote_meta is None and ref_image is None:
             return event
         image, ref_image = self.ready_media(image), self.ready_media(ref_image)
-        text = event.text
-        if base in (3, 47) and image is not None:
-            text = ""
-        return event._replace(text=text, image=image, quote_meta=quote_meta, ref_image=ref_image)
+        if image is WXGF_UNAVAILABLE:
+            image = None
+        if event.forward_images is not None:
+            return event._replace(forward_images=image or event.forward_images.copy())
+        if image is not None and not event.reply_server_id and (base in (3, 47) or event.attachment):
+            return event._replace(text="", image=image, attachment=None)
+        if image is not None and event.reply_server_id and quote_meta and quote_meta[2].startswith("[文件"):
+            quote_meta = (*quote_meta[:2], "[图片]")
+        return event._replace(image=image, quote_meta=quote_meta, ref_image=ref_image)
 
     def pats(self, chat, sub, *payloads, parsed=None):
         """Return all pats in a message row, or None for an ordinary app message."""
@@ -921,39 +973,52 @@ class Reader:
             if name == shard:
                 continue
             if name not in self.keys:
-                raise KeyError(name)
-            stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
-            # A withdrawal on another shard wins even after a restart. Cache only
-            # its IDs, never decrypted databases or quoted bodies.
-            key = name, table
-            cached = self._old_recalls.get(key)
-            if found and cached and cached[0] == stamp:
-                if server_id in cached[1]:
-                    return RECALL
-                continue
-            with snapshot(self.root, name, self.keys, stamp) as db:
-                if not found:
-                    found = reference_row(db, table, server_id, is_image)
+                raise KeyError("missing shard key")
+            for attempt in range(2):
+                try:
+                    found = self._shard_reference(name, table, server_id, is_image, found)
                     if found is RECALL:
                         return RECALL
-                    continue
-                withdrawn = set()
-                if db.execute("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'", (table,)).fetchone():
-                    for number, body, compressed in db.execute(f"""SELECT server_id,message_content,compress_content
-                            FROM {table} WHERE local_type=10000 AND server_id>0"""):
-                        if is_recall(body, compressed):
-                            withdrawn.add(number)
-                        if len(withdrawn) > 4096:
-                            break
-                if len(withdrawn) > 4096:
-                    if reference_row(db, table, server_id, False) is RECALL:
-                        return RECALL
-                    continue
-                self._old_recalls[key] = stamp, withdrawn
-                if len(self._old_recalls) > 64:
-                    self._old_recalls.popitem(last=False)
-                if server_id in withdrawn:
+                    break
+                except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                    if attempt or isinstance(exc, KeyError):
+                        raise
+                    time.sleep(0.05)
+        return found
+
+    def _shard_reference(self, name, table, server_id, is_image, found):
+        stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
+        # A withdrawal on another shard wins even after a restart. Cache only
+        # its IDs, never decrypted databases or quoted bodies.
+        key = name, table
+        cached = self._old_recalls.get(key)
+        if found and cached and cached[0] == stamp:
+            if server_id in cached[1]:
+                return RECALL
+            return found
+        with snapshot(self.root, name, self.keys, stamp) as db:
+            if not found:
+                found = reference_row(db, table, server_id, is_image)
+                if found is RECALL:
                     return RECALL
+                return found
+            withdrawn = set()
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'", (table,)).fetchone():
+                for number, body, compressed in db.execute(f"""SELECT server_id,message_content,compress_content
+                        FROM {table} WHERE local_type=10000 AND server_id>0"""):
+                    if is_recall(body, compressed):
+                        withdrawn.add(number)
+                    if len(withdrawn) > 4096:
+                        break
+            if len(withdrawn) > 4096:
+                if reference_row(db, table, server_id, False) is RECALL:
+                    return RECALL
+                return found
+            self._old_recalls[key] = stamp, withdrawn
+            if len(self._old_recalls) > 64:
+                self._old_recalls.popitem(last=False)
+            if server_id in withdrawn:
+                return RECALL
         return found
 
     @staticmethod
@@ -969,6 +1034,9 @@ class Reader:
         if not self.group_media_deadline:
             self.group_media_deadline = time.monotonic() + GROUP_MEDIA_WAIT
         job = self.group_media_jobs.get(key)
+        if job is not None and job.done() and key[0] != "emoticon":
+            self.group_media_jobs.pop(key)
+            job = None
         if job is None:
             for done_key, done_job in list(self.group_media_jobs.items()):
                 if done_job.done():
@@ -995,24 +1063,34 @@ class Reader:
                 logging.info("群媒体读取失败")
         return None
 
-    def cached_emoticon(self, emoji, *, group=False):
+    def cached_emoticon(self, emoji, *, group=False, rescue_until=None):
         digest = emoji.get("md5", "").lower()
         if not re.fullmatch(r"[0-9a-f]{32}", digest):
             return None
         args = self.root.parent, digest, emoji.get("aeskey", ""), emoji.get("len", "")
-        if not group:
-            return cache_emoticon(*args)
         if hit := cached_emoticon_path(digest):
             return hit
         key = "emoticon", digest
         now = time.monotonic()
         job = self.group_media_jobs.get(key)
+        if rescue_until is not None:
+            self.emoticon_retry.pop(digest, None)
         if job is not None and job.done() and self.emoticon_retry.get(digest, 0) <= now:
             del self.group_media_jobs[key]
             job = None
         if job is None and self.emoticon_retry.get(digest, 0) > now:
             return None
         urls = tuple(emoji.get(name, "") for name in ("thumburl", "cdnurl", "encrypturl"))
+        if rescue_until is not None:
+            # A slow CDN miss can finish after polling has queued the row.
+            def load():
+                for _ in range(24):
+                    path = cache_emoticon(*args, urls=urls, load_db=self.emoticon_metadata)
+                    remaining = rescue_until - time.monotonic()
+                    if path or remaining <= 0:
+                        return path
+                    time.sleep(min(0.45, remaining))
+            return self.group_media(key, load)
         result = self.group_media(key, cache_emoticon, *args, urls=urls, load_db=self.emoticon_metadata)
         if job is None and key in self.group_media_jobs:
             self.emoticon_retry[digest] = now + 60
@@ -1048,25 +1126,43 @@ class Reader:
             pass
         return (None,)
 
-    def cached_image(self, digest, row, *, allow_thumb=True):
-        created, hashes = image_candidates(row)
-        if hashes:
-            return cache_image(self.root.parent, digest, hashes, created, media_keys(), allow_thumb=allow_thumb)
+    def forward_images(self, digest, created, items, *, deadline=float("inf"), images=None):
+        # Never follow forwarded paths or search another chat's attachment directory.
+        images, keys = {} if images is None else images, media_keys()
+        for index, item in items:
+            hashes = []
+            for field in ("fullmd5", "md5", "datamd5", "dataid", "thumbfullmd5", "thumbmd5"):
+                value = (item.findtext(field) or item.get(field) or "").strip().lower()
+                if re.fullmatch("[0-9a-f]{32}", value) and value not in hashes:
+                    hashes.append(value)
+            if not hashes:
+                continue
+            source_time = xml_int(item, "srcMsgCreateTime") or xml_int(item, "srcmsgcreatetime")
+            for stamp in dict.fromkeys((created, xml_int(item, "sourcetime") or created, source_time or created)):
+                if time.monotonic() >= deadline:
+                    return images
+                path = cache_image(self.root.parent, digest, hashes, stamp, keys, verify=True, deadline=deadline)
+                if path and path is not WXGF_UNAVAILABLE:
+                    images[index] = path
+                    break
+        return images
 
-    def cached_group_image(self, digest, row):
-        # The message row can arrive before its local attachment. Retry in the worker.
+    def cached_group_image(self, digest, row, *, private_age=None):
+        # Retry in a worker so a slow decode never stalls the reader for other chats.
         created, hashes = image_candidates(row)
         if not hashes:
             return None
-        for attempt in range(11):
-            if attempt:
-                time.sleep(0.45)
-            path = cache_image(self.root.parent, digest, hashes, created, media_keys(), allow_thumb=attempt == 10)
+        wait = 4.5 if private_age is None else max(0, min(10, 10 - private_age))
+        deadline = time.monotonic() + wait
+        while True:
+            remaining = deadline - time.monotonic()
+            allow_thumb = remaining <= (0 if private_age is None else 2)
+            path = cache_image(self.root.parent, digest, hashes, created, media_keys(), allow_thumb=allow_thumb)
             if path is WXGF_UNAVAILABLE:
-                return None
-            if path:
+                return WXGF_UNAVAILABLE if private_age is not None else None
+            if path or remaining <= 0:
                 return path
-        return None
+            time.sleep(min(0.45, remaining))
 
     def strip_mentions(self, text, group, mentions):
         names = set()

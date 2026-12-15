@@ -7,6 +7,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+DESKTOP_ROOT = ROOT.parent / ".staging-wx-image-s1b-desktop" if ROOT.name == ".staging-wx-image-s1-bridge" else ROOT
+if DESKTOP_ROOT != ROOT:
+    sys.path.insert(1, str(DESKTOP_ROOT))
 
 
 @pytest.fixture(autouse=True)
@@ -48,4 +51,10 @@ def no_real_desktop():
     for name, module in sys.modules.copy().items():
         if name.startswith(("wx_", "onebot_", "dashboard")) or name in {"bridge", "runtime", "status_exporter", "id_map"}:
             if getattr(module, "__file__", None):
-                assert Path(module.__file__).resolve().is_relative_to(ROOT), name
+                path = Path(module.__file__).resolve()
+                if name in {
+                    "probe_uia", "wx_desktop", "wx_sender", "wx_voice", "wx_windows"
+                }:
+                    assert path == DESKTOP_ROOT / (name + ".py")
+                else:
+                    assert path.is_relative_to(ROOT), name

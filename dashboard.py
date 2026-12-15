@@ -74,6 +74,8 @@ class DashboardState:
         if reason not in GATE_REASONS:
             reason = "gate_check_error" if isinstance(reason, str) and reason.endswith("_check_error") else "unknown"
         return {**{key: snapshot.get(key) for key in STATUS_FIELDS},
+                "wechat_alive": snapshot.get("wechat_alive") if fresh else None,
+                "screen_locked": snapshot.get("screen_locked") if fresh else None,
                 "can_send_voice": fresh and not paused and snapshot.get("can_send_voice") is True,
                 "wx_voice_gate_reason": ("manual_pause" if paused else
                                          snapshot.get("wx_voice_gate_reason", "unknown") if fresh else "unknown"),
@@ -87,7 +89,7 @@ class DashboardState:
 
 def dashboard_app(bridge, port):
     host = f"{HOST}:{port}"
-    origin = f"http://{host}"
+    hosts = {host, f"localhost:{port}"}
     state = bridge.dashboard
     sessions = Sessions(load_token(runtime.DATA / "dashboard_token"))
     cookie = f"wechat_console_{port}"
@@ -113,8 +115,10 @@ def dashboard_app(bridge, port):
     async def protect(request, handler):
         try:
             headers = request.headers
-            if headers.getall("Host", []) != [host]:
+            supplied = headers.getall("Host", [])
+            if len(supplied) != 1 or supplied[0] not in hosts:
                 raise web.HTTPForbidden()
+            origin = f"http://{supplied[0]}"
             origins = headers.getall("Origin", [])
             if origins and origins != [origin]:
                 raise web.HTTPForbidden()
@@ -259,9 +263,9 @@ def dashboard_app(bridge, port):
     async def whitelist(request):
         cfg, raw = config_io.load(path)
         if request.method == "POST":
-            config_io.save(bridge, path, {**request[PAYLOAD], "action": request.path[len("/api/"):],
+            saved = config_io.save(bridge, path, {**request[PAYLOAD], "action": request.path[len("/api/"):],
                                            "revision": config_io.revision(raw)})
-            return web.json_response({"ok": True})
+            return web.json_response({"ok": True, "restart_required": saved["restart_required"]})
         names = getattr(bridge.reader, "names", {}) if cfg["bot_wxid"] == bridge.c["bot_wxid"] else {}
         def entry(peer, number, kind):
             return {"id": peer, "name": names.get(peer) or cfg.get("console_names", {}).get(peer) or peer,
@@ -271,8 +275,7 @@ def dashboard_app(bridge, port):
         owners = [entry(peer, None if defaults.get(peer) == n else n, "private")
                   for peer, n in cfg["owner_wxids"].items()]
         rows = [entry(peer, cfg.get("group_ids", {}).get(peer), "group") for peer in cfg["allowed_groups"]]
-        rows.extend(entry(peer, cfg.get("private_ids", {}).get(peer), "private") for peer in cfg.get("allowed_private_wxids", ())
-                    if peer not in cfg["owner_wxids"])
+        rows.extend(entry(peer, cfg.get("private_ids", {}).get(peer), "private") for peer in config_io.approved_contacts(cfg, bridge))
         return web.json_response({"owner": owners[0] if owners else None, "items": owners[1:] + rows,
                                   "checked_at": checked_at})
 
@@ -304,7 +307,8 @@ def dashboard_app(bridge, port):
         if bridge.reader is None:
             return web.json_response({"ok": True, "fresh": False, "items": []})
         account = bridge.c["bot_wxid"]
-        rows = await asyncio.to_thread(dashboard_data.windows, bridge.c, bridge.reader)
+        cfg = dict(bridge.c, allowed_private_wxids=config_io.approved_contacts(bridge.c, bridge))
+        rows = await asyncio.to_thread(dashboard_data.windows, cfg, bridge.reader)
         checked_at = int(time.time())
         last_windows.clear()
         last_windows.update({(account, r["id"]): r["state"] for r in rows["items"]})
@@ -323,11 +327,10 @@ def dashboard_app(bridge, port):
         view["ws_connected"] = ws is not None and not ws.closed
         reader = getattr(bridge, "reader", None)
         points = getattr(reader, "points", {})
-        view.update(cursors=len(points), cursor_latest=max((value[0] for value in points.values()), default=None),
-                    wechat_alive=snapshot.get("wechat_alive"), screen_locked=snapshot.get("screen_locked"))
+        view.update(cursors=len(points), cursor_latest=max((value[0] for value in points.values()), default=None))
         cfg = getattr(bridge, "c", {})
         acct = cfg.get("bot_wxid", "")
-        values = {"weixin": snapshot.get("wechat_alive", checks.get("weixin")), "sqlite": checks.get("database"),
+        values = {"weixin": view["wechat_alive"], "sqlite": checks.get("database"),
                   "ffmpeg": checks.get("ffmpeg"), "voice_key": checks.get("voice_key")}
         view["readiness"] = {k: {"state": "unknown" if v is None else "ok" if v else "fail", "detail": ""}
                              for k, v in values.items()}
@@ -340,10 +343,12 @@ def dashboard_app(bridge, port):
 
     async def pause(request):
         state.paused_until = time.monotonic() + 15 * 60
+        bridge.health.changed.set()
         return web.json_response({"pause_remaining_sec": state.pause_remaining()})
 
     async def resume(request):
         state.paused_until = 0.0
+        bridge.health.changed.set()
         return web.json_response({"pause_remaining_sec": 0})
 
     async def selfcheck(request):

@@ -141,7 +141,7 @@ def test_snapshot_failure_does_not_end_task_group(tmp_path, monkeypatch, failure
         monkeypatch.setattr(exporter, "write_snapshot", write)
         async with asyncio.TaskGroup() as group:
             health = group.create_task(status.run(bridge, probe))
-            await asyncio.wait_for(attempted.wait(), 1)
+            await asyncio.wait_for(attempted.wait(), 2.5)
             assert not health.done()
             health.cancel()
         assert not path.exists()

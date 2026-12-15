@@ -14,7 +14,7 @@ import pytest
 @pytest.mark.parametrize("method,path,headers,body,code", [
     ("GET", "/", {}, None, 200),
     ("GET", "/anything", {}, None, 404),
-    ("GET", "/api/status", {"Host": "localhost:24561"}, None, 403),
+    ("GET", "/api/status", {"Host": "localhost:24561"}, None, 200),
     ("GET", "/api/status", {"Host": "127.0.0.1:23200"}, None, 403),
     ("GET", "/api/status", {"Host": "other.example:24561", "X-Forwarded-Host": "127.0.0.1:24561"}, None, 403),
     ("POST", "/api/pause", {"Origin": None}, {}, 403),
@@ -30,7 +30,7 @@ def test_http_security(method, path, headers, body, code):
 
     async def run():
         state = DashboardState()
-        bridge = SimpleNamespace(dashboard=state)
+        bridge = SimpleNamespace(dashboard=state, health=SimpleNamespace(changed=asyncio.Event(), snapshot={}, snapshot_at=None))
         async with TestClient(TestServer(dashboard_app(bridge, 24561))) as client:
             actual = {"Host": "127.0.0.1:24561", "X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token")}
             if method == "POST":
@@ -129,7 +129,7 @@ def test_pause_and_restore_preserve_base_gate_and_sanitize_status():
             assert 899 <= (await response.json())["pause_remaining_sec"] <= 900
             response = await client.get("/api/status", headers=headers)
             data = await response.json()
-            assert state.watching() and len(probes) == 1
+            assert state.watching() and len(probes) == 2
             assert data["media_gate_reason"] == "manual_pause" and not data["can_send_media"]
             assert len(data["events"]) == 20 and "wxid_example_14" not in str(data)
             assert data["windows"] == [{"state": "open"}]
@@ -137,10 +137,11 @@ def test_pause_and_restore_preserve_base_gate_and_sanitize_status():
             assert (await response.json())["pause_remaining_sec"] == 0
             response = await client.get("/api/status", headers=headers)
             assert (await response.json())["media_gate_reason"] == "screen_locked"
-            health.snapshot.update(media_gate_reason="idle", can_send_media=True)
+            health.snapshot.update(media_gate_reason="idle", can_send_media=True, wechat_alive=True)
             health.snapshot_at -= 10
             response = await client.get("/api/status", headers=headers)
             stale = await response.json()
+            assert stale["wechat_alive"] is None and stale["readiness"]["weixin"]["state"] == "unknown"
             assert stale["media_gate_reason"] == "unknown" and not stale["can_send_media"]
             response = await client.post("/api/selfcheck", headers=headers, json={})
             assert response.status == 200 and await response.json() == {"window": None}

@@ -26,12 +26,13 @@ def restrict_file(path):
         None, None, acl, None)
 
 
-def private_write(path, content, *, create=False):
+def private_write(path, content, *, create=False, restrict=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
     try:
-        restrict_file(pending)
+        if restrict:
+            restrict_file(pending)
         with pending.open("wb") as stream:
             stream.write(content)
             stream.flush()

@@ -10,6 +10,8 @@ import stat
 import struct
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit, unquote
+from urllib.request import url2pathname
 from uuid import uuid4
 import re
 import time
@@ -38,26 +40,31 @@ VOICE_TEMP = Path(os.environ.get("ASTRBOT_ROOT") or ROOT.parent / "AstrBot") / "
 STELLA_WAV = re.compile(r"deepseek-[a-z0-9_]{8}\.wav")
 
 
+def local_path(source):
+    if source[:7].lower() == "file://":
+        uri = urlsplit(source)
+        if uri.netloc.lower() not in ("", "localhost") or uri.query or uri.fragment:
+            raise ValueError("non-local URI")
+        source = url2pathname(uri.path)
+    path = Path(source)
+    if (not path.is_absolute() or len(path.drive) != 2 or ":" in source[2:]
+            or path.is_reserved() or ".." in path.parts):
+        raise ValueError("invalid local path")
+    return path
+
+
 def voice_local_file(path, limit, *, consume=False):
-    if path.resolve() != path:
-        return None
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > limit or info.st_nlink != 1
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         return None
-    if info.st_size > limit:
-        return None
     with path.open("rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
             return None
         data = stream.read(limit + 1)
     if len(data) > limit:
         return None
-    if consume:
-        latest = path.lstat()
-        if not os.path.samestat(latest, opened) or latest.st_mtime_ns != opened.st_mtime_ns or latest.st_nlink != 1:
-            return None
+    if consume and os.path.samestat(info, path.lstat()):
         try:
             path.unlink()
         except OSError:
@@ -90,10 +97,9 @@ def voice_input(source):
             except OSError:
                 wav = None
     else:
-        wav = Path(source)
         try:
-            raw = (voice_local_file(wav, MAX_VOICE_BYTES)
-                   if wav.parent == root and STELLA_WAV.fullmatch(wav.name) else None)
+            wav = local_path(source)
+            raw = voice_local_file(wav, MAX_VOICE_BYTES) if wav.suffix.lower() == ".wav" else None
         except (OSError, ValueError):
             raw = None
         if not raw or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
@@ -103,7 +109,7 @@ def voice_input(source):
     if wav is not None:
         try:
             if text := voice_local_file(wav.with_suffix(".wav.txt"), 64 * 1024, consume=True):
-                fallback = text.decode("utf-8").strip()
+                fallback = text.decode("utf-8-sig").strip()
         except (OSError, UnicodeError):
             pass
     yield raw, fallback
@@ -111,7 +117,7 @@ def voice_input(source):
 
 MAX_MESSAGE_ID = 2_147_483_647
 RECALL_INDEX_TTL = 600
-REPLY_PART_WINDOW = 15.0
+REPLY_PART_WINDOW = 60.0
 CACHE_LIMIT = 4096
 CACHE_MEDIA_LIMIT = 32 * 1024 * 1024
 OWNER_COMMAND = re.compile(r"/wx(批准|通过|忽略|屏蔽|移除|名单)(?=\s|$)")
@@ -237,16 +243,17 @@ class Bridge:
 
     async def send_system(self, owner, text, notice):
         try:
-            if notice is not None:
-                with self.ids.db:
-                    claimed = self.ids.db.execute(
-                        "UPDATE private_acl SET notified_at=? WHERE short_id=? AND status='pending' AND notified_at=0",
-                        (int(time.time()), notice),
-                    ).rowcount
-                if not claimed:
-                    return
+            if notice is not None and not self.ids.db.execute(
+                    "SELECT 1 FROM private_acl WHERE short_id=? AND status='pending' AND notified_at=0",
+                    (notice,)).fetchone():
+                return
             started = monotonic()
             sent = await self.sender.send(owner, self.group_title(owner), redact_links(text), started + 20)
+            if sent and notice is not None:
+                with self.ids.db:
+                    self.ids.db.execute(
+                        "UPDATE private_acl SET notified_at=? WHERE short_id=? AND status='pending' AND notified_at=0",
+                        (int(time.time()), notice))
             self.record_flow("out", "notice", started, 0 if sent else 1500)
             self.health.changed.set()
             if not sent:
@@ -259,6 +266,8 @@ class Bridge:
             item = await self.system_queue.get()
             try:
                 await self.send_system(*item)
+            except Exception as exc:
+                logging.warning("微信内部通知失败 (%s)", type(exc).__name__)
             finally:
                 self.system_queue.task_done()
 
@@ -425,13 +434,14 @@ class Bridge:
 
     def message(self, message_id, group, user, created, text, mention=False, post_type="message", reply_svrid="",
                 image=None, quote_meta=None, ref_image=None, wx_video=None, finder_meta=None, *, image_parts=None,
-                ref_image_part=None, forward_videos=None, forward_cards=None, share_card=None, ref_share_card=None):
+                ref_image_part=None, forward_videos=None, forward_cards=None, forward_images=None,
+                share_card=None, ref_share_card=None):
         me = self.c["bot_self_id"]
         if share_card:
             label = re.sub(r"https?://[^\s<>]+", "", share_card["title"], flags=re.I).strip() or "未命名"
             text = f"[分享卡片：{label}]"
         text = redact_links(text, inbound=True)
-        forward_text = text if forward_videos or forward_cards else None
+        forward_text = text if forward_videos or forward_cards or forward_images is not None else None
         parts = []
         if mention is True:
             mention = (self.c["bot_wxid"],)
@@ -462,8 +472,11 @@ class Bridge:
         if reply_id is not None and recalled is None and reply_id not in self.recalled_ids:
             if original is None and quote_meta is not None:
                 ref_sender, ref_created, summary, *ref_videos = quote_meta
+                if not ref_sender and group not in self.c["allowed_groups"]:
+                    ref_sender = group
                 original = self.message(reply_id, group, ref_sender, ref_created,
                                         "" if ref_image else summary, image=ref_image,
+                                        post_type="message_sent" if ref_sender == self.c["bot_wxid"] else "message",
                                         wx_video=ref_videos[0] if ref_videos else None,
                                         finder_meta=(reply_finder, None), image_parts=ref_image_part,
                                         share_card=ref_share_card)
@@ -490,7 +503,7 @@ class Bridge:
         if forward_text:
             parts.append({"type": "forward", "data": {"id": str(message_id)}})
             event["raw_message"] += f"[CQ:forward,id={message_id}]"
-            event["_wx_forward"] = forward_text, forward_videos or {}, forward_cards or {}
+            event["_wx_forward"] = forward_text, forward_videos or {}, forward_cards or {}, forward_images or {}
         if wx_video is not None:
             event["wx_video"] = wx_video
             path = next((Path(v) for v in wx_video.get("paths", ()) if Path(v).is_file()), None)
@@ -498,8 +511,10 @@ class Bridge:
                 parts.append({"type": "video", "data": {"file": path.resolve().as_uri()}})
         if reply_video:
             event["wx_reply_video"] = reply_video
-        if recalled is None and reply_id not in self.recalled_ids and reply_id is not None and ((quoted_attachment or {}).get("type") == "document"
-                                    or quote_meta and quote_meta[2].startswith(("[文件:", "[文件]"))):
+        if (recalled is None and reply_id not in self.recalled_ids and reply_id is not None
+                and not any(item["type"] == "image" for item in (original or {}).get("message", ()))
+                and ((quoted_attachment or {}).get("type") == "document"
+                     or quote_meta and quote_meta[2].startswith(("[文件:", "[文件]")))):
             event["wx_reply_document"] = True
             event["_wx_document_ref"] = (reply_id, int(reply_svrid))
         if finder or reply_finder:
@@ -521,6 +536,9 @@ class Bridge:
             del self.server_ids[previous]
         key = event["_server_key"] = group, str(server_id)
         self.server_ids[key] = mid
+        attachment = event.get("_wx_attachment")
+        if attachment and attachment["type"] == "voice" and not attachment.get("server"):
+            event["_wx_attachment"] = dict(attachment, server=server_id)
 
     def _forget(self, mid):
         event = self.cache.pop(mid, None)
@@ -722,37 +740,40 @@ class Bridge:
         next_cleanup = float("-inf")
         acl_revision = None
         while True:
-            observe_foreground()
-            if monotonic() >= next_cleanup:
-                await asyncio.to_thread(wx_media.cleanup_media)
-                self._trim_recalls()
-                next_cleanup = monotonic() + 60
-            ws = self.ws
-            if isinstance(self.reader, Reader) and (acl_revision != self.ids.db.total_changes
-                                                    or self.reader.config is not self.c):
-                # ACL writes share this connection. Hot configuration swaps the dict.
-                acl_revision = self.ids.db.total_changes
-                acl = dict(self.ids.db.execute("SELECT wxid, status FROM private_acl "
-                                               "WHERE status IN ('approved', 'ignored')"))
-                self.reader.media_private = (
-                    set(self.c["owner_wxids"])
-                    | {user for user in self.c.get("allowed_private_wxids", ()) if acl.get(user) != "ignored"}
-                    | {user for user, status in acl.items() if status == "approved"}
-                )
-                self.reader.config = self.c
-            names_before = self.reader.names if isinstance(self.reader, Reader) else None
-            rows, commit = await asyncio.to_thread(self.reader.poll)
-            if names_before is not None and names_before is not self.reader.names:
-                self.health.changed.set()
-            if isinstance(self.reader, Reader) and (rebased := getattr(self.reader, "rebased", None)):
-                self._rebase_rows(rebased)
-            if await self._report_rows(ws, rows):
-                commit()
-                if self.seen_spilled:
-                    with self.ids.db:
-                        self.ids.db.execute("DELETE FROM seen WHERE seq < (SELECT seq FROM seen ORDER BY seq DESC LIMIT 1 OFFSET 1999)")
-                    self.seen = OrderedDict.fromkeys(row[0] for row in self.ids.db.execute("SELECT source_key FROM seen ORDER BY seq"))
-                    self.seen_spilled = False
+            try:
+                observe_foreground()
+                if monotonic() >= next_cleanup:
+                    await asyncio.to_thread(wx_media.cleanup_media)
+                    self._trim_recalls()
+                    next_cleanup = monotonic() + 60
+                ws = self.ws
+                if isinstance(self.reader, Reader) and (acl_revision != self.ids.db.total_changes
+                                                        or self.reader.config is not self.c):
+                    # ACL writes share this connection. Hot configuration swaps the dict.
+                    acl_revision = self.ids.db.total_changes
+                    acl = dict(self.ids.db.execute("SELECT wxid, status FROM private_acl "
+                                                   "WHERE status IN ('approved', 'ignored')"))
+                    self.reader.media_private = (
+                        set(self.c["owner_wxids"])
+                        | {user for user in self.c.get("allowed_private_wxids", ()) if acl.get(user) != "ignored"}
+                        | {user for user, status in acl.items() if status == "approved"}
+                    )
+                    self.reader.config = self.c
+                names_before = self.reader.names if isinstance(self.reader, Reader) else None
+                rows, commit = await asyncio.to_thread(self.reader.poll)
+                if names_before is not None and names_before is not self.reader.names:
+                    self.health.changed.set()
+                if isinstance(self.reader, Reader) and (rebased := getattr(self.reader, "rebased", None)):
+                    self._rebase_rows(rebased)
+                if await self._report_rows(ws, rows):
+                    commit()
+                    if self.seen_spilled:
+                        with self.ids.db:
+                            self.ids.db.execute("DELETE FROM seen WHERE seq < (SELECT seq FROM seen ORDER BY seq DESC LIMIT 1 OFFSET 1999)")
+                        self.seen = OrderedDict.fromkeys(row[0] for row in self.ids.db.execute("SELECT source_key FROM seen ORDER BY seq"))
+                        self.seen_spilled = False
+            except Exception as exc:
+                logging.warning("微信轮询失败，下轮重试 (%s)", type(exc).__name__)
             await asyncio.sleep(self.c["poll_interval_sec"])
 
     async def _report_rows(self, ws, rows):
@@ -797,7 +818,7 @@ class Bridge:
                     self.mark_seen(*keys)
                 continue
             wav = None
-            if row.attachment and row.attachment["type"] == "voice":
+            if row.attachment and row.attachment["type"] == "voice" and row.attachment.get("server", server_id):
                 if key not in self.voice_jobs and len(self.voice_jobs) < 4:
                     self.voice_jobs[key] = asyncio.create_task(self.decode_voice(group, row.attachment))
                 job = self.voice_jobs.get(key)
@@ -832,7 +853,8 @@ class Bridge:
                                  image_parts=prepared, ref_image_part=prepared_ref,
                                  image=image, quote_meta=ref, ref_image=ref_image,
                                  wx_video=row.video, finder_meta=row.finder_meta, forward_videos=row.forward_videos,
-                                 forward_cards=row.forward_cards, share_card=row.share_card,
+                                 forward_cards=row.forward_cards, forward_images=row.forward_images,
+                                 share_card=row.share_card,
                                  ref_share_card=row.ref_share_card)
             if attachment:
                 event["_wx_attachment"] = attachment
@@ -930,22 +952,86 @@ class Bridge:
     def event_peer(self, event):
         return event["message_type"], event.get("group_id", event.get("target_id", event["user_id"]))
 
+    def recent_events(self):
+        current = self._reporting_message
+        if current:
+            yield current
+        for event in reversed(self.cache.values()):
+            if event["message_id"] != current.get("message_id"):
+                yield event
+
+    def cached_image_info(self, params):
+        # Resolve only locators issued by live, authorized events. Never open a caller path.
+        locator = params.get("file") or params.get("file_id")
+        if not isinstance(locator, str) or not locator:
+            raise KeyError
+        try:
+            source = locator if locator[:7].lower() == "file://" else unquote(locator)
+            requested = None if Path(locator).name == locator else local_path(source)
+        except ValueError:
+            raise KeyError from None
+        name = requested.name if requested else locator
+        if not re.fullmatch(r"[\w.-]+\.(?:jpg|jpeg|png|bmp|gif|webp)", name, re.I):
+            raise KeyError
+        for folder in ("inbound_media", "outbound_media"):
+            path = wx_media.DATA / "tmp" / folder / name
+            uri = path.as_uri()
+            if requested is not None and requested != path:
+                continue
+            for event in self.recent_events():
+                if event["message_id"] in self.recalled_ids:
+                    continue
+                forward = event.get("_wx_forward")
+                if not (forward and path in forward[3].values() or any(
+                        part["type"] == "image" and part["data"].get("file") == uri
+                        for part in event["message"])):
+                    continue
+                key = self.event_peer(event)
+                if params.get("group_id") is not None:
+                    if key != ("group", int(params["group_id"])):
+                        continue
+                elif params.get("user_id") is not None and key != ("private", int(params["user_id"])):
+                    continue
+                if self.allowed_peer(*key):
+                    try:
+                        if path.is_file() and not path.is_symlink() and path.resolve().parent == path.parent.resolve():
+                            return dict(file=str(path), url=uri, file_size=path.stat().st_size)
+                    except OSError:
+                        break
+        raise KeyError
+
     def query_events(self, action, params):
-        if action == "get_group_msg_history":
-            key = ("group", int(params["group_id"]))
+        if params.get("self_id") is not None and int(params["self_id"]) != self.c["bot_self_id"]:
+            raise PermissionError
+        if action == "get_image":
+            return self.cached_image_info(params)
+        if action in {"get_group_msg_history", "get_friend_msg_history"}:
+            key = (("group", int(params["group_id"])) if action == "get_group_msg_history"
+                   else ("private", int(params["user_id"])))
             if not self.allowed_peer(*key):
                 raise PermissionError
-            count = min(100, max(1, int(params.get("count", 20))))
-            seq = int(params.get("message_seq", 0))
-            history = [event for event in self.cache.values()
-                       if event["post_type"] == "message" and self.event_peer(event) == key]
+            seq = int(params.get("message_seq") or 0) or int(params.get("message_id") or 0)
+            default_count = 1 if seq and key[0] == "private" else 20
+            count = min(100, max(1, int(default_count if params.get("count") is None else params["count"])))
+            history = [event for event in self.recent_events()
+                       if (seq or event["message_id"] > 0)
+                       and event["message_id"] not in self.recalled_ids and self.event_peer(event) == key
+                       and (key[0] == "private" or seq or event["post_type"] == "message")]
+            history.reverse()
             if seq:
                 end = next((i + 1 for i, event in enumerate(history)
                             if int(event.get("message_seq", event["message_id"])) == seq), None)
                 if end is None:
                     raise KeyError
                 history = history[:end]
-            return {"messages": [public_message(event) for event in history[-count:]]}
+            messages = [public_message(event) for event in history[-count:]]
+            if params.get("parse_mult_msg") in (True, "true", "1"):
+                for event, message in zip(history[-count:], messages):
+                    if event.get("_wx_forward"):
+                        message["message"] = [
+                            {**item, "data": {**item["data"], "content": self.forward_nodes(event)}}
+                            if item["type"] == "forward" else item for item in event["message"]]
+            return {"messages": messages}
         mid = int(params["id"] if action == "get_forward_msg" and "id" in params else params["message_id"])
         event = self.event(mid)
         if mid in self.recalled_ids:
@@ -957,26 +1043,34 @@ class Bridge:
         if action == "get_wx_finder":
             return self.query(action, params, None)
         if action == "get_forward_msg":
-            if (forward := event.get("_wx_forward")) is not None:
-                text, refs, cards = forward
-                messages = []
-                for index, line in enumerate(text.splitlines()[1:]):
-                    who, _, body = line.partition("：")
-                    if locator := refs.get(index):
-                        field = "file" if locator.startswith("file:///") else "url"
-                        content = [{"type": "video", "data": {field: locator}}]
-                    else:
-                        content = segments(body, True)
-                    if card := cards.get(index):
-                        content.append(card_segment(card))
-                    messages.append({"type": "node", "data": {"nickname": who, "content": content}})
-                return {"messages": messages}
-            for item in event["message"]:
-                if item["type"] == "text" and item["data"]["text"].startswith("[合并转发"):
-                    return {"messages": [{"type": "node", "data": {"content": segments(line, True)}}
-                                         for line in item["data"]["text"].splitlines()[1:]]}
-            raise KeyError
+            return {"messages": self.forward_nodes(event)}
         return public_message(event)
+
+    @staticmethod
+    def forward_nodes(event):
+        if (forward := event.get("_wx_forward")) is not None:
+            text, refs, cards, images = forward
+            messages = []
+            for index, line in enumerate(text.splitlines()[1:]):
+                who, sep, body = line.partition("：")
+                if not sep:
+                    who, body = "", line
+                if path := images.get(index):
+                    content = [image_segment(path)] if path.is_file() else segments(body, True)
+                elif locator := refs.get(index):
+                    field = "file" if locator.startswith("file:///") else "url"
+                    content = [{"type": "video", "data": {field: locator}}]
+                else:
+                    content = segments(body, True)
+                if card := cards.get(index):
+                    content.append(card_segment(card))
+                messages.append({"type": "node", "data": {"nickname": who, "content": content}})
+            return messages
+        for item in event["message"]:
+            if item["type"] == "text" and item["data"]["text"].startswith("[合并转发"):
+                return [{"type": "node", "data": {"content": segments(line, True)}}
+                                     for line in item["data"]["text"].splitlines()[1:]]
+        raise KeyError
 
     def scoped_message(self, message_id, group, user_id):
         if message_id in self.recalled_ids:
@@ -997,7 +1091,8 @@ class Bridge:
         try:
             return await asyncio.get_running_loop().run_in_executor(
                 self.read_workers["voice"], self.read_attachment, chat, attachment)
-        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        except Exception as exc:
+            logging.warning("微信语音读取失败 (%s)", type(exc).__name__)
             return None
 
     def read_attachment(self, chat, attachment):
@@ -1006,6 +1101,8 @@ class Bridge:
             script = "wx_document.py"
             payload = json.dumps(dict(account=str(self.reader.root.parent), metadata=attachment)).encode()
         else:
+            if not attachment.get("server"):
+                return None
             script = "wx_voice.py"
             payload = find_voice(self.reader.root, chat, attachment["server"])
             if not payload:
@@ -1082,12 +1179,13 @@ class Bridge:
                         await self.respond(ws, echo, 1403)
                     else:
                         await self.respond(ws, echo, 0, data)
-            except (ClientError, OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            except Exception as exc:
+                logging.warning("微信读取失败 (%s)", type(exc).__name__)
                 if not ws.closed:
                     try:
                         await self.respond(ws, echo, 1500)
-                    except (ClientError, OSError, RuntimeError):
-                        pass
+                    except Exception as exc:
+                        logging.warning("微信读取应答失败 (%s)", type(exc).__name__)
     
         self.read_tasks[lane] = asyncio.create_task(respond())
 
@@ -1120,8 +1218,7 @@ class Bridge:
                     target = None
                     if ident:
                         chat = group if kind == "group" else self.peer(kind, int(ident))
-                        targets = self.c["allowed_groups"] if kind == "group" else self.c["owner_wxids"]
-                        target = chat, self.group_title(chat) if chat in targets else None
+                        target = chat, self.group_title(chat) if self.allowed_peer(kind, int(ident)) else None
                     try:
                         data = await self._probe(0.60, self.voice_status, target)
                     except TimeoutError:
@@ -1139,6 +1236,9 @@ class Bridge:
                 await self.respond(ws, echo, 1404)
             except asyncio.QueueFull:
                 await self.respond(ws, echo, 1503)
+            except Exception as exc:
+                logging.warning("微信请求处理失败 (%s)", type(exc).__name__)
+                await self.respond(ws, echo, 1500)
 
     def group_title(self, group):
         unique = getattr(self.reader, "unique_title", None)
@@ -1244,12 +1344,13 @@ class Bridge:
 
     async def _probe(self, timeout, check, *args):
         # Cancelling a waiter does not stop a blocked native call.
-        if check in self._probes:
+        key = (check, args[0] if check == self.voice_status and args else None)
+        if key in self._probes:
             raise TimeoutError
-        job = self._probes[check] = asyncio.create_task(asyncio.to_thread(check, *args))
+        job = self._probes[key] = asyncio.create_task(asyncio.to_thread(check, *args))
 
         def finished(task):
-            self._probes.pop(check, None)
+            self._probes.pop(key, None)
             if not task.cancelled():
                 task.exception()
 
@@ -1291,9 +1392,13 @@ class Bridge:
         if not title:
             raise VoiceGateDeferred("window_missing")
 
+        # Worker callbacks cannot query the event loop's SQLite connection.
+        # The generation guard invalidates the grant on revocation.
+        if chat not in self.c["allowed_groups"] and self.private_status(chat) != "approved":
+            raise VoiceGateDeferred("voice_interrupted")
+
         def active():
-            return (guard() and not self.images_paused() and self.group_title(chat) == title
-                    and (chat in self.c["owner_wxids"] or chat in self.c["allowed_groups"]))
+            return guard() and not self.images_paused() and self.group_title(chat) == title
 
         if not await sender.pace(chat, until):
             raise VoiceGateDeferred("voice_window_expiring")
@@ -1349,8 +1454,7 @@ class Bridge:
                 logging.warning("微信语音发送结果待确认 (%s)", reason)
                 return response(echo, 1500, {"wx_voice_deferred": reason}, "voice outcome unknown"), None
             logging.info("微信语音发送已跳过 (%s)", reason)
-            if not fallback:
-                return response(echo, 1500, {"wx_voice_deferred": reason}, "voice deferred"), None
+            return response(echo, 1500, {"wx_voice_deferred": reason}, "voice deferred"), None
         except (TimeoutError, OSError, RuntimeError):
             logging.warning("微信语音发送结果待确认")
             self.record_flow("out", "voice", arrived, 1500)
@@ -1358,7 +1462,10 @@ class Bridge:
         else:
             self.sends.append(monotonic())
             self.record_flow("out", "voice", arrived, 0)
-        return response(echo, 0, {"message_id": self.message_id(time.time_ns())}), None
+        mid = self.message_id(time.time_ns())
+        self.remember(self.message(mid, chat, self.c["bot_wxid"], int(time.time()), "[语音]",
+                                   post_type="message_sent"))
+        return response(echo, 0, {"message_id": mid}), None
 
     async def _delivery_plan(self, chat, kind, chain):
         def nickname(qq):
@@ -1369,8 +1476,7 @@ class Bridge:
             if await asyncio.to_thread(wx_desktop.text_quiet, self.c):
                 raise PermissionError
         idle, reason = True, "idle"
-        if (any(s["type"] == "image" for s in chain)
-                or all(s["type"] in {"face", "reply"} for s in chain)):
+        if any(s["type"] == "image" for s in chain):
             try:
                 idle, reason = await self._probe(5, wx_desktop.check_send_idle,
                     getattr(self.sender, "media_idle_sec", 30), self.sender.root, chat, self.group_title(chat))
@@ -1395,14 +1501,14 @@ class Bridge:
         forward_ids = tuple(int(node["data"]["id"]) for node in params["messages"]
                             if "content" not in node["data"]) if action in FORWARD else ()
         replies = [int(s["data"]["id"]) for s in chain if s["type"] == "reply"]
-        if any(s["type"] not in {"text", "at", "reply", "face", "image", "record"} for s in chain):
-            raise ValueError("unsupported outbound segment")
+        # Scheduled messages have a separate text-only authorization policy.
+        if params.get("wx_proactive_source") != "cron":
+            chain = [s for s in chain if s["type"] in {"text", "at", "reply", "face", "image", "record"}]
         records = [s for s in chain if s["type"] == "record"]
         source = (records[0]["data"].get("file") or records[0]["data"].get("url")) if records else None
         if records and (not isinstance(source, str)
-                        or not (source.startswith("base64://") or Path(source).is_absolute())
+                        or not (source.startswith("base64://") or source.lower().startswith("file://") or Path(source).is_absolute())
                         or len(records) != 1 or action in FORWARD
-                        or (kind == "private" and chat not in self.c["owner_wxids"])
                         or (kind == "group" and chat not in self.c["allowed_groups"])
                         or any(s["type"] not in {"record", "reply", "at", "text"} for s in chain)
                         or any(s["type"] == "text" and s["data"]["text"].strip() for s in chain)):
@@ -1453,25 +1559,29 @@ class Bridge:
                 until = pending[3]
                 cron = pending[4]
                 trigger_ids = tuple(dict.fromkeys((*pending[5], *trigger_ids)))
+                replies.extend(pending[6])
             if (now >= until or not guard() or not self.allowed_peer(*key)
-                    or any((event := self.event(mid)) is None or self.event_peer(event) != key
-                           for mid in (*replies, *trigger_ids))):
+                    or any((event := self.event(mid)) is not None and self.event_peer(event) != key for mid in replies)
+                    or any((event := self.event(mid)) is None or self.event_peer(event) != key for mid in trigger_ids)):
                 raise PermissionError
+            pending_mention = self.pending_mentions.get(key)
             if records:
                 self.rate_check(now)
                 receipt, fallback = await self._send_record(chat, source, records[0], guard, until, arrived, echo)
                 if receipt is not None:
+                    if receipt["retcode"] == 0 and self.pending_mentions.get(key) == pending_mention:
+                        self.pending_mentions.pop(key, None)
                     return receipt
                 chain = [segments(fallback, True)[0] if item["type"] == "record" else item
                          for item in chain if item["type"] != "text"]
-            if part is not None:
-                self.reply_parts.pop(part_key, None)
-            chain = self._prepend_reply_mention(chain, replies, kind)
+            if part is None or index == 1:
+                chain = self._prepend_reply_mention(chain, replies, kind)
 
             plan, blocked = await self._delivery_plan(chat, kind, chain)
-            pending_mention = self.pending_mentions.get(key)
-            if part is not None and (len(plan) != 1 or plan[0]["type"] != "text"):
-                raise ValueError("reply part must contain one text bubble")
+            if part is not None:
+                if not plan or any(item["type"] != "text" for item in plan):
+                    raise ValueError("reply part must contain text")
+                self.reply_parts.pop(part_key, None)
             mid, deferred, notice_key = None, None, None
 
             def defer(item, why):
@@ -1486,7 +1596,8 @@ class Bridge:
             async def send_part(item):
                 if not guard() or monotonic() >= until:
                     raise PermissionError
-                self.rate_check(monotonic())
+                if mid is None and not records:
+                    self.rate_check(monotonic())
                 deadline = min(until, monotonic() + 30)
                 if item["type"] == "image":
                     data = item["data"]
@@ -1503,7 +1614,8 @@ class Bridge:
                         if real_sender and self.sender.last_deferral:
                             raise SendDeferred(self.sender.last_error, self.sender.last_deferral)
                         raise RuntimeError("desktop delivery failed")
-                self.sends.append(monotonic())
+                if mid is None:
+                    self.sends.append(monotonic())
                 if pending_mention is not None and self.pending_mentions.get(key) == pending_mention:
                     self.pending_mentions.pop(key, None)
                 message_id = self.message_id(time.time_ns())
@@ -1552,7 +1664,7 @@ class Bridge:
                 return response(echo, code, data, message)
             if part is not None and index < total:
                 deadline = monotonic() + REPLY_PART_WINDOW if index == 1 else until
-                self.reply_parts[part_key] = index + 1, total, generation, deadline, cron, (*trigger_ids, *replies)
+                self.reply_parts[part_key] = index + 1, total, generation, deadline, cron, trigger_ids, tuple(replies)
             return response(echo, 0, data)
 
     async def deliver(self, ws, queue):
@@ -1640,7 +1752,7 @@ class Bridge:
             executable = None
         result.update(media_health(getattr(self.reader, "root", None), executable))
         message_shard = result["shards"].get("message_0.db", {})
-        result["database"] = message_shard.get("readable", False)
+        result["database"] = message_shard.get("matched", False)
         result["key"] = message_shard.get("matched", False)
         result["voice_key"] = result["voice"]
         result["ffmpeg"] = result["wxgf"]

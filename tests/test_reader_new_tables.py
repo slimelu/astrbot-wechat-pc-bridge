@@ -79,8 +79,8 @@ def test_delayed_peer_and_first_scan_of_another_shard(setup):
     add(path, FIRST, "arrived while resolving")
     other = path.with_name("message_1.db")
     database(other)
-    add(other, NEW, "also historical")
-    assert poll(r) == ["arrived while resolving"]
+    add(other, NEW, "new shard")
+    assert poll(r) == ["arrived while resolving", "new shard"]
     add(other, NEW, "after baseline")
     assert poll(r) == ["after baseline"]
 
@@ -284,10 +284,10 @@ def test_wal_shrink_regrow_and_uncommitted_tail(monkeypatch):
         return data
 
     monkeypatch.setattr(sql, "_decrypt_authenticated", decrypt)
-    monkeypatch.setattr(sql, "parse_wal", lambda _: SimpleNamespace(report=None, frames=frames))
+    monkeypatch.setattr(sql, "parse_wal", lambda _: SimpleNamespace(report=sql.WalReport(5, 5, 4, 1, 0, 3), frames=frames))
     main = page(1) + page(2) + page(3)
     assert sql.decrypt_snapshot(main, bytes(32), b"wal").data == page(1) + page(22) + page(32)
-    assert checked == [1, 2, 3, 31, 21, 22, 32, 23]
+    assert checked == [1, 2, 3, 31, 21, 22, 32]
     # A truncated page cannot be reused silently on later growth.
     frames[3] = sql.WalFrame(2, 3, page(25))
     with pytest.raises(sql.SnapshotError, match="missing_committed_pages"):
@@ -598,8 +598,12 @@ async def test_quote_after_restart_respects_old_withdrawals(setup, monkeypatch, 
     rows, ack = inst.poll()
     *withdrawals, row = rows
     assert [r.server_id for r in withdrawals if r.text is wx_reader.RECALL] == ([3] if withdrawn else [])
-    assert row.reply_server_id == ("" if location in {"unavailable", "missing_key"} else "3")
-    assert bool(row.quote_meta) is (location == "live")
+    unverified = location in ("unavailable", "missing_key")
+    assert row.reply_server_id == ("" if unverified else "3")
+    assert bool(row.quote_meta) == (not withdrawn and not unverified)
+    if unverified:
+        assert row.text == "new question"
+        assert not any((row.ref_image, row.image, row.video, row.attachment))
     if cached:
         ids = IdMap(":memory:", config)
         with closing(ids.db):
@@ -611,11 +615,27 @@ async def test_quote_after_restart_respects_old_withdrawals(setup, monkeypatch, 
             mid = bridge.ws.send_json.await_args.args[0]["message_id"]
             assert await bridge._report_rows(bridge.ws, rows)
             frames = [call.args[0] for call in bridge.ws.send_json.await_args_list]
-            assert "new question" in frames[-1]["raw_message"] and "wx_reply_video" not in frames[-1]
+            assert "new question" in frames[-1]["raw_message"]
+            assert ("wx_reply_video" in frames[-1]) == (not withdrawn and not unverified)
+            if unverified:
+                assert "old body" not in str(frames[-1])
             assert (mid in bridge.cache) is not withdrawn
             assert [f["post_type"] for f in frames] == (["message", "notice", "message"] if withdrawn
                                                        else ["message", "message"])
     ack()
+
+
+@pytest.mark.parametrize("failure", [OSError, TypeError, sqlite3.OperationalError])
+def test_quote_retry_never_returns_unverified_body(setup, monkeypatch, failure):
+    from unittest.mock import Mock
+    inst = reader(setup[0])
+    inst.keys = {"other": {}}
+    monkeypatch.setattr(inst, "shards", lambda: [SHARD, "other"])
+    check = Mock(side_effect=failure)
+    monkeypatch.setattr(inst, "_shard_reference", check)
+    with pytest.raises(failure):
+        inst.other_shard_reference(SHARD, "table", 1, True, (FIRST, 1))
+    assert check.call_count == 2
 
 
 def test_quoted_body_reuses_only_unchanged_shard_withdrawals(setup, monkeypatch):
@@ -677,7 +697,7 @@ def test_keyword_history_releases_obsolete_shards_before_next_open(setup, monkey
     assert not opened
 
 
-def test_no_partial_history_or_document_when_shard_key_is_missing(setup, monkeypatch):
+def test_readable_history_remains_when_shard_key_is_missing(setup, monkeypatch):
     import wx_history
     from wx_crypto import reader_snapshot
     from .test_wechat_bridge import GROUP
@@ -688,9 +708,8 @@ def test_no_partial_history_or_document_when_shard_key_is_missing(setup, monkeyp
     inst = Reader(root, dict(CONFIG, allowed_groups=[GROUP]))
     monkeypatch.setattr(reader_snapshot, "read_keys", lambda: {SHARD: "fixture"})
     monkeypatch.setattr(reader_snapshot, "snapshot", wx_reader.snapshot)
-    for function, args in [(wx_history.group_history, (1, 10)), (wx_history.quoted_document, (3,))]:
-        with pytest.raises(RuntimeError, match="history_snapshot_unavailable"):
-            function(inst, GROUP, *args)
+    assert "old text" in wx_history.group_history(inst, GROUP, 1, 10)
+    assert wx_history.quoted_document(inst, GROUP, 3) is None
 
 
 @pytest.mark.asyncio

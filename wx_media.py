@@ -33,6 +33,7 @@ from aiohttp.resolver import ThreadedResolver
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from runtime import DATA, WindowsDPAPI
+from wx_document import MAX_IMAGE_BYTES, image_file_bytes, _same_path
 from wx_files import atomic_write
 
 MAX_IMAGE = 15 * 1024 * 1024
@@ -40,9 +41,9 @@ MAX_VIDEO_COVER = 1024 * 1024
 MAX_EMOTICON_PNG = 1024 * 1024
 MAX_EMOTICON_CACHE = 256 * 1024 * 1024
 MAX_EMOTICON_FILES = 3000
-_FAKE_IP_EMOTICON_HOSTS = {"mmbiz.qpic.cn", "emoji.qpic.cn"}
+_FAKE_IP_EMOTICON_HOSTS = {"mmbiz.qpic.cn", "emoji.qpic.cn", "vweixinf.tc.qq.com", "wxapp.tc.qq.com"}
 _EMOTICON_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
-EMOTICON_HOSTS = _FAKE_IP_EMOTICON_HOSTS | {"vweixinf.tc.qq.com", "wxapp.tc.qq.com"}
+EMOTICON_HOSTS = _FAKE_IP_EMOTICON_HOSTS
 MAX_PIXELS = 25_000_000
 WXGF_UNAVAILABLE = object()
 _WXGF_CACHE = OrderedDict()
@@ -71,16 +72,17 @@ def ffmpeg_executable():
     return next(binaries.glob("ffmpeg-*.exe"), None)
 
 
-def _wxgf_png(raw):
-    if len(raw) > MAX_IMAGE or not (executable := ffmpeg_executable()):
+def _wxgf_png(raw, *, timeout=4):
+    if len(raw) > MAX_IMAGE_BYTES or not (executable := ffmpeg_executable()):
         return None
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     try:
         result = subprocess.run(
-            [str(executable), "-loglevel", "error", "-max_pixels", str(MAX_PIXELS),
+            [str(executable), "-loglevel", "error", "-max_pixels", str(2 * MAX_PIXELS),
              "-f", "hevc", "-i", "pipe:0", "-frames:v", "1",
+             "-vf", "scale=w='min(iw,2048)':h='min(ih,2048)':force_original_aspect_ratio=decrease",
              "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
-            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, **options,
+            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, **options,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -157,8 +159,9 @@ def _cache_dir(name):
 
 
 def cleanup_media():
-    cutoff = time() - 3600
+    now = time()
     for name in ("inbound_media", "outbound_media", "inbound_voice"):
+        cutoff = now - (12 if name == "inbound_media" else 1) * 3600
         try:
             with os.scandir(DATA / "tmp" / name) as entries:
                 for entry in entries:
@@ -202,7 +205,67 @@ def cleanup_media():
             break
 
 
-def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = True):
+def _reuse_media(path):
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        os.utime(path)
+    except (PermissionError, FileNotFoundError):
+        return path.is_file()
+    return True
+
+
+def _store_image(plain, ext):
+    folder = _cache_dir("inbound_media")
+    out = folder / (hashlib.sha1(plain).hexdigest() + "." + ext)
+    if not _reuse_media(out):
+        atomic_write(out, plain, content_addressed=True)
+    return out
+
+
+def _bounded_image(raw, ext, *, verify=False):
+    Image = _pil_image()
+    try:
+        image = Image.open(BytesIO(raw), formats=["JPEG", "PNG", "GIF", "BMP", "WEBP"])
+    except OSError:
+        # Preserve the existing native DAT magic check only for unrecognized headers.
+        return (raw, ext) if ext != "bmp" and not verify and len(raw) <= MAX_IMAGE else None
+    except (Image.DecompressionBombError, ValueError, SyntaxError):
+        return None
+    try:
+        with image:
+            pixels = image.width * image.height
+            if pixels > 2 * MAX_PIXELS:
+                return None
+            if ext != "bmp" and len(raw) <= MAX_IMAGE and pixels <= MAX_PIXELS:
+                if verify:
+                    image.load()
+                return raw, ext
+            from PIL import ImageOps
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+            with _CappedBuffer(MAX_IMAGE) as output:
+                if ext != "bmp" and "A" not in image.getbands() and "transparency" not in image.info:
+                    image.convert("RGB").save(output, "JPEG", quality=90)
+                    return output.getvalue(), "jpg"
+                image.convert("RGBA").save(output, "PNG")
+                return output.getvalue(), "png"
+    except (Image.DecompressionBombError, OSError, ValueError, SyntaxError):
+        return None
+
+
+def cache_image_file(account, metadata):
+    try:
+        raw = image_file_bytes(account, metadata)
+        if raw and (ext := image_ext(raw) or ("bmp" if raw.startswith(b"BM") else None)):
+            if decoded := _bounded_image(raw, ext, verify=True):
+                return _store_image(*decoded)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = True, verify=False, deadline=float("inf")):
     try:
         aes = bytes.fromhex(keys.get("aes_key") or "")
     except (ValueError, TypeError):
@@ -220,25 +283,26 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
         if variant == "thumb" and not allow_thumb and not wxgf_failed:
             break
         for date, md5 in ((date, md5) for date in months for md5 in hashes):
+            if monotonic() >= deadline:
+                return None
             path = account / "msg/attach" / digest / date / "Img" / (md5 + suffix)
             try:
                 with path.open("rb") as src:
+                    if verify and not _same_path(src, path):
+                        continue
                     stat = os.fstat(src.fileno())
+                    if stat.st_size > MAX_IMAGE_BYTES:
+                        continue
                     stamp = stat.st_size, stat.st_mtime_ns, stat.st_ino
                     cache_key = path, DATA, aes, xor
                     with _WXGF_CACHE_LOCK:
                         cached = _WXGF_CACHE.get(cache_key)
                         if cached is not None:
                             _WXGF_CACHE.move_to_end(cache_key)
-                    if cached is not None and cached[0] == stamp:
-                        try:
-                            os.utime(cached[1])
-                        except FileNotFoundError:
-                            pass
-                        else:
-                            return cached[1]
-                    raw = src.read(MAX_IMAGE + 1)
-                    if len(raw) > MAX_IMAGE or not (decoded := _decrypt_dat(raw, aes, xor)):
+                    if cached is not None and cached[0] == stamp and _reuse_media(cached[1]):
+                        return cached[1]
+                    raw = src.read(MAX_IMAGE_BYTES + 1)
+                    if len(raw) > MAX_IMAGE_BYTES or not (decoded := _decrypt_dat(raw, aes, xor)):
                         continue
                     plain, ext = decoded
                     if ext == "wxgf":
@@ -247,19 +311,23 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
                             continue
                 transcoded = ext == "wxgf"
                 if transcoded:
-                    if wxgf_failed and variant != "thumb":
-                        continue
-                    if not (plain := _wxgf_png(plain)):
-                        if variant != "thumb":
+                    if deadline == float("inf"):
+                        plain = _wxgf_png(plain)
+                    else:
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            return None
+                        plain = _wxgf_png(plain, timeout=min(4, remaining))
+                    if not plain:
+                        if variant != "thumb" and (not ffmpeg_executable() or time() - stat.st_mtime >= 2):
                             wxgf_failed = True
                         continue
                     ext = "png"
-                folder = _cache_dir("inbound_media")
-                out = folder / (hashlib.sha1(plain).hexdigest() + "." + ext)
-                try:
-                    os.utime(out)
-                except FileNotFoundError:
-                    atomic_write(out, plain)
+                elif decoded := _bounded_image(plain, ext, verify=verify):
+                    plain, ext = decoded
+                else:
+                    continue
+                out = _store_image(plain, ext)
                 if transcoded:
                     with _WXGF_CACHE_LOCK:
                         _WXGF_CACHE[cache_key] = stamp, out
@@ -276,7 +344,7 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
                         dimensions = "unknown"
                     logging.info("微信图片缓存 variant=%s dimensions=%s bytes=%d", variant, dimensions, len(plain))
                 return out
-            except OSError:
+            except (ImportError, OSError, ValueError):
                 continue
     return WXGF_UNAVAILABLE if wxgf_failed else None
 
@@ -300,9 +368,8 @@ def video_files(account, hashes, created, *, include_cover=True):
             if len(raw) > MAX_VIDEO_COVER or image_ext(raw) != "jpg":
                 continue
             target = _cache_dir("inbound_media") / (hashlib.sha256(raw).hexdigest() + "_thumb.jpg")
-            if not target.is_file():
-                atomic_write(target, raw)
-            os.utime(target)
+            if not _reuse_media(target):
+                atomic_write(target, raw, content_addressed=True)
             cover = str(target)
         except OSError:
             continue
@@ -343,8 +410,7 @@ def cached_emoticon_path(digest):
     out = DATA / "tmp/emoticons" / f"emoticon_{digest.lower()}.png"
     try:
         info = out.stat()
-        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_EMOTICON_PNG:
-            os.utime(out)
+        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_EMOTICON_PNG and _reuse_media(out):
             return out
     except OSError:
         pass
@@ -410,7 +476,7 @@ async def download_emoticon(urls, keys, length, digest):
                         if len(raw) > MAX_IMAGE:
                             continue
                         require_decryption = scheme == "http" and hashlib.md5(raw).hexdigest() != digest.lower()
-                        if png := emoticon_png(bytes(raw), keys[:1] if require_decryption else keys, length,
+                        if png := emoticon_png(bytes(raw), keys, length,
                                                require_decryption=require_decryption):
                             return png
                 except (ClientError, OSError, ValueError):
@@ -470,7 +536,7 @@ def cache_emoticon(account, digest, aeskey, length, *, urls=(), load_db=None):
                     loop.set_default_executor(_DownloadExecutor(max_workers=2, thread_name_prefix="wx-cdn"))
                     png = loop.run_until_complete(download_emoticon((*urls, *db_urls), (aeskey, db_key), length, digest))
         if png:
-            atomic_write(out, png)
+            atomic_write(out, png, content_addressed=True)
             return out
     except OSError:
         logging.warning("微信动画表情本地缓存不可用")
@@ -543,6 +609,10 @@ def materialize_images(sources):
             if len(raw) > MAX_IMAGE:
                 continue
             ext = image_ext(raw) or ("bmp" if raw.startswith(b"BM") else None)
+            if ext == "bmp":
+                if not (converted := _bounded_image(raw, ext, verify=True)):
+                    continue
+                raw, ext = converted
             if ext == "webp":
                 raw = webp_png(raw)
                 ext = "png"
@@ -583,7 +653,7 @@ def _media_site_packages():
     return prefix / "Lib/site-packages"
 
 
-def webp_png(raw, *, white_background=False):
+def _pil_image():
     try:
         from PIL import Image
     except ImportError:
@@ -598,6 +668,11 @@ def webp_png(raw, *, white_background=False):
                 from PIL import Image
             finally:
                 sys.path.remove(path)
+    return Image
+
+
+def webp_png(raw, *, white_background=False):
+    Image = _pil_image()
     try:
         with Image.open(BytesIO(raw)) as image:
             if image.width * image.height > MAX_PIXELS:

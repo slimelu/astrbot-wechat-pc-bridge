@@ -80,7 +80,7 @@ async def test_numbered_reply_window_is_bound_to_confirmed_batch(monkeypatch, pr
         assert (await request(a, 2))["retcode"] == 1403
         assert (await request(b, 2))["retcode"] == 0
         assert len(bridge.sends) == 4
-        now = 193
+        now = 238
         assert (await request(a, 3))["retcode"] == 1403
         assert sender.send.await_count == 5
     finally:

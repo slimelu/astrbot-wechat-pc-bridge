@@ -15,6 +15,7 @@ from onebot_text import sanitize_outbound as sanitize_outbound
 from wx_windows import dpi_context, window_matches
 
 
+_TEXT_REOPEN_IDLE = 3.0
 _CHAT_WINDOW_CLASS = re.compile(r"Qt\d+QWindowIcon")
 
 
@@ -192,16 +193,19 @@ def _account_family(holders, parents):
 
 
 def controls(root):
-    pid = root.ProcessId
-    edits, buttons = [], []
-    for node, _ in auto.WalkControl(root):
-        if node.ProcessId != pid:
-            continue
-        kind = node.ControlTypeName
-        if kind == "EditControl" and node.AutomationId == "chat_input_field":
-            edits.append(node)
-        elif kind == "ButtonControl" and node.Name == "发送":
-            buttons.append(node)
+    try:
+        pid = root.ProcessId
+        edits, buttons = [], []
+        for node, _ in auto.WalkControl(root):
+            if node.ProcessId != pid:
+                continue
+            kind = node.ControlTypeName
+            if kind == "EditControl" and node.AutomationId == "chat_input_field":
+                edits.append(node)
+            elif kind == "ButtonControl" and node.Name == "发送":
+                buttons.append(node)
+    except COMError as exc:
+        raise WindowMissing(MISSING) from exc
     return edits, buttons
 
 
@@ -288,7 +292,7 @@ def _fullscreen_busy(target=None):
 
     try:
         blocked = wx_desktop._notification_blocked()
-        if blocked == "screen_locked":  # QUNS_NOT_PRESENT also covers screen savers and display sleep.
+        if blocked == "screen_locked":  # Background text uses the confirmed session idle tick.
             return False
         return bool(blocked or wx_desktop._foreground_blocked(target))
     except OSError:
@@ -342,7 +346,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
         logging.info("%s hwnd=%s fg=%s need_click=%s",
                      reason, hwnd, user32.GetForegroundWindow(), need_click)
         monitor = wx_desktop._INPUT_MONITOR
-        if monitor is None or not monitor.monitor_ready or not monitor.thread.is_alive():
+        if monitor is None or not monitor.thread.is_alive():
             raise SendFailure("微信输入监测不可用")
         raise SendDeferred(reason, "input_busy")
 
@@ -376,7 +380,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
             defer_refocus("全屏或免打扰中，暂缓后台输入框重聚")
         if wx_desktop._desktop_locked(confirmed=True):
             if wx_desktop._typing_or_click_idle(3.0, locked=True) and observe_foreground() == fg:
-                return fg
+                return fg or 0  # NULL HWND is valid on the confirmed lock screen.
             return None
         if not fg or not wx_desktop._typing_or_click_idle(3.0):
             return None
@@ -435,7 +439,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
             return False
         with _focus_lock:
             click_stamp = wx_desktop.human_input_stamp()
-            can_click = _observe_foreground_locked() == prev_fg and not touched.is_set()
+            can_click = (_observe_foreground_locked() or 0) == prev_fg and not touched.is_set()
             if can_click:
                 # Input elsewhere during the idle wait predates the actual refocus.
                 _focus_attempts[hwnd][touched] = click_stamp, True
@@ -548,6 +552,13 @@ def _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
 
 def find_group_window(root, group, title, *, visible_only=False):
     """Keep the legacy keyword. Hidden or minimized targets are never safe for delivery."""
+    try:
+        return _find_group_window(root, group, title)
+    except COMError as exc:
+        raise WindowMissing(MISSING) from exc
+
+
+def _find_group_window(root, group, title):
     holders, family = account_pids(root)
     if selected := _scan_group_window(holders, family, group, title):
         return selected
@@ -666,7 +677,7 @@ def _matching_restorable_windows(holders, family, chat, title):
     return exact or fallback
 
 
-def reopen_chat(root, chat, title, min_idle_sec, active):
+def reopen_chat(root, chat, title, min_idle_sec, active, *, idle_checked=False):
     # Historical probes confirm restoring an existing child. Creating a new one
     # requires a verified native/UIA action for the installed client build.
     import wx_desktop
@@ -679,7 +690,14 @@ def reopen_chat(root, chat, title, min_idle_sec, active):
         hwnd, pid = matches[0]
         original = user32.GetForegroundWindow()
         hidden, iconic = not user32.IsWindowVisible(hwnd), user32.IsIconic(hwnd)
-        if (not original or not active() or not wx_desktop.pc_is_truly_idle(min_idle_sec)[0]
+        if not original or not active():
+            return False
+        if idle_checked:
+            if not wx_desktop._keyboard_idle(min_idle_sec) or _fullscreen_busy(hwnd):
+                return False
+        elif not wx_desktop.pc_is_truly_idle(min_idle_sec)[0]:
+            return False
+        if (not active()
                 or _matching_restorable_windows(holders, family, chat, title) != [(hwnd, pid)]
                 or original != user32.GetForegroundWindow() or not active()
                 or not window_matches(user32, hwnd, pid, title)):
@@ -870,14 +888,17 @@ class Sender:
 
         if not title or time.monotonic() < self.reopen_after.get(chat, 0) or not active():
             return False
-        idle, reason = wx_desktop.pc_is_truly_idle(self.media_idle_sec)
+        threshold = _TEXT_REOPEN_IDLE if text_send else self.media_idle_sec
+        if text_send:
+            idle = wx_desktop._keyboard_idle(threshold) and not _fullscreen_busy()
+            reason = "input_or_fullscreen"
+        else:
+            idle, reason = wx_desktop.pc_is_truly_idle(threshold)
         if not idle:
-            if text_send and reason.endswith("_error"):
-                raise SendFailure(f"微信独立窗恢复检查失败 ({reason})")
             logging.info("微信独立窗缺失，空闲门禁已跳过 (%s)", reason)
             return False
         try:
-            if restored := reopen_chat(root, chat, title, self.media_idle_sec, active):
+            if restored := reopen_chat(root, chat, title, threshold, active, idle_checked=True):
                 return restored
         except (COMError, OSError, RuntimeError) as exc:
             logging.warning("微信独立窗恢复失败 (%s)", type(exc).__name__)
@@ -898,7 +919,7 @@ class Sender:
                 import wx_desktop
 
                 def restored_active():
-                    return active() and wx_desktop._keyboard_idle(self.media_idle_sec)
+                    return active() and wx_desktop._keyboard_idle(_TEXT_REOPEN_IDLE)
 
                 restored_active.submitting = getattr(active, "submitting", None)
                 restored_active.submitted = getattr(active, "submitted", None)

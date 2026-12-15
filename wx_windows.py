@@ -16,6 +16,8 @@ def dpi_context(user32):
 
 
 def window_matches(user32, hwnd, pid, title):
+    if not hwnd or not title:
+        return False
     current = w.DWORD()
     if not user32.GetWindowThreadProcessId(hwnd, c.byref(current)) or current.value != pid:
         return False

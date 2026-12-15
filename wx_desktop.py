@@ -10,6 +10,7 @@ import logging
 import math
 import re
 import struct
+from queue import SimpleQueue
 from subprocess import TimeoutExpired
 from threading import Event, Lock, RLock, Thread
 from time import monotonic, sleep, time
@@ -36,7 +37,6 @@ IMAGE_GATE_REASONS = frozenset("""
 """.split())
 MAX_CLIPBOARD_BYTES = 32 * 1024 * 1024
 PRESERVED_STD_FORMATS = {1, 7, 8, 13, 15, 16, 17}
-CF_BITMAP = 2  # A native HBITMAP, unlike the memory-backed CF_DIB / CF_DIBV5.
 _KEY_SUPPRESS_UNTIL = 0.0
 _SEND_INPUT_MARK = 0x57584252
 _INPUT_MONITOR = None
@@ -273,6 +273,8 @@ _signature(user32, "DispatchMessageW", w.LPARAM, c.POINTER(w.MSG))
 _signature(user32, "DefWindowProcW", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 _signature(user32, "MsgWaitForMultipleObjectsEx", w.DWORD, w.DWORD, c.POINTER(w.HANDLE), w.DWORD, w.DWORD, w.DWORD)
 _signature(user32, "SetThreadDpiAwarenessContext", c.c_void_p, c.c_void_p)
+_signature(user32, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
+_signature(user32, "GetWindowLongW", w.LONG, w.HWND, c.c_int)
 _signature(user32, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
 _signature(user32, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
 _signature(user32, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
@@ -453,7 +455,7 @@ class _InputMonitor:
             counts["real_input" if real else "zero_noop"] += 1
 
     def run(self):
-        had_desktop = False
+        had_desktop = self.state_file.exists()
         hwnd = None
         registered = ()
         desktop_ok = sniffing = False
@@ -493,6 +495,8 @@ class _InputMonitor:
                     status = "ok" if tick is not None else "GetLastInputInfo failed"
                     if not desktop_ok:
                         status = "GetCursorPos failed"
+                        if had_desktop:
+                            self._invalidate_state(preserve_last=True)
                     log_sniff()
                     sniffing = False
                     self.previous_reports.clear()
@@ -502,7 +506,7 @@ class _InputMonitor:
                         self.monitor_ready = True
                         had_desktop = True
                     elif not desktop_ok and self.monitor_ready:
-                        self._invalidate_state()
+                        self._invalidate_state(preserve_last=True)
 
                 for _ in range(64):
                     if not user32.PeekMessageW(c.byref(msg), None, 0, 0, 1):  # PM_REMOVE
@@ -650,7 +654,7 @@ def _foreground_blocked(target):
     with dpi_context(user32):
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return "screen_locked"
+            return "screen_locked" if _session_locked() else "foreground_check_error"
         name, rect = c.create_unicode_buffer(256), w.RECT()
         if not user32.GetClassNameW(hwnd, name, len(name)):
             raise c.WinError(c.get_last_error())
@@ -664,7 +668,10 @@ def _foreground_blocked(target):
         width = min(rect.right, screen.right) - max(rect.left, screen.left)
         height = min(rect.bottom, screen.bottom) - max(rect.top, screen.top)
         if width >= (screen.right - screen.left) * 0.99 and height >= (screen.bottom - screen.top) * 0.99:
-            if not callable(target) or hwnd != target():
+            # Maximized windows may cover the whole monitor with an auto-hidden taskbar.
+            style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+            caption = 0x00C00000  # WS_CAPTION
+            if (style & caption) != caption and (not callable(target) or hwnd != target()):
                 return "fullscreen_window"
         return None
 
@@ -673,7 +680,9 @@ def _notification_blocked():
     state = c.c_int()
     if c.windll.shell32.SHQueryUserNotificationState(c.byref(state)) != 0:
         raise OSError("SHQueryUserNotificationState")
-    return {1: "screen_locked", 2: "fullscreen_window", 3: "fullscreen_d3d", 4: "presentation_mode"}.get(state.value)
+    if _session_locked():
+        return "screen_locked"
+    return {2: "fullscreen_window", 3: "fullscreen_d3d", 4: "presentation_mode"}.get(state.value)
 
 
 def _session_locked():
@@ -692,13 +701,7 @@ def _session_locked():
 
 
 def _desktop_locked(*, confirmed=False):
-    if confirmed:
-        return _session_locked()
-    # The Windows lock screen can own a nonzero foreground HWND.
-    try:
-        return not user32.GetForegroundWindow() or _notification_blocked() == "screen_locked"
-    except OSError:
-        return True
+    return _session_locked()
 
 
 def pc_is_truly_idle(min_idle_sec=300.0, target_hwnd=None, *, input_idle=None):
@@ -708,7 +711,7 @@ def pc_is_truly_idle(min_idle_sec=300.0, target_hwnd=None, *, input_idle=None):
          "input_active", "input_check_error"),
         (_display_required, "display_required", "power_check_error"),
         (_gamepad_active, "gamepad_active", "gamepad_check_error"),
-        (lambda: _audio_peak() > 0.002, "audio_playing", "audio_check_error"),
+        (lambda: _audio_peak() > 0.015, "audio_playing", "audio_check_error"),
         (lambda: _foreground_blocked(target_hwnd), None, "foreground_check_error"),
     ):
         try:
@@ -753,10 +756,15 @@ def _clipboard(owner, *, attempts=1):
 
 def _read_hglobal(fmt, *, limit=MAX_CLIPBOARD_BYTES):
     handle = user32.GetClipboardData(fmt)
-    if not handle or not (ptr := kernel.GlobalLock(handle)):
+    if not handle:
+        return None
+    c.set_last_error(0)
+    size = kernel.GlobalSize(handle)
+    if fmt >= 0xC000 and size == 0 and not c.get_last_error():
+        return b""  # Empty registered marker, distinct from an unreadable handle.
+    if not (ptr := kernel.GlobalLock(handle)):
         return None
     try:
-        size = kernel.GlobalSize(handle)
         if not 0 < size <= limit:
             return None
         return c.string_at(ptr, size)
@@ -783,21 +791,26 @@ def _snapshot_clipboard():
     name_buf = c.create_unicode_buffer(128)
     remaining = MAX_CLIPBOARD_BYTES
     for fmt in formats:
-        if fmt == CF_BITMAP and {8, 17}.intersection(formats):
-            continue  # Windows synthesizes CF_BITMAP from the saved DIB.
-        if fmt not in PRESERVED_STD_FORMATS and not 0xC000 <= fmt <= 0xFFFF:
+        if fmt == 2 and {8, 17}.intersection(formats):
+            continue  # Windows synthesizes CF_BITMAP from DIB or DIBV5.
+        name = ""
+        try:
+            if 0xC000 <= fmt <= 0xFFFF:
+                if not user32.GetClipboardFormatNameW(fmt, name_buf, len(name_buf)):
+                    return None
+                name = name_buf.value
+            elif fmt not in PRESERVED_STD_FORMATS:
+                return None
+            raw = _read_hglobal(fmt, limit=remaining)
+        except OSError:
             return None
-        raw = _read_hglobal(fmt, limit=remaining)
+        if raw == b"" and name in {"vscode-editor-data", "MSDEVLineSelect", "VisualStudioEditorOperationsLineCutCopyClipboardTag"}:
+            continue
         if not raw:
             return None
+        if name == "Preferred DropEffect" and (len(raw) < 4 or struct.unpack_from("<I", raw)[0] & 2):
+            return None  # Preserve Explorer's pending Ctrl+X operation.
         remaining -= len(raw)
-        if fmt >= 0xC000:
-            length = user32.GetClipboardFormatNameW(fmt, name_buf, len(name_buf))
-            if not length:
-                return None
-            if name_buf.value == "Preferred DropEffect" and (
-                    len(raw) < 4 or struct.unpack_from("<I", raw)[0] & 2):
-                return None  # Preserve Explorer's pending Ctrl+X operation.
         items.append((fmt, raw))
     return items if items else None
 
@@ -934,6 +947,21 @@ def _activate_window(target, current, idle, uia_win=None, *, restoring=False):
     return user32.GetForegroundWindow() == target
 
 
+def _restore_window(hwnd, original, above, unchanged, target_valid):
+    try:
+        if (not original or original == hwnd or user32.GetForegroundWindow() not in (hwnd, original)
+                or not unchanged() or not target_valid()):
+            return
+        if user32.GetForegroundWindow() == hwnd and restorable_foreground(user32, original):
+            _activate_window(original, hwnd, unchanged, restoring=True)
+        # A foreground lock can reject activation. Lower the chat without injecting keys.
+        if user32.GetForegroundWindow() in (hwnd, original) and unchanged() and target_valid():
+            after = above if above and user32.IsWindow(above) else 1  # HWND_BOTTOM
+            user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x13)  # NOMOVE | NOSIZE | NOACTIVATE
+    except (OSError, RuntimeError, COMError) as exc:
+        logging.debug("微信独立窗归位失败 (%s)", type(exc).__name__)
+
+
 def _media_editor(window, exact):
     edits, _ = controls(window)
     if len(edits) > 1 or exact and not edits:
@@ -962,9 +990,8 @@ def _focus_editor(hwnd, edit):
 
 def send_images(root, group, title, paths, min_idle_sec, active, *, restored=None):
     """Recheck idle status on the UI worker immediately before clipboard use."""
-    ready = check_send_idle(min_idle_sec, root, group, title)
-    if not ready[0] or not active():
-        return ready if not ready[0] else (False, "expired")
+    if not active():
+        return False, "expired"
     try:
         with auto.UIAutomationInitializerInThread():
             selected = find_group_window(root, group, title, visible_only=True)
@@ -992,6 +1019,7 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
     original = user32.GetForegroundWindow()
     if not original:
         return False, "screen_locked"
+    above = user32.GetWindow(hwnd, 3) if original != hwnd else None
     stamp = human_input_stamp(monitored=True)
     owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, w.HWND(-3), None, None, None)
     if not owner:
@@ -1058,16 +1086,6 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
             return False, "expired"
         if not _send_keys([(0x0D, 0), (0x0D, 2)], pressed):
             return False, "enter_denied"
-        if before is not None:
-            for _ in range(15):
-                sleep(0.10)
-                try:
-                    if (_db_stamp(root) != before or not active()
-                            or not idle() or user32.GetForegroundWindow() != hwnd):
-                        break
-                except OSError:
-                    break
-        return True, "sent"
     except ClipboardBusy:
         return False, "clipboard_busy"
     finally:
@@ -1079,24 +1097,28 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
         finally:
             try:
                 if changed and saved_items is not None:
-                    with _clipboard(owner, attempts=6):
+                    with _clipboard(owner, attempts=10):
                         if user32.GetClipboardSequenceNumber() == clip_seq:
                             _write_clipboard_items(saved_items)
             except OSError:
                 logging.warning("微信群图片投递后无法恢复剪贴板")
             finally:
                 try:
-                    if (switched and user32.GetForegroundWindow() == hwnd and target_valid()
-                            and restorable_foreground(user32, original)
-                            and idle()
-                            and not _activate_window(original, hwnd, idle,
-                                                     restoring=True)):
-                        logging.debug("微信群图片投递后无法恢复前台窗口")
-                except (OSError, RuntimeError, COMError) as exc:
-                    logging.debug("微信群图片投递后无法恢复前台窗口 (%s)", type(exc).__name__)
+                    if switched:
+                        _restore_window(hwnd, original, above, idle, target_valid)
                 finally:
                     user32.DestroyWindow(owner)
 
+    # Only observe the database after returning the clipboard and foreground.
+    if before is not None:
+        for _ in range(5):
+            sleep(0.10)
+            try:
+                if _db_stamp(root) != before or not active() or not idle():
+                    break
+            except OSError:
+                break
+    return True, "sent"
 
 
 def status_voice(min_idle_sec, pids, config, *, paused=False):
@@ -1111,9 +1133,18 @@ def status_voice(min_idle_sec, pids, config, *, paused=False):
 
 
 _VOICE_CAPTURE_LOCK = Lock()
+_VOICE_CAPTURE_QUEUE = SimpleQueue()
+_voice_capture_thread = None
+
+
+def _capture_loop():
+    # PrintWindow may hang. Keep one daemon and refuse overlapping requests.
+    while True:
+        _VOICE_CAPTURE_QUEUE.get()()
 
 
 def _voice_frame(hwnd):
+    global _voice_capture_thread
     result = Future()
 
     def capture():
@@ -1144,7 +1175,10 @@ def _voice_frame(hwnd):
     if not _VOICE_CAPTURE_LOCK.acquire(blocking=False):
         raise OSError("voice window capture is still pending")
     try:
-        Thread(target=capture, name="wx-voice-capture", daemon=True).start()
+        if _voice_capture_thread is None or not _voice_capture_thread.is_alive():
+            _voice_capture_thread = Thread(target=_capture_loop, name="wx-voice-capture", daemon=True)
+            _voice_capture_thread.start()
+        _VOICE_CAPTURE_QUEUE.put(capture)
     except BaseException:
         _VOICE_CAPTURE_LOCK.release()
         raise
@@ -1190,7 +1224,7 @@ def _capture_voice_frame(hwnd):
         cleanup.callback(capture.SelectObject, previous)
         if not user32.PrintWindow(hwnd, capture.GetSafeHdc(), 3):
             raise OSError("voice client capture failed")
-        return Image.frombytes("RGB", (width, height), bitmap.GetBitmapBits(True), "raw", "BGRX", 0, -1)
+        return Image.frombytes("RGB", (width, height), bitmap.GetBitmapBits(True), "raw", "BGRX", 0, 1)
 
 
 def _voice_frame_delta(before, after, dpi):
@@ -1362,9 +1396,9 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
     reason = "voice_interrupted"
     capsule = via_capture = capture_seen = False
     capture_manager = frame_before = None
-    next_capture_check = 0.0
+    next_check = 0.0
     held_at = playback_at = playback_ended = released_at = 0.0
-    started = released = cancelled = False
+    started = submitting = released = cancelled = False
     baseline_pads = _gamepad_packets()
 
     def target_valid():
@@ -1377,7 +1411,7 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
         return input_unchanged() and active() and target_valid() and _keyboard_idle(threshold)
 
     def recording_allowed():
-        return (user32.GetForegroundWindow() == hwnd and idle() and not _desktop_locked()
+        return (user32.GetForegroundWindow() == hwnd and idle()
                 and not _notification_blocked() and not _foreground_blocked(hwnd)
                 and not _display_required() and baseline_pads is not None and _gamepad_packets() == baseline_pads)
 
@@ -1389,15 +1423,24 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                 pass
         return None
 
+    def fast_allowed():
+        return user32.GetForegroundWindow() == hwnd and input_unchanged() and active()
+
     def playback_allowed():
-        nonlocal capture_seen, next_capture_check, reason
+        nonlocal capture_seen, next_check, reason
         if reason == "voice_capture_lost":
             return False
+        if not fast_allowed():
+            reason = "voice_interrupted"
+            return False
+        now = monotonic()
+        if now < next_check:
+            return True
+        next_check = now + 0.2
         if not recording_allowed():
             reason = "voice_interrupted"
             return False
-        if capture_manager is not None and monotonic() >= next_capture_check:
-            next_capture_check = monotonic() + 0.15
+        if capture_manager is not None:
             state = capture_is_active()
             if state is True:
                 capture_seen = True
@@ -1405,6 +1448,15 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                 reason = "voice_capture_lost"
                 return False
         return True
+
+    def watch_playback():
+        if not pressed:
+            return False
+        if playback_allowed():
+            return True
+        # WinMM reset/unprepare may itself block. Cancel before the driver drains.
+        finish_key()
+        return False
 
     def recording_cleared():
         clear_frames = 0
@@ -1415,7 +1467,7 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
             restored = ((not capture_seen or capture_is_active() is False)
                         and (frame_before is None or _voice_frame_restored(frame_before, _voice_frame(hwnd), dpi)))
             clear_frames = clear_frames + 1 if restored else 0
-            if clear_frames >= 2:
+            if clear_frames >= 3:
                 return True
         return False
 
@@ -1425,8 +1477,29 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
         # Targeted posts leave the user's new foreground window alone.
         down = user32.PostMessageW(hwnd, 0x0100, 0x1B, 0x00010001)
         up = user32.PostMessageW(hwnd, 0x0101, 0x1B, c.c_int32(0xC0010001).value)
-        # A queued Escape is only an attempt. Require a previously observed recording to stop.
-        return bool(down and up and (capsule or via_capture) and recording_cleared())
+        # Posting is not proof of cancellation. Never wait here with Right Alt down.
+        return bool(down and up and (capsule or via_capture))
+
+    def finish_key(*, submit=False):
+        nonlocal cancelled, released, released_at
+        try:
+            if not submit:
+                cancelled = cancel_recording()
+        except (OSError, RuntimeError, COMError):
+            cancelled = False
+        finally:
+            for _ in range(3):
+                try:
+                    if _send_keys([(key, 3)], pressed):
+                        released_at = monotonic()
+                        released = submit
+                        break
+                except (OSError, RuntimeError, COMError):
+                    continue
+            else:
+                logging.error("语音录制结束时右 Alt 释放未确认")
+                if not submit:
+                    raise VoiceGateDeferred("voice_cancel_unconfirmed", allow_text_fallback=False)
 
     try:
         if not original or not idle() or not _activate_window(hwnd, original, idle, window):
@@ -1464,10 +1537,15 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
         held_at = monotonic()
         deadline = held_at + 1.2
         reason = "capsule_missing"
-        while monotonic() < deadline and recording_allowed():
-            if capture_is_active() is True:
-                via_capture = capture_seen = True
-                break
+        while monotonic() < deadline and fast_allowed():
+            if monotonic() >= next_check:
+                next_check = monotonic() + 0.2
+                if not recording_allowed():
+                    reason = "voice_interrupted"
+                    break
+                if capture_is_active() is True:
+                    via_capture = capture_seen = True
+                    break
             if frame_before is not None:
                 try:
                     capsule = bool(_recording_capsule(frame_before, _voice_frame(hwnd), dpi))
@@ -1475,7 +1553,7 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                     reason = "voice_frame_unavailable"
                     if capture_manager is None:
                         break
-            if capsule:
+            if capsule or not fast_allowed():
                 break
             sleep(0.03)
         if not recording_allowed():
@@ -1483,14 +1561,14 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
         elif capsule or via_capture:
             reason = "voice_playback_failed"
             playback_at = monotonic()
-            complete = play_voice_pcm(device, pcm, playback_allowed)
+            complete = play_voice_pcm(device, pcm, watch_playback)
             playback_ended = monotonic()
             if complete:
                 reason = "voice_interrupted"
                 end = monotonic() + 0.45
-                while monotonic() < end and playback_allowed():
+                while monotonic() < end and watch_playback():
                     sleep(0.025)
-                if playback_allowed():
+                if watch_playback():
                     if capture_seen:
                         still_recording = capture_is_active() is True
                     else:
@@ -1498,66 +1576,47 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                     if not still_recording:
                         reason = "voice_capture_lost"
                     elif playback_allowed() and recording_allowed():
-                        if not _send_keys([(key, 3)], pressed):
-                            raise RuntimeError("voice release outcome unknown")
-                        released_at = monotonic()
-                        released = True
+                        submitting = True
     except VoiceGateDeferred:
         if not started:
             raise
         # After key-down only cancellation evidence and the DB can decide the outcome.
-    except (OSError, ValueError, COMError) as exc:
+    except (OSError, ValueError, RuntimeError, COMError) as exc:
         if not started:
             raise VoiceGateDeferred("editor_unavailable") from exc
     finally:
         try:
             if pressed:
+                finish_key(submit=submitting)
+            if cancelled:
                 try:
-                    if not released:
-                        try:
-                            cancelled = cancel_recording()
-                        except (OSError, RuntimeError, COMError):
-                            cancelled = False
-                finally:
-                    for _ in range(3):  # Retry failed insertion only. A successful key-up is never repeated.
-                        if _send_keys([(key, 3)], pressed):
-                            released_at = monotonic()
-                            break
-                    else:
-                        if not released:
-                            raise VoiceGateDeferred("voice_cancel_unconfirmed", allow_text_fallback=False)
-                        raise RuntimeError("voice key release outcome unknown")
-                if cancelled:
-                    try:
-                        cancelled = recording_cleared()
-                    except (OSError, RuntimeError, COMError):
-                        cancelled = False
+                    cancelled = recording_cleared()
+                except (OSError, RuntimeError, COMError):
+                    cancelled = False
         finally:
-            # Drop the COM reference on this worker before its UI Automation apartment exits.
             capture_manager = None
-            if (original != hwnd and user32.GetForegroundWindow() == hwnd and target_valid()
-                    and input_unchanged() and restorable_foreground(user32, original)
-                    and _activate_window(original, hwnd, input_unchanged, restoring=True)):
-                # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE.
-                if not above or user32.IsWindow(above):
-                    user32.SetWindowPos(hwnd, above, 0, 0, 0, 0, 0x13)
+            _restore_window(hwnd, original, above, input_unchanged, target_valid)
 
     logging.info("voice_record phase=%s start=%s pre_ms=%d hold_ms=%d warmup_ms=%d play_ms=%d cancel_cleared=%s",
                  "released" if released else reason, "capture" if via_capture else "capsule" if capsule else "none",
-                 round((held_at - entered_at) * 1000), round((released_at - held_at) * 1000),
+                 round((held_at - entered_at) * 1000), round((released_at - held_at) * 1000) if released_at else -1,
                  round((playback_at - held_at) * 1000) if playback_at else -1,
                  round((playback_ended - playback_at) * 1000) if playback_ended else -1, cancelled)
-    if released or cancelled:
-        minimum_ms = 0
-        if released:
-            pcm_ms = round(len(pcm) * 1000 / (device.rate * device.channels * 2))
-            minimum_ms = max(1, min(pcm_ms - 120, round(pcm_ms * 0.7)))
-        confirmation = _wait_for_voice_row(reader, chat, own, baseline, minimum_ms)
-        if released and confirmation is True:
-            return True
-        if cancelled and confirmation is False:
-            # An accepted key-down can still produce a delayed database row.
-            raise VoiceGateDeferred(reason, allow_text_fallback=False)
-    if not released:
+    if not submitting:
+        if cancelled:
+            # One observation only. Even a missing row cannot rule out a delayed send.
+            try:
+                if _voice_db_state(reader, chat, own, baseline) is False:
+                    raise VoiceGateDeferred(reason, allow_text_fallback=False)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
         raise VoiceGateDeferred("voice_cancel_unconfirmed", allow_text_fallback=False)
+    pcm_ms = round(len(pcm) * 1000 / (device.rate * device.channels * 2))
+    minimum_ms = max(1, min(pcm_ms - 120, round(pcm_ms * 0.7)))
+    if not released:
+        # If all release attempts failed, check once without waiting with a possibly held key.
+        if _voice_db_state(reader, chat, own, baseline, minimum_ms=minimum_ms) is True:
+            return True
+    elif _wait_for_voice_row(reader, chat, own, baseline, minimum_ms) is True:
+        return True
     raise RuntimeError("voice send outcome unknown")

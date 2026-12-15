@@ -51,7 +51,9 @@ def test_xml_root_is_parsed_once_per_field_and_rejects_spaced_doctype(monkeypatc
     assert fields.node("img") is not None
     parse.assert_called_once()
     assert xml_node("<!   DOCTYPE msg><msg/>", "msg") is None
-    parse.assert_called_once()
+    assert parse.call_count == 2
+    assert xml_node("<!DOCTYPE msg><msg/>", "msg") is None
+    assert xml_node("<msg><![CDATA[<!DOCTYPE msg>]]></msg>", "msg").text == "<!DOCTYPE msg>"
 
 
 @pytest.mark.asyncio
@@ -176,6 +178,8 @@ async def test_onebot_only_marks_known_preflight_deferrals(tmp_path, failure, me
 async def test_window_recovery_exception_stays_a_failure(tmp_path, monkeypatch):
     sender = Sender(tmp_path, 0, Mock(side_effect=WindowMissing("fixture", unavailable=True)))
     monkeypatch.setattr(wx_desktop, "pc_is_truly_idle", Mock(return_value=(True, "idle")))
+    monkeypatch.setattr(wx_desktop, "_keyboard_idle", lambda _: True)
+    monkeypatch.setattr("wx_sender._fullscreen_busy", lambda: False)
     monkeypatch.setattr("wx_sender.reopen_chat", Mock(side_effect=OSError("fixture failed")))
 
     assert not await sender.send(GROUP, "fixture", "text", time.monotonic() + 5)

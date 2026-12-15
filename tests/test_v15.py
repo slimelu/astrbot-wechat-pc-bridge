@@ -208,15 +208,18 @@ def test_uia_error_during_recovery_is_contained(tmp_path, monkeypatch):
 
 
 
-def test_failed_notice_is_attempted_once(tmp_path):
+def test_failed_notice_retries_on_next_request(tmp_path):
     ids = IdMap(':memory:', CONFIG)
     sender = Mock(send=AsyncMock(return_value=False))
     bridge = Bridge(CONFIG, ids, Reader(tmp_path, CONFIG), sender)
     assert bridge.handle_local(USER, USER, 'first')
     asyncio.run(bridge.send_system(*bridge.system_queue.get_nowait()))
     assert bridge.handle_local(USER, USER, 'next')
+    sender.send.return_value = True
+    asyncio.run(bridge.send_system(*bridge.system_queue.get_nowait()))
+    assert bridge.handle_local(USER, USER, 'again')
     assert bridge.system_queue.empty()
-    sender.send.assert_awaited_once()
+    assert sender.send.await_count == 2
     assert bridge.handle_local(USER, USER, '/wx批准 1')
     assert bridge.private_status(USER) == 'pending'
 
@@ -240,7 +243,7 @@ def test_partial_clipboard_write_restores_snapshot_under_lock(tmp_path, monkeypa
 
 
 
-def test_clipboard_unknown_named_format_keeps_entire_snapshot(monkeypatch):
+def test_clipboard_unnamed_format_refuses_overwrite(monkeypatch):
     desktop = Mock()
     desktop.EnumClipboardFormats.side_effect = [13, 0xC001, 0]
     desktop.GetClipboardFormatNameW.return_value = 0

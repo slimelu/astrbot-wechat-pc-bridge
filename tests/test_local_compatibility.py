@@ -13,7 +13,7 @@ def test_local_compatibility_settings(tmp_path, monkeypatch):
     sidecar = tmp_path / "config.local.json"
     sidecar.write_text(json.dumps({"bot_nickname": "Example-Bot",
                                    "id_map_start_id": 80000000,
-                                   "bot_self_id": 999}), encoding="utf-8")
+                                   "bot_self_id": 999}), encoding="utf-8-sig")
     monkeypatch.setattr(runtime, "ROOT", tmp_path)
     data = tmp_path / "data"
     monkeypatch.setattr(runtime, "DATA", data)
@@ -42,4 +42,4 @@ def test_existing_id_map_keeps_recorded_ids(tmp_path):
     original.db.close()
     reopened = id_map.IdMap(database, config)
     assert reopened.to_num("group", "10000008@chatroom") == 80000000
-    assert reopened.to_num("group", "10000004@chatroom") == 80000001
+    assert reopened.to_num("group", "10000004@chatroom") == id_map.FIRST_ID

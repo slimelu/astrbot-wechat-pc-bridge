@@ -15,6 +15,8 @@ from .bridge_fixtures import peer_key, send_request
     ("Chromium internal source URL", b"source", [(13, b"original"), (0xC001, b"source")]),
     ("PNG", None, None),
     ("PNG", b"", None),
+    ("vscode-editor-data", b"", [(13, b"original")]),
+    ("HTML Format", None, None),
     ("Preferred DropEffect", b"\x02\0\0\0", None),
 ])
 def test_clipboard_snapshot(monkeypatch, name, value, expected):
@@ -38,6 +40,29 @@ def test_unavailable_clipboard_handles(monkeypatch, handle):
     monkeypatch.setattr(wx_desktop, "user32", Mock(GetClipboardData=Mock(return_value=handle)))
     monkeypatch.setattr(wx_desktop, "kernel", Mock(GlobalLock=Mock(return_value=0)))
     assert wx_desktop._read_hglobal(13) is None
+
+
+@pytest.mark.parametrize("formats,expected", [
+    ([13, 14], None), ([13, 2], None), ([13, 2, 8], [(13, b"x"), (8, b"x")]),
+    ([2, 17], [(17, b"x")]), ([13, 0x80], None),
+])
+def test_only_synthesizable_standard_bitmap_can_be_skipped(monkeypatch, formats, expected):
+    desktop = Mock()
+    desktop.EnumClipboardFormats.side_effect = [*formats, 0]
+    monkeypatch.setattr(wx_desktop, "user32", desktop)
+    monkeypatch.setattr(wx_desktop, "_read_hglobal", lambda *args, **kwargs: b"x")
+    assert wx_desktop._snapshot_clipboard() == expected
+    desktop.EmptyClipboard.assert_not_called()
+
+
+def test_zero_size_marker_distinct_from_unreadable_handle(monkeypatch):
+    desktop = Mock(GetClipboardData=Mock(return_value=1))
+    kernel = Mock(GlobalLock=Mock(return_value=0), GlobalSize=Mock(return_value=0))
+    monkeypatch.setattr(wx_desktop, "user32", desktop)
+    monkeypatch.setattr(wx_desktop, "kernel", kernel)
+    assert wx_desktop._read_hglobal(0xC001) == b""
+    kernel.GlobalSize.return_value = 10
+    assert wx_desktop._read_hglobal(0xC001) is None
 
 
 def test_zero_byte_clipboard_handle_is_unavailable(monkeypatch):
@@ -64,15 +89,15 @@ def test_group_and_private_display_names():
     assert bridge.user("wxid_example_5")["nickname"] == "好友"
 
 
-def test_one_long_request_charges_each_confirmed_bubble():
+def test_one_long_request_charges_once_for_all_confirmed_bubbles():
     async def run():
         case = bridge_tests.DeliveryV11Tests()
         bridge = case.bridge_for(dict(coalesce_window_sec=0, max_sends_per_5min=1))
         until = time.monotonic() + 5
         replies = await case.responses(bridge, [(1, GROUP, until, "甲" * 3200),
                                                 (2, GROUP, until, "后续")])
-        assert [reply["retcode"] for reply in replies] == [1403, 1403]
-        assert [len(call.args[2]) for call in bridge.sender.send.await_args_list] == [360]
+        assert [reply["retcode"] for reply in replies] == [0, 1403]
+        assert "".join(call.args[2] for call in bridge.sender.send.await_args_list) == "甲" * 3200
         assert len(bridge.sends) == 1
 
     asyncio.run(run())

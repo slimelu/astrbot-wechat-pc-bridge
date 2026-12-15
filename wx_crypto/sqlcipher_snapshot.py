@@ -7,8 +7,8 @@ Snapshot.data, excluded from repr; never serialize that field into reports.
 
 WAL format/checksum: https://www.sqlite.org/fileformat.html#wal_format
 Only the current-generation prefix is examined. A salt mismatch terminates that
-prefix; remaining frames are counted, never resumed or authenticated. Corrupt or
-truncated current-generation frames fail the entire call, even after a commit.
+prefix; remaining frames are counted, never resumed or authenticated. Only frames through
+the last valid commit are decrypted. Partial, uncommitted tails are ignored.
 """
 from dataclasses import dataclass, field
 import hashlib
@@ -127,7 +127,7 @@ def parse_wal(wal: bytes) -> WalScan:
     of transactions. database_pages is zero if the WAL has no valid commit.
     Salt-mismatched tail frames are intentionally not claimed as validated.
     """
-    if not isinstance(wal, bytes) or len(wal) < 32 or (len(wal) - 32) % FRAME_SIZE:
+    if not isinstance(wal, bytes) or len(wal) < 32:
         raise SnapshotError("truncated_wal")
     magic, version, page_size = struct.unpack(">III", wal[:12])
     if magic not in (0x377F0682, 0x377F0683):
@@ -150,13 +150,17 @@ def parse_wal(wal: bytes) -> WalScan:
         if header[8:16] != salt:
             break
         number, size = struct.unpack(">II", header[:8])
-        _page_number(number)
         if size > MAX_PAGE:
             raise SnapshotError("invalid_commit_size")
         page = wal[offset + 24:offset + FRAME_SIZE]
         state = _checksum(header[:8] + page, state, endian)
-        if state != struct.unpack(">II", header[16:24]):
+        if not number or state != struct.unpack(">II", header[16:24]):
+            if not size and not any(
+                    wal[off + 8:off + 16] == salt and any(wal[off + 4:off + 8])
+                    for off in range(offset + FRAME_SIZE, 32 + total * FRAME_SIZE, FRAME_SIZE)):
+                break
             raise SnapshotError("wal_frame_checksum_mismatch")
+        _page_number(number)
         frames.append(WalFrame(number, size, page))
         if size:
             last_commit = index + 1
@@ -167,10 +171,10 @@ def parse_wal(wal: bytes) -> WalScan:
 
 
 def decrypt_snapshot(database: bytes, key: bytes, wal: bytes | None = None) -> Snapshot:
-    """Verify all main pages and current-generation WAL pages; apply commits.
+    """Verify all main pages and committed WAL pages; apply commits.
 
     wal=None means no WAL. An existing empty WAL may be passed as None by the
-    caller after recording its zero size. Nonempty WALs require full framing.
+    caller after recording its zero size. Only complete frames are considered.
     Returns raw SQLite bytes, preserving the source header's WAL mode. A caller
     using sqlite3.deserialize may normalize bytes 18/19 to 1 in a separate
     in-memory copy, then use query_only and integrity_check before schema reads.
@@ -195,8 +199,7 @@ def decrypt_snapshot(database: bytes, key: bytes, wal: bytes | None = None) -> S
         scan = parse_wal(wal)
         report = scan.report
         pending = {}
-        for frame in scan.frames:
-            # Authenticate even a complete uncommitted tail; never expose it.
+        for frame in scan.frames[:report.committed_frames]:
             pending[frame.page_number] = _decrypt_authenticated(
                 frame.data, enc_key, salt, mac_key, frame.page_number, explicit)
             if frame.database_pages:

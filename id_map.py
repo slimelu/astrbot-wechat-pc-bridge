@@ -32,6 +32,8 @@ class IdMap:
             self.to_num("group", config["allowed_groups"][0])
 
     def configure_groups(self, mapping, *, check_only=False):
+        if len(set(mapping.values())) != len(mapping):
+            raise ValueError("OneBot 编号重复")
         for peer, num in mapping.items():
             row = self.db.execute("SELECT kind,wxid FROM ids WHERE num=?", (num,)).fetchone()
             if num in self.fixed or row and row != ("group", peer):
@@ -50,7 +52,7 @@ class IdMap:
             if row:
                 return row[0]
             largest = self.db.execute("SELECT MAX(num) FROM ids WHERE num>0").fetchone()[0] or 0
-            num = largest + 1 if largest else self.first_id
+            num = max(largest + 1, self.first_id)
             while num in self.reserved:
                 num += 1
             self.db.execute("INSERT INTO ids(num,kind,wxid) VALUES (?,?,?)", (num, kind, wxid))

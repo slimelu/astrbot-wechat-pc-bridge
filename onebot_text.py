@@ -24,7 +24,7 @@ _USERINFO = r"""(?:[^\s:/?#@<>"'\x60()[\]（）【】「」《》，。！？、
 _DESTINATION = rf"{_USERINFO}(?:{_LINK_CHAR}|\({_LINK_CHAR}*\)|{_IPV6})+"
 _URL_CHAR = r"""[^\s<>"'\x60（）【】「」《》，。！？、；]"""
 _URL = re.compile(rf"(?:{_HTTP}|www\.){_URL_CHAR}+", re.I)
-_HTTP_OR_AT = re.compile(rf"{_HTTP}{_DESTINATION}|@", re.I)
+_HTTP_OR_AT = re.compile(rf"(?:{_HTTP}|www\.){_DESTINATION}|(?<=[a-z0-9._%+-])@(?=[a-z0-9-]+(?:\.[a-z0-9-]+)+)|(?P<mention>@)", re.I)
 _MARKDOWN_LINK = re.compile(
     rf"\[((?:[^\[\]\r\n]|{_IPV6})*)\]\(({_HTTP}{_DESTINATION})\)",
     re.I,
@@ -32,13 +32,15 @@ _MARKDOWN_LINK = re.compile(
 _SPACE = re.compile(r"\s*")
 _TICKS = re.compile(r"\x60+")
 _BOLD = re.compile(r"(?<![\\*])\*\*([^*\r\n]+?)\*\*(?!\*)")
-_PROTECTED_URL = re.compile(rf"({_URL.pattern})", re.I)
+_PROTECTED_URL = re.compile(rf"({_URL.pattern})", _URL.flags)
 
 
 def _inbound_query(parsed):
     """Keep only media locators understood by the installed article and preview readers."""
     host = parsed.hostname
-    if (parsed.scheme != "https" or not host or parsed.netloc.lower() not in {host, host + ":443"}
+    article_http = parsed.scheme == "http" and host == "mp.weixin.qq.com"
+    port = ":80" if article_http else ":443"
+    if (not (article_http or parsed.scheme == "https") or not host or parsed.netloc.lower() not in {host, host + port}
             or len(parsed.query) > 8192):
         return ""
     if host == "mp.weixin.qq.com" and parsed.path in {"/s", "/s/"}:
@@ -97,6 +99,11 @@ def redact_links(text, *, inbound=False):
                 "wechat.com", "wx.qq.com", "tc.qq.com", "wxapp.tc.qq.com",
             ))
             if private:
+                # A numeric share scene can be immediately followed by prose.
+                if host == "mp.weixin.qq.com" and not parsed.fragment:
+                    tail = re.search(r"(?:^|&)scene=[0-9]+([一-鿿]+)$", parsed.query)
+                    if tail:
+                        suffix = tail[1] + suffix
                 query = _inbound_query(parsed) if inbound or host == "mp.weixin.qq.com" else ""
                 fragment = ""
             else:
@@ -130,7 +137,7 @@ def _expand_inline_links(text):
 
         parts = _PROTECTED_URL.split(_MARKDOWN_LINK.sub(replace, text[start:stop]))
         parts[::2] = [_BOLD.sub(r"\1", part) for part in parts[::2]]
-        return "".join(parts)
+        return _HTTP_OR_AT.sub(lambda m: "＠" if m.lastgroup == "mention" else m[0], "".join(parts))
 
     # Pair equal-length backtick runs without rescanning unmatched delimiters.
     ticks = list(_TICKS.finditer(text))
@@ -176,8 +183,7 @@ def sanitize_outbound(text):
         elif not _RULE.fullmatch(line.rstrip("\r\n")):
             prose.append(_HEADING.sub("", line))
     output.append(_expand_inline_links("".join(prose)))
-    text = redact_links("".join(output))
-    return _HTTP_OR_AT.sub(lambda match: "＠" if match[0] == "@" else match[0], text)
+    return redact_links("".join(output))
 
 
 def _cells(line):
@@ -256,6 +262,7 @@ def split_wechat_text(text: str, *, limit: int = MAX_PART_LENGTH) -> list[str]:
         first = _SPACE.match(text, start).end()
         low = max(start + min(220, remaining // 3, limit), end - max(1, slots - 1) * limit)
         high = min(start + limit, end - 1, max(start + 450, low))
+        low = min(low, high)
         target = min(high, max(low, start + min(360, remaining // 2)))
         cut = target
         for breaks in _BREAKS:

@@ -5,7 +5,7 @@ import json
 import re
 
 from runtime import ROOT, db_root
-from wx_sender import account_pids, controls, user32
+from wx_sender import WindowMissing, account_pids, controls, user32
 import uiautomation as auto
 from comtypes import COMError
 
@@ -24,15 +24,18 @@ def top_windows(pids):
     user32.EnumWindows(collect, 0)
     return handles
 
-def redact(value):
-    return re.sub(r"wxid_([A-Za-z0-9]{1,2})[A-Za-z0-9_-]*([A-Za-z0-9]{3})",
-                  r"wxid_\1...\2", value, flags=re.I)
+def redact(value, title=None):
+    value = re.sub(r"wxid_[\w-]+|[\w.-]+@chatroom", "[id]", value or "", flags=re.I)
+    return value.replace(title, "[title]") if title else value
 
-def show(origin, node, hwnd, pid):
-    print(json.dumps(dict(origin=origin, HWND=hex(hwnd or 0), PID=pid, ClassName=redact(node.ClassName),
-                          AutomationId=redact(node.AutomationId), Name=redact(node.Name),
+
+def show(origin, node, hwnd, pid, title=None):
+    # Every UIA Name may be an unrelated private chat title.
+    print(json.dumps(dict(origin=origin, HWND=hex(hwnd or 0), PID=pid, ClassName=redact(node.ClassName, title),
+                          AutomationId=redact(node.AutomationId, title), Name="[title]" if node.Name else "",
                           IsIconic=bool(hwnd and user32.IsIconic(hwnd)), IsOffscreen=node.IsOffscreen),
                      ensure_ascii=False))
+
 
 def probe(root, group, title):
     user32.GetForegroundWindow.restype = w.HWND
@@ -45,7 +48,7 @@ def probe(root, group, title):
             for hwnd, pid in top_windows(family):
                 try:
                     node = auto.ControlFromHandle(hwnd)
-                    show("EnumWindows", node, hwnd, pid)
+                    show("EnumWindows", node, hwnd, pid, title)
                     if node.AutomationId == "ChatSingleWindow" + group or node.Name == title:
                         found = True
                         edits, buttons = controls(node)
@@ -53,13 +56,17 @@ def probe(root, group, title):
                         print(f"发送按钮={len(buttons)} InvokePattern={[bool(n.GetInvokePattern()) for n in buttons]}")
                         if not edits or not buttons:
                             print("UIA 直接子节点：" + ", ".join(
-                                f"{child.ControlTypeName}/{redact(child.ClassName)}" for child in node.GetChildren()))
-                except COMError:
+                                f"{child.ControlTypeName}/{redact(child.ClassName, title)}" for child in node.GetChildren()))
+                except (COMError, WindowMissing):
                     print(f"HWND={hex(hwnd)} UIA 控件暂不可读")
-            for node in auto.GetRootControl().GetChildren():
+            try:
+                children = auto.GetRootControl().GetChildren()
+            except COMError:
+                children = ()
+            for node in children:
                 try:
                     if node.ProcessId in family:
-                        show("UIA root", node, node.NativeWindowHandle, node.ProcessId)
+                        show("UIA root", node, node.NativeWindowHandle, node.ProcessId, title)
                 except COMError:
                     continue
         if not found:

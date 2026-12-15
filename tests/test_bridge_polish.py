@@ -365,12 +365,13 @@ def test_db_stamp_only_tracks_numbered_main_databases_and_wals(tmp_path):
 
 
 @pytest.mark.parametrize("locked", [True, False])
-def test_postmessage_refocus_at_null_foreground(postmessage_window, refocus_clock, monkeypatch, locked):
+@pytest.mark.parametrize("null_hwnd", [None, 0])
+def test_postmessage_refocus_at_null_foreground(postmessage_window, refocus_clock, monkeypatch, locked, null_hwnd):
     import wx_desktop
 
     desktop, stamp, send = postmessage_window
     now, _ = refocus_clock
-    desktop.GetForegroundWindow.return_value = 0
+    desktop.GetForegroundWindow.return_value = null_hwnd
     monkeypatch.setattr(wx_desktop, "_session_locked", lambda: locked)
     monkeypatch.setattr(wx_desktop, "_raw_input_tick", lambda: (1000, True))
     monkeypatch.setattr(wx_desktop.kernel, "GetTickCount", lambda: 4000)
@@ -931,7 +932,7 @@ def test_group_history_matches_raw_body_then_redacts(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_emoticon_fake_ip_only_for_fixed_qpic_hosts(monkeypatch):
+async def test_emoticon_fake_ip_only_for_fixed_cdn_hosts(monkeypatch):
     from aiohttp.resolver import ThreadedResolver
     from wx_media import _EmoticonResolver
 
@@ -941,8 +942,9 @@ async def test_emoticon_fake_ip_only_for_fixed_qpic_hosts(monkeypatch):
     monkeypatch.setattr(ThreadedResolver, "resolve", fake_dns)
     resolver = _EmoticonResolver()
     try:
-        allowed = await resolver.resolve("emoji.qpic.cn")
-        assert [record["host"] for record in allowed] == ["198.18.1.1", "198.20.1.1"]
+        for host in ("emoji.qpic.cn", "vweixinf.tc.qq.com", "wxapp.tc.qq.com"):
+            allowed = await resolver.resolve(host)
+            assert [record["host"] for record in allowed] == ["198.18.1.1", "198.20.1.1"]
         for host in ("example.org", "emoji.qpic.cn.example.org", "unlisted.qpic.cn"):
             assert await resolver.resolve(host) == [{"host": "198.20.1.1"}]
     finally:
@@ -1464,3 +1466,133 @@ async def test_rejected_return_clears_submission_before_rollback(postmessage_win
 
     assert not await sender.run_worker(worker, monotonic() + 3)
     assert posted_messages(desktop) == POST_KEYS[:3] + [(0x0100, 8), (0x0101, 8)] * 2
+
+@pytest.mark.parametrize("foreground,above,restored,expected", [
+    (9, 7, True, 7), (9, None, False, 1), (9, 7, False, 7), (22, 7, False, None),
+])
+def test_media_restore_preserves_z_order_and_user_takeover(monkeypatch, foreground, above, restored, expected):
+    import wx_desktop as d
+
+    api = Mock()
+    api.GetForegroundWindow.return_value = foreground
+    api.IsIconic.return_value = False
+
+    def activate(hwnd):
+        if restored:
+            api.GetForegroundWindow.return_value = hwnd
+        return restored
+
+    api.SetForegroundWindow.side_effect = activate
+    monkeypatch.setattr(d, "user32", api)
+    d._restore_window(9, 5, above, lambda: True, lambda: True)
+    api.SendInput.assert_not_called()
+    if expected is None:
+        api.SetForegroundWindow.assert_not_called()
+        api.SetWindowPos.assert_not_called()
+    else:
+        api.SetForegroundWindow.assert_called_once_with(5)
+        api.SetWindowPos.assert_called_once_with(9, expected, 0, 0, 0, 0, 0x13)
+
+
+@pytest.mark.parametrize("state,locked,expected", [
+    (1, False, None), (1, True, "screen_locked"), (5, True, "screen_locked"),
+    (2, False, "fullscreen_window"), (3, False, "fullscreen_d3d"),
+])
+def test_notification_state_does_not_infer_session_lock(monkeypatch, state, locked, expected):
+    import wx_desktop as d
+
+    def query(result):
+        result._obj.value = state
+        return 0
+
+    monkeypatch.setattr(d.c.windll.shell32, "SHQueryUserNotificationState", query)
+    monkeypatch.setattr(d, "_session_locked", lambda: locked)
+    assert d._notification_blocked() == expected
+    assert d._desktop_locked() is locked
+
+
+def test_maximized_caption_and_borderless_fullscreen(monkeypatch):
+    import wx_desktop as d
+
+    api = Mock()
+    api.GetForegroundWindow.return_value = 7
+
+    def bounds(_hwnd, result):
+        area = result._obj
+        screen = getattr(area, "monitor", area)
+        screen.left, screen.right, screen.bottom = -1920, 0, 1080
+        return True
+
+    api.GetMonitorInfoW.side_effect = api.GetWindowRect.side_effect = bounds
+    monkeypatch.setattr(d, "user32", api)
+    api.GetWindowLongW.return_value = 0x00C00000
+    assert d._foreground_blocked(None) is None
+    api.GetWindowLongW.return_value = 0
+    assert d._foreground_blocked(None) == "fullscreen_window"
+    assert d._foreground_blocked(7) is None
+
+
+def test_stale_uia_enumeration_is_window_missing(monkeypatch, tmp_path):
+    a = wx_sender
+    failure = a.COMError(-1, "gone", None)
+    monkeypatch.setattr(a.auto, "WalkControl", Mock(side_effect=failure))
+    with pytest.raises(a.WindowMissing):
+        a.controls(Mock(ProcessId=1))
+    monkeypatch.setattr(a, "account_pids", lambda _: ({1}, {1: 0}))
+    monkeypatch.setattr(a, "_invalidate_account_pids", lambda _: False)
+    monkeypatch.setattr(a, "_native_chat_windows", lambda *args, **kwargs: [])
+    root = Mock()
+    root.GetChildren.side_effect = [[], failure]
+    monkeypatch.setattr(a.auto, "GetRootControl", lambda: root)
+    with pytest.raises(a.WindowMissing) as caught:
+        a.find_group_window(tmp_path, "sample", "fixture")
+    assert not caught.value.unavailable
+
+
+def test_probe_masks_each_window_name_and_ids(monkeypatch, capsys):
+    import probe_uia as probe
+
+    assert probe.redact(None) == ""
+    monkeypatch.setattr(probe, "user32", Mock(IsIconic=Mock(return_value=False)))
+    node = SimpleNamespace(Name="unrelated title", AutomationId="ChatSingleWindow:10000001@chatroom",
+                           ClassName="sample wxid_example_123", IsOffscreen=False)
+    probe.show("test", node, 1, 2, "sample")
+    out = capsys.readouterr().out
+    assert all(secret not in out for secret in ("unrelated title", "sample", "10000001", "123", "chatroom", "wxid_example_123"))
+
+
+def test_restricted_cursor_defers_without_reporting_sensor_failure(postmessage_window, refocus_clock, monkeypatch):
+    import wx_desktop as d
+
+    desktop, stamp, send = postmessage_window
+    _, monitor = refocus_clock
+    monitor.monitor_ready = False
+    wx_sender._FOCUSED_HWNDS[42] = None
+    monkeypatch.setattr(wx_sender, "_idle_for_post", lambda _: not stamp.called)
+    with pytest.raises(wx_sender.SendDeferred) as caught:
+        send()
+    assert caught.value.code == "input_busy"
+    desktop.PostMessageW.assert_not_called()
+
+
+@pytest.mark.parametrize("text,threshold", [(True, 3.0), (False, 120.0)])
+def test_reopen_checks_media_gate_only_once_for_media(monkeypatch, tmp_path, text, threshold):
+    from contextlib import nullcontext
+    import wx_desktop as d
+
+    a = wx_sender
+    api = Mock()
+    api.GetForegroundWindow.return_value = 5
+    monkeypatch.setattr(a, "user32", api)
+    monkeypatch.setattr(a.auto, "UIAutomationInitializerInThread", nullcontext)
+    monkeypatch.setattr(a, "account_pids", lambda _: ({1}, {1: 0}))
+    monkeypatch.setattr(a, "_matching_restorable_windows", lambda *_: [(7, 1)])
+    monkeypatch.setattr(a, "window_matches", lambda *_: True)
+    monkeypatch.setattr(a, "_fullscreen_busy", lambda *_: False)
+    monkeypatch.setattr(a, "_scan_group_window", lambda *_: (7, Mock(ProcessId=1, Name="sample"), True))
+    monkeypatch.setattr(d, "_keyboard_idle", Mock(return_value=True))
+    monkeypatch.setattr(d, "pc_is_truly_idle", Mock(return_value=(True, "idle")))
+    sender = a.Sender(tmp_path, 0, media_idle_sec=120)
+    assert sender.ensure_window(tmp_path, "chat", "sample", lambda: True, text_send=text) == (7, 1)
+    assert d.pc_is_truly_idle.call_count == int(not text)
+    assert {call.args[0] for call in d._keyboard_idle.call_args_list} == {threshold}

@@ -18,7 +18,7 @@ def probes(monkeypatch):
         "_keyboard_idle": True,
         "_display_required": False,
         "_gamepad_active": False,
-        "_audio_peak": 0.002,
+        "_audio_peak": 0.015,
         "_foreground_blocked": None,
     }
     mocks = {name: Mock(return_value=value) for name, value in results.items()}
@@ -32,7 +32,7 @@ def probes(monkeypatch):
     ("_keyboard_idle", False, "input_active", "input_check_error"),
     ("_display_required", True, "display_required", "power_check_error"),
     ("_gamepad_active", True, "gamepad_active", "gamepad_check_error"),
-    ("_audio_peak", 0.003, "audio_playing", "audio_check_error"),
+    ("_audio_peak", 0.016, "audio_playing", "audio_check_error"),
     ("_foreground_blocked", "foreground_busy", "foreground_busy", "foreground_check_error"),
 ])
 @pytest.mark.parametrize("check_errors", [False, True])
@@ -76,7 +76,7 @@ async def test_bridge_idle_gate_reports_requested_image_deferral(probes, monkeyp
     sent = [call.args[2] for call in bridge.sender.send.await_args_list]
     assert sent[0] == "hello"
     assert len(sent) == 1 + requested
-    assert len(bridge.sends) == len(sent)
+    assert len(bridge.sends) == 1
     deliver.assert_not_awaited()
     if requested:
         repeated = await bridge.send_action(request)
@@ -245,12 +245,13 @@ def test_tagged_raw_keyboard_packet_cannot_hide_a_real_key(monkeypatch, tmp_path
     assert wx_desktop._send_keys([(0xA5, 1), (0xA5, 3)], [])
 
 
-@pytest.mark.parametrize("scenario", ["complete", "interrupted", "unobserved", "capture_lost", "no_frame", "expired", "late_gate", "before_focus"])
+@pytest.mark.parametrize("scenario", ["complete", "retry_up", "unknown_up", "interrupted", "unobserved", "capture_lost", "no_frame", "expired", "late_gate", "before_focus"])
 def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch, scenario):
     from types import SimpleNamespace
     from wx_voice import VoiceDevice, VoiceGateDeferred
 
     clock, held, stamp = 100.0, [], [1]
+    releases = []
     capturing = [scenario != "unobserved"]
     desktop = SimpleNamespace(GetForegroundWindow=lambda: 10, GetWindow=lambda *_: 0,
                               GetDpiForWindow=lambda _: 96, GetAsyncKeyState=lambda _: 0,
@@ -259,7 +260,7 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
     for name, value in {
         "_keyboard_idle": True, "window_matches": True, "_activate_window": True,
         "_desktop_locked": False, "_notification_blocked": False, "_foreground_blocked": None,
-        "_display_required": False, "_gamepad_packets": {}, "_wait_for_voice_row": True,
+        "_display_required": False, "_gamepad_packets": {}, "_wait_for_voice_row": True, "_voice_db_state": True,
     }.items():
         monkeypatch.setattr(wx_desktop, name, Mock(return_value=value))
     edit = SimpleNamespace(IsEnabled=True, IsOffscreen=False, HasKeyboardFocus=True, SetFocus=lambda: True,
@@ -279,7 +280,13 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
 
     def keys(events, pressed):
         if events[0][1] & 2:
-            expected_hold = {"complete": 118.45, "no_frame": 118.45, "interrupted": 101,
+            releases.append(clock)
+            if scenario == "unknown_up":
+                held.clear()  # Simulate a delivered key-up with an indeterminate API result.
+                raise OSError("unknown key-up result")
+            if scenario == "retry_up" and len(releases) == 1:
+                raise OSError("temporary key-up failure")
+            expected_hold = {"complete": 118.45, "retry_up": 118.45, "no_frame": 118.45, "interrupted": 101,
                              "unobserved": 101.2, "capture_lost": 101, "late_gate": 101}
             assert clock >= expected_hold[scenario]
             pressed.clear()
@@ -292,16 +299,23 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
 
     def play(_, payload, active):
         assert held and payload is pcm and active()
-        sleep(1)
+        checks = wx_desktop._display_required.call_count
+        for _ in range(19):
+            sleep(0.01)
+            assert active()
+        assert wx_desktop._display_required.call_count == checks
+        sleep(0.81)
         if scenario == "late_gate":
             raise VoiceGateDeferred("input_active")
         if scenario == "interrupted":
             stamp[0] += 1
             assert not active()
+            assert not held  # No driver cleanup while Right Alt is still down.
             return False
         if scenario == "capture_lost":
             capturing[0] = False
             assert not active()
+            assert not held  # No driver cleanup while Right Alt is still down.
             return False
         sleep(17)
         return active()
@@ -322,10 +336,17 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
         with pytest.raises(VoiceGateDeferred, match="input_active"):
             wx_desktop._record_voice(*args)
         edit.SetFocus.assert_not_called()
-    elif scenario in {"complete", "no_frame"}:
+    elif scenario in {"complete", "no_frame", "retry_up"}:
         assert wx_desktop._record_voice(*args) is True
         desktop.PostMessageW.assert_not_called()
         assert wx_desktop._wait_for_voice_row.call_args.args[-1] == 12600
+        assert len(releases) == (2 if scenario == "retry_up" else 1)
+    elif scenario == "unknown_up":
+        assert wx_desktop._record_voice(*args) is True
+        assert len(releases) == 3
+        desktop.PostMessageW.assert_not_called()
+        wx_desktop._wait_for_voice_row.assert_not_called()
+        wx_desktop._voice_db_state.assert_called_once_with(None, GROUP, "example", None, minimum_ms=12600)
     elif scenario == "expired":
         with pytest.raises(VoiceGateDeferred, match="voice_window_expiring") as caught:
             wx_desktop._record_voice(*args, latest_start=100.02)
@@ -337,8 +358,7 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
             wx_desktop._record_voice(*args)
         assert not caught.value.allow_text_fallback
         desktop.PostMessageW.assert_called()
-        if scenario != "capture_lost":
-            wx_desktop._wait_for_voice_row.assert_not_called()
+        wx_desktop._wait_for_voice_row.assert_not_called()
     assert wx_desktop.play_voice_pcm.call_count == (0 if scenario in {"unobserved", "expired", "before_focus"} else 1)
     assert not held
 
@@ -370,7 +390,7 @@ def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
         "human_input_stamp": 1, "_keyboard_idle": True, "window_matches": True,
         "_activate_window": True, "_desktop_locked": False, "_notification_blocked": False,
         "_foreground_blocked": None, "_display_required": False, "_gamepad_packets": {},
-        "_wait_for_voice_row": confirmation, "_post_click": None, "sleep": None,
+        "_wait_for_voice_row": None, "_voice_db_state": confirmation, "_post_click": None, "sleep": None,
     }.items():
         monkeypatch.setattr(wx_desktop, key, Mock(return_value=value))
     edit = SimpleNamespace(IsEnabled=True, IsOffscreen=False, HasKeyboardFocus=True, SetFocus=lambda: True,
@@ -385,6 +405,8 @@ def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
     frames = iter([before, recording if intervention == "changing_baseline" else before, recording, *rest])
 
     def capture(_):
+        if desktop.PostMessageW.called:
+            assert calls[-1] == (0xA5, 3)
         if intervention == "stamp":
             wx_desktop.human_input_stamp.return_value = 2
         elif intervention == "foreground":
@@ -405,6 +427,12 @@ def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
 
     monkeypatch.setattr(wx_desktop, "_send_keys", keys)
 
+    def no_wait_while_cancelling(_):
+        if desktop.PostMessageW.called:
+            assert calls[-1] == (0xA5, 3)
+
+    wx_desktop.sleep.side_effect = no_wait_while_cancelling
+
     def interrupted_play(_device, _pcm, allowed):
         permit[0] = False
         assert not allowed()
@@ -415,14 +443,15 @@ def test_voice_gate_checks_input_after_capture_and_requires_cancel_evidence(
         wx_desktop._record_voice(None, GROUP, "example", 10, object(), True, 11, "test window",
                                  None, b"", None, 30, lambda: permit[0])
     assert caught.value.allow_text_fallback is (not calls)
+    wx_desktop._wait_for_voice_row.assert_not_called()
+    assert wx_desktop._voice_db_state.call_count == int(bool(calls) and cancel_post and intervention is None)
     if intervention in {"stamp", "foreground", "key", "changing_baseline"}:
         assert not calls
         desktop.PostMessageW.assert_not_called()
-        wx_desktop._wait_for_voice_row.assert_not_called()
     else:
         assert calls == [(0xA5, 1), (0xA5, 3)]
-        if not cancel_post or intervention in {"capsule_stays", "capsule_returns"}:
-            wx_desktop._wait_for_voice_row.assert_not_called()
+        assert [post.args[:3] for post in desktop.PostMessageW.call_args_list] == [
+            (10, 0x0100, 0x1B), (10, 0x0101, 0x1B)]
 
 
 @pytest.mark.parametrize("failure, compatible_releases, bitmap_releases", [
@@ -600,7 +629,7 @@ async def test_stella_sidecar_falls_back_only_before_voice_send(tmp_path, monkey
         {"type": "record", "data": voice},
     ])
     receipt = await bridge.send_action(request)
-    assert receipt["retcode"] == (0 if outcome in ("sent", "deferred", "paired") else 1500)
+    assert receipt["retcode"] == (0 if outcome in ("sent", "deferred") else 1500)
     if outcome.endswith("cancel_unconfirmed"):
         assert receipt["data"] == {"wx_voice_deferred": "voice_cancel_unconfirmed"}
     if outcome in ("deferred", "text_failed"):
@@ -800,6 +829,7 @@ def test_capture_thread_start_failure_does_not_block_later_capture(monkeypatch):
     from threading import Lock
     lock = Lock()
     monkeypatch.setattr(wx_desktop, "_VOICE_CAPTURE_LOCK", lock)
+    monkeypatch.setattr(wx_desktop, "_voice_capture_thread", None)
     monkeypatch.setattr(wx_desktop, "Thread", Mock(side_effect=OSError()))
     with pytest.raises(OSError):
         wx_desktop._voice_frame(123)
@@ -1001,3 +1031,62 @@ def test_voice_requires_target_binding_and_observes_account_family(monkeypatch, 
             d.send_voice(*args)
         d._record_voice.assert_not_called()
     policy.assert_called_once_with({7}, {})
+
+def test_top_down_bgrx_and_capture_worker_reuse(monkeypatch):
+    import sys
+    import threading
+
+    before, recording = voice_frames()
+    api, gui, ui = Mock(), Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "win32gui", gui)
+    monkeypatch.setitem(sys.modules, "win32ui", ui)
+    monkeypatch.setattr(wx_desktop, "user32", api)
+    threads = []
+
+    def bounds(_, rect):
+        rect._obj.right, rect._obj.bottom = before.size
+        threads.append(threading.current_thread())
+        return True
+
+    api.GetClientRect.side_effect = bounds
+    bitmap = ui.CreateBitmap.return_value
+    bitmap.GetBitmapBits.side_effect = [im.tobytes("raw", "BGRX") for im in (recording, before)]
+    frame = wx_desktop._voice_frame(9)
+    assert wx_desktop._recording_capsule(before, frame, 96)
+    assert wx_desktop._voice_frame_restored(before, wx_desktop._voice_frame(9), 96)
+    assert threads[0] is threads[1] and threads[0] is not threading.current_thread()
+
+
+@pytest.mark.parametrize("second", [33, 0])
+def test_failed_unprepare_keeps_first_block_until_close(monkeypatch, second):
+    import wx_voice as v
+    driver = Mock()
+    driver.waveOutReset.return_value = 0
+    driver.waveOutUnprepareHeader.side_effect = [1, second]
+    driver.waveOutClose.return_value = 1
+    first, last = [(object(), v._WaveHeader()) for _ in range(2)]
+    blocks = [first, last]
+    monkeypatch.setattr(v, "_wave_residuals", [(7, blocks)])
+    v._cleanup_wave_output(driver, 7, blocks, 0)
+    assert v._wave_residuals == [(7, [first, last] if second else [first])]
+    assert driver.waveOutClose.call_count == (0 if second else 1)
+    driver.waveOutUnprepareHeader.side_effect = None
+    driver.waveOutUnprepareHeader.return_value = 1
+    driver.waveOutClose.return_value = 0
+    v._cleanup_wave_output(driver, 7, blocks, 0)
+    assert not v._wave_residuals
+
+
+@pytest.mark.parametrize("result", [1, 6, 11])
+def test_wave_driver_loss_does_not_poison_next_playback(monkeypatch, result):
+    import wx_voice as v
+
+    winmm = Mock()
+    winmm.waveOutReset.return_value = 0
+    winmm.waveOutUnprepareHeader.return_value = result
+    winmm.waveOutClose.return_value = 6 if result == 6 else 0
+    monkeypatch.setattr(v.c.windll, "winmm", winmm)
+    monkeypatch.setattr(v, "_wave_residuals", [(7, [(object(), v._WaveHeader())])])
+    assert v.play_voice_pcm(None, b"", lambda: True)
+    winmm.waveOutClose.assert_called_once_with(7)
+    assert not v._wave_residuals

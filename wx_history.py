@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import re
+import sqlite3
 import time
 
 
@@ -27,13 +28,17 @@ def group_table(reader, group, name, keys, since=None):
             try:
                 stamp = tuple(fingerprint(reader.root / (name + suffix)) for suffix in ("", "-wal"))
                 db = opened.enter_context(snapshot(reader.root, name, keys, stamp))
+                available = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+                if available and since is not None:
+                    available = db.execute(f"SELECT 1 FROM {table} WHERE create_time>=? LIMIT 1", (since,)).fetchone()
                 break
-            except ValueError as exc:
-                if str(exc) != "snapshot_changed" or attempt:
-                    raise RuntimeError("history_snapshot_unavailable") from exc
-        available = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
-        if available and (since is None or db.execute(
-                f"SELECT 1 FROM {table} WHERE create_time>=? LIMIT 1", (since,)).fetchone()):
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                opened.close()
+                available = False
+                if attempt or isinstance(exc, KeyError):
+                    break
+                time.sleep(0.05)
+        if available:
             yield db, table
             return
     yield None, table
@@ -43,9 +48,25 @@ def _sources(reader):
     from wx_crypto.reader_snapshot import read_keys
 
     keys, shards = read_keys(), list(reader.shards())
-    if any(name not in keys for name in shards):
-        raise RuntimeError("history_snapshot_unavailable")
-    return keys, shards
+    return keys, [name for name in shards if name in keys]
+
+
+def _query(db, sql, params):
+    # A corrupt B-tree can also fail on the first SELECT after a valid schema read.
+    for attempt in range(2):
+        try:
+            cursor = db.execute(sql, params)
+            break
+        except sqlite3.OperationalError:
+            if attempt:
+                return
+            time.sleep(0.05)
+        except sqlite3.DatabaseError:
+            return
+    try:
+        yield from cursor
+    except sqlite3.DatabaseError:
+        return
 
 
 def quoted_document(reader, chat, server):
@@ -59,7 +80,7 @@ def quoted_document(reader, chat, server):
         with group_table(reader, chat, name, keys) as (db, table):
             if db is None:
                 continue
-            for created, sender, kind, body, compressed in db.execute(f"""
+            for created, sender, kind, body, compressed in _query(db, f"""
                     SELECT m.create_time,n.user_name,m.local_type,m.message_content,m.compress_content
                     FROM {table} m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
                     WHERE m.server_id=? AND (m.local_type=10000 OR (m.local_type & 0xFFFFFFFF)=49)
@@ -80,7 +101,7 @@ def rows(db, table, start, end, cap, ascending=False, anchor=None):
         comparison = ">=" if ascending else "<="
         boundary = f"AND (m.create_time,m.local_id) {comparison} (?,?)"
         params.extend(anchor)
-    return db.execute(f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
+    return _query(db, f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
         m.local_type,m.message_content,m.compress_content FROM {table} m
         LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
         WHERE m.create_time BETWEEN ? AND ? {boundary}
@@ -146,7 +167,7 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
     max_hits = min(5, max(1, limit // 3))
 
     def note_recalls(db, table):
-        records = db.execute(f"""SELECT server_id,message_content,compress_content FROM {table}
+        records = _query(db, f"""SELECT server_id,message_content,compress_content FROM {table}
             WHERE create_time>=? AND local_type=10000 AND server_id>0""", (start,))
         withdrawn.update(server for server, body, compressed in records if is_recall(body, compressed))
 
@@ -155,11 +176,11 @@ def group_history(reader, group, hours, limit, keyword=None, *, now=None):
             return None
         # note_recalls has already checked every snapshot used for this lookup.
         for _, db, table in sources:
-            row = db.execute(f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
+            row = next(_query(db, f"""SELECT m.server_id,m.local_id,m.create_time,n.user_name,
                 m.local_type,m.message_content,m.compress_content FROM {table} m
                 LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
                 WHERE m.server_id=? AND m.create_time BETWEEN ? AND ?
-                ORDER BY m.local_id DESC LIMIT 1""", (server, start, end)).fetchone()
+                ORDER BY m.local_id DESC LIMIT 1""", (server, start, end)), None)
             if row is not None:
                 return row
         return None

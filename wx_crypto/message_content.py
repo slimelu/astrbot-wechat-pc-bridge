@@ -20,15 +20,16 @@ def decode_text(payload):
     return payload if isinstance(payload, str) and len(payload) <= 1_048_576 else None
 
 
+class _MessageTree(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ET.ParseError("document types not supported")
+
+
 def xml_root(text):
-    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
-        return None
     try:
-        return ET.fromstring(text)
+        return ET.fromstring(text, parser=ET.XMLParser(target=_MessageTree()))
     except ET.ParseError:
         return None
-
-
 
 
 def node_with_tag(root, tag):
@@ -42,7 +43,7 @@ def xml_node(text, tag):
 def strip_sender_prefix(text, sender=None):
     if sender is not None:
         return text.removeprefix(f"{sender}:\r\n").removeprefix(f"{sender}:\n")
-    return re.sub(r"^[\w@-]+:\r?\n", "", text, count=1)
+    return re.sub(r"^[\w@-]+:\r?\n", "", text, count=1, flags=re.ASCII)
 
 
 class Payloads:

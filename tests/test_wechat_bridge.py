@@ -221,7 +221,7 @@ class DatabaseTests(unittest.TestCase):
                              [(GROUP, other, "分片", (BOT,)), (GROUP, other, "[图片]", (BOT,))])
             self.assertEqual(reader.messages(a, shard_a)[0], [])
 
-    def test_pending_group_image_delivers_once_without_waiting_on_later_text(self):
+    def test_pending_group_image_delivers_once_before_later_text(self):
         from datetime import datetime
 
         for ready in (True, False):
@@ -247,11 +247,11 @@ class DatabaseTests(unittest.TestCase):
                       patch("wx_reader.media_keys", return_value={}),
                       patch("wx_media.DATA", Path(folder) / "bridge_data")):
                     rows, commit = reader.poll()
-                    self.assertEqual([row[4] for row in rows], ["first", "later"])
+                    self.assertEqual([row[4] for row in rows], ["first"])
                     commit()
                     self.assertEqual(reader.points[shard, GROUP], (3, 300))
                     self.assertIn(shard, reader.stamps)
-                    self.assertEqual(len(reader.group_media_pending), 1)
+                    self.assertEqual(len(reader.group_media_pending), 2)
                     reads = read.call_count
                     media = None
                     if ready:
@@ -263,7 +263,7 @@ class DatabaseTests(unittest.TestCase):
                     job.set_result(media)
                     rows, commit = reader.poll()
                     self.assertEqual(read.call_count, reads)
-                    self.assertEqual([row[4] for row in rows], ["" if ready else "[图片]"])
+                    self.assertEqual([row[4] for row in rows], ["" if ready else "[图片]", "later"])
                     if ready:
                         self.assertEqual(rows[0][8].read_bytes(), MediaTests.JPG)
                     commit()
@@ -365,30 +365,20 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(reader.owners[GROUP], USER)
         self.assertEqual(reader.members[GROUP], [USER])
 
-    def test_configure_matches_only_bot_account_user(self):
-        from contextlib import nullcontext
+    def test_configure_ignores_retired_identity_database(self):
         import configure
 
-        foreign = "wxid_example_7"
-        with tempfile.TemporaryDirectory(dir=TMP) as folder, closing(sqlite3.connect(":memory:")) as contact:
+        with tempfile.TemporaryDirectory(dir=TMP) as folder:
             root = Path(folder)
             state = root / "state"
             state.mkdir()
-            with closing(sqlite3.connect(state / "identity-map.sqlite3")) as ids, ids:
-                ids.execute("CREATE TABLE identities (account,kind,identity)")
-                ids.executemany("INSERT INTO identities VALUES(?,?,?)", [
-                    (BOT, "user", OWNER), (BOT, "group", foreign),
-                    ("other_account", "user", foreign),
-                ])
-            contact.execute("CREATE TABLE contact (username,nick_name,remark)")
-            contact.executemany("INSERT INTO contact VALUES(?,?,?)", [(OWNER, "示例", ""), (foreign, "示例", "")])
-            with (patch.object(configure, "ROOT", root), patch.object(configure, "STATE", state),
-                  patch.object(configure, "db_root", return_value=root),
-                  patch.object(configure, "read_keys", return_value={}),
-                  patch.object(configure, "snapshot", return_value=nullcontext(contact)),
+            (state / "identity-map.sqlite3").write_bytes(b"retired")
+            with (patch.object(configure, "ROOT", root),
                   patch.object(configure, "protected", return_value={"onebot_token": CONFIG["ws_token"]}),
                   patch("builtins.print")):
-                configure.configure(BOT)
+                with self.assertRaisesRegex(ValueError, "--owner-wxid"):
+                    configure.configure(BOT)
+                configure.configure(BOT, OWNER)
             generated = json.loads((root / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(list(generated["owner_wxids"]), [OWNER])
 
@@ -753,6 +743,7 @@ class UiaTests(unittest.TestCase):
               patch.object(sender.auto, "GetRootControl", return_value=desktop),
               patch.object(sender.user32, "IsIconic", return_value=False),
               patch.object(sender.user32, "IsWindowVisible", return_value=True),
+              patch.object(sender, "_native_chat_windows", return_value=[]),
               patch.object(sender, "controls", return_value=([edit], [button])) as controls):
             self.assertTrue(send_uia(TMP, GROUP, "Fixture Group", "validated", lambda: True))
             controls.assert_called_once_with(exact)
@@ -1435,7 +1426,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
         segment = dict(type="image", data=dict(file="base64://AAAA"))
         cases = [
             ("_keyboard_idle", False), ("_display_required", True), ("_gamepad_active", True),
-            ("_audio_peak", 0.003), ("_foreground_blocked", "fullscreen_window"),
+            ("_audio_peak", 0.016), ("_foreground_blocked", "fullscreen_window"),
             ("_foreground_blocked", "screen_locked"),
         ]
         for echo, (sensor, value) in enumerate(cases):
@@ -1558,7 +1549,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                     timeline.append(("stamp", stamp))
                     return stamp
 
-                checks = iter([(True, "idle")] * 2 + [(False, "input_active")
+                checks = iter([(True, "idle")] + [(False, "input_active")
                                if mode == "second_check_busy" else (True, "idle")])
                 if mode == "rate_limited":
                     bridge.sends.extend([time.monotonic()] * 24)
@@ -1610,10 +1601,12 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 if sent:
                     self.assertEqual(actions[-2:], [[(13, 0), (13, 2)], 5])
                     expected_timeline = [("clipboard", 15), ("focus", 9), ("stamp", 0), "enter"]
-                    expected_timeline += [("stamp", 0)] * 15 if mode == "stamp_timeout" else [("stamp", 0), ("stamp", 1)]
                     if mode != "no_original_text":
                         expected_timeline.append(("clipboard", 13))
-                    self.assertEqual(timeline, expected_timeline + [("focus", 5)])
+                    expected_timeline.append(("focus", 5))
+                    expected_timeline += [("stamp", 0)] * 5 if mode == "stamp_timeout" else [("stamp", 0), ("stamp", 1)]
+                    self.assertEqual(timeline, expected_timeline)
+                    self.assertEqual(idle.call_count, 2)
                     cached = bridge.query_events("get_msg", {"message_id": replies[0]["data"]["message_id"]})
                     self.assertEqual(cached["message"], [dict(type="image", data=dict(file=path.as_uri()))])
                 else:
@@ -1888,7 +1881,7 @@ class MediaTests(unittest.TestCase):
                 old, recent = folder / "old.jpg", folder / "recent.jpg"
                 old.touch()
                 recent.touch()
-                os.utime(old, (time.time() - 3610,) * 2)
+                os.utime(old, (time.time() - (12 if name == "inbound_media" else 1) * 3600 - 10,) * 2)
             with patch("wx_media.DATA", root):
                 cleanup_media()
             for name in ("inbound_media", "outbound_media"):
@@ -2034,7 +2027,7 @@ class MediaTests(unittest.TestCase):
                  ("_notification_blocked", "fullscreen_d3d", (False, "fullscreen_d3d")),
                  ("_display_required", True, (False, "display_required")),
                  ("_gamepad_active", True, (False, "gamepad_active")),
-                 ("_audio_peak", 0.003, (False, "audio_playing")),
+                 ("_audio_peak", 0.016, (False, "audio_playing")),
                  ("_foreground_blocked", "fullscreen_window", (False, "fullscreen_window")),
                  ("_foreground_blocked", "screen_locked", (False, "screen_locked"))]
         for sensor, reading, expected in cases:
@@ -2044,6 +2037,9 @@ class MediaTests(unittest.TestCase):
                 os_api = stack.enter_context(patch.object(media, "user32"))
                 self.assertEqual(media.pc_is_truly_idle(30.0), expected)
                 if not expected[0]:
+                    stack.enter_context(patch.object(media.auto, "UIAutomationInitializerInThread", nullcontext))
+                    stack.enter_context(patch.object(media, "find_group_window", return_value=(9, Mock(), True)))
+                    stack.enter_context(patch.object(media, "_media_editor", return_value=(None, None)))
                     self.assertEqual(media.send_images(TMP, GROUP, "群", [TMP / "fixture.jpg"], 30.0,
                                                        lambda: True), expected)
                     self.assertFalse(os_api.mock_calls)
@@ -2254,10 +2250,13 @@ class InputMonitorTests(unittest.TestCase):
 
     def test_startup_window_logging_heartbeat_and_restricted_desktop(self):
         m = self.media
-        for restricted in (False, True):
+        for restricted in (False, True, "lost", "locked_start"):
             with self.subTest(restricted=restricted):
                 self.state.unlink(missing_ok=True)
                 started_at, started_epoch = self.now, self.epoch
+                if restricted == "locked_start":
+                    self.state.parent.mkdir(exist_ok=True, parents=True)
+                    self.state.write_text(json.dumps({"last_human_epoch": started_epoch - 10}), encoding="utf-8")
                 monitor = m._InputMonitor()
                 final_state = None
 
@@ -2277,19 +2276,20 @@ class InputMonitorTests(unittest.TestCase):
                       patch.object(m.user32, "MsgWaitForMultipleObjectsEx", create=True, side_effect=wait),
                       patch.object(m, "_register_raw_devices", create=True) as register,
                       patch.object(m, "_raw_input_tick", side_effect=lambda: (int((self.now - started_at) / 0.055), True)),
-                      patch.object(m.user32, "GetCursorPos", return_value=not restricted),
+                      patch.object(m.user32, "GetCursorPos", side_effect=lambda _: not restricted or
+                                    restricted == "lost" and self.now - started_at < 2),
                       patch.object(monitor, "_publish", wraps=monitor._publish) as writes,
                       self.assertLogs(level="INFO") as log):
                     monitor.run()
                 self.assertEqual(len(log.output), 1)
                 self.assertIn("last_input_ticks=18", log.output[0])
-                self.assertEqual("GetCursorPos failed" in log.output[0], restricted)
+                self.assertEqual("GetCursorPos failed" in log.output[0], restricted in (True, "locked_start"))
                 self.assertEqual([entry.args for entry in register.call_args_list], [
                     (((1, 2), (1, 6), (12, 1), (1, 4), (1, 5)), 0x100, 123),
                     (((12, 1), (1, 4), (1, 5)), 1, None),
                     (((1, 2), (1, 6)), 1, None),
                 ])
-                self.assertEqual(writes.call_count, 0 if restricted else 2)
+                self.assertEqual(writes.call_count, 1 if restricted == "lost" else 0 if restricted else 2)
                 if not restricted:
                     # Cold start without prior state defaults to started_epoch (0s idle, never fake 360s)
                     self.assertEqual(final_state["last_human_epoch"], started_epoch)
@@ -2298,6 +2298,9 @@ class InputMonitorTests(unittest.TestCase):
                     stopped_state = json.loads(self.state.read_text(encoding="utf-8"))
                     self.assertEqual(stopped_state["updated_at"], 0.0)
                     self.assertEqual(stopped_state["last_human_epoch"], started_epoch)
+                elif restricted in ("lost", "locked_start"):
+                    self.assertEqual(final_state["last_human_epoch"], started_epoch - (10 if restricted == "locked_start" else 0))
+                    self.assertFalse(json.loads(self.state.read_text(encoding="utf-8"))["updated_at"])
                 else:
                     self.assertFalse(self.state.exists())
                 self.assertFalse(monitor.monitor_ready)

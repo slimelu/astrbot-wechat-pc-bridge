@@ -172,6 +172,7 @@ class StatusExporter:
         logger = logging.getLogger()
         logger.addHandler(alerts)
         acl_path = previous = None
+        warn_after = 0.0
         try:
             while True:
                 self.changed.clear()
@@ -190,17 +191,19 @@ class StatusExporter:
                                 "consecutive_send_failures": getattr(
                                     getattr(bridge, "sender", None), "consecutive_send_failures", 0)}
                     if dashboard is not None:
+                        snapshot["pause_remaining_sec"] = dashboard.pause_remaining()
                         snapshot.update(ws_attempts=bridge.ws_attempts, ws_reconnects=bridge.ws_reconnects,
                                         last_decrypt_at=getattr(bridge.reader, "last_decrypt_at", None))
                     previous = await asyncio.to_thread(self.publish, path, acl_path, bridge.c, bridge.reader,
                                                        snapshot, probe, alerts, previous)
-                except Exception:
-                    # Leave the previous snapshot intact so its heartbeat can expire.
-                    pass
+                except Exception as exc:
+                    if time.monotonic() >= warn_after:
+                        logging.warning("微信状态导出失败 (%s)", type(exc).__name__)
+                        warn_after = time.monotonic() + 60
                 finally:
                     if "windows" in snapshot:
                         self.snapshot = snapshot
-                        self.snapshot_at = started
+                        self.snapshot_at = time.monotonic()
                 try:
                     delay = 15 - (time.monotonic() - started)
                     if previous and previous is not snapshot and "windows" in snapshot:
@@ -216,10 +219,13 @@ class StatusExporter:
     @staticmethod
     def publish(path, acl_path, config, reader, snapshot, probe, alerts, previous=None):
         uri = Path(acl_path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as db:
             targets, acl = collect_targets(config, reader, db)
         health, matches = probe({title for _, _, title in targets if title}, snapshot["media_idle_sec"])
         snapshot.update(health)
+        if snapshot.get("pause_remaining_sec", 0) > 0:
+            snapshot.update(can_send_media=False, can_send_voice=False,
+                            media_gate_reason="manual_pause", wx_voice_gate_reason="manual_pause")
         snapshot.update(db_write_status(reader, snapshot["updated_at"]), private_acl=acl,
                         windows=describe_windows(targets, matches, snapshot["media_idle_sec"]),
                         recent_alerts=alerts.snapshot())

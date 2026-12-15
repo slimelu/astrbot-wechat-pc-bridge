@@ -74,6 +74,16 @@ def contacts(bridge, query, page, kind="all", limit=30):
 _LOG_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),([0-9]{3}) (INFO|WARNING|ERROR|CRITICAL) (.*)$")
 
 
+def log_summary(message):
+    from wx_history import clean
+    if re.search(r"[<>]|(?:https?|file)://|[A-Z]:[\\/]|(?:token|secret|cookie|key|authorization|password|密码|密钥|令牌)\b",
+                 message, re.I):
+        return "敏感日志已隐藏"
+    message = re.sub(r"(?i)wxid_[\w.-]+|[\w.-]+@(?:openim|chatroom|[\w.-]+\.\w+)|[A-Za-z0-9_-]{24,}|\d{5,}",
+                     "[标识]", message)
+    return clean(message)[:160] or "桥接运行记录"
+
+
 def logs(path, level):
     from status_exporter import alert_label
     labels = {"WeChatBridge 已启动": "桥接启动", "已连接 AstrBot OneBot 端点": "OneBot 已连接"}
@@ -99,7 +109,7 @@ def logs(path, level):
             previous = max(previous + 1, (int(stamp) * 1000 + int(millis)) * 1024)
             severity = {"WARNING": "WARN", "CRITICAL": "ERROR"}.get(severity, severity)
             if not level or severity == level:
-                label = alert_label(msg) or labels.get(msg, "桥接运行记录")
+                label = alert_label(msg) or labels.get(msg) or log_summary(msg)
                 rows.append({"at": stamp, "seq": previous, "level": severity, "message": label, "msg": label})
     return rows[-100:]
 

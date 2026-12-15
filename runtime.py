@@ -8,6 +8,7 @@ from logging.handlers import RotatingFileHandler
 import msvcrt
 import os
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parent
@@ -80,12 +81,10 @@ def account_folders(extra=None):
 
 
 def folder_account(name):
-    import re
     return re.sub(r"_[a-fA-F0-9]{4}$", "", name)
 
 
 def db_root(bot, config=None):
-    import re
     if not isinstance(bot, str) or not re.fullmatch(r"[\w.-]{1,128}", bot):
         raise RuntimeError("机器人账号无效")
     config = config or {}
@@ -100,6 +99,25 @@ def db_root(bot, config=None):
     if len(matches) != 1:
         raise RuntimeError("机器人数据库目录无法唯一定位")
     return matches[0]
+
+
+def error_detail(exc):
+    from traceback import TracebackException
+    from wx_history import clean
+    detail = TracebackException.from_exception(exc, max_group_width=sys.maxsize, max_group_depth=sys.maxsize,
+                                               lookup_lines=False)
+    # Keep nested exception causes without copying source lines or local file names.
+    def reasons(error):
+        if error.__cause__:
+            yield from reasons(error.__cause__)
+        elif error.__context__ and not error.__suppress_context__:
+            yield from reasons(error.__context__)
+        yield from error.format_exception_only()
+        for child in error.exceptions or ():
+            yield from reasons(child)
+
+    text = clean(" ".join(reasons(detail)))
+    return re.sub(r"(?i)(?:https?|file)://\S+|[\w.-]+@openim|[a-z0-9_-]{32,}|\b\d{5,}\b", "[已隐藏]", text)
 
 
 @contextmanager
@@ -124,7 +142,7 @@ def startup():
             from dashboard_config import load
             config, _ = load(ROOT / "config.json")
             try:
-                local = json.loads((ROOT / "config.local.json").read_text(encoding="utf-8"))
+                local = json.loads((ROOT / "config.local.json").read_text(encoding="utf-8-sig"))
             except FileNotFoundError:
                 local = {}
             for field in ("bot_nickname", "id_map_start_id"):
@@ -133,5 +151,5 @@ def startup():
             MEDIA_PYTHON = config.get("media_python")
             yield config
         except Exception as exc:
-            logging.error("WeChatBridge 已退出 (%s)", type(exc).__name__)
+            logging.error("WeChatBridge 已退出 (%s)", error_detail(exc))
             raise SystemExit(1) from None
