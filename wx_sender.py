@@ -340,7 +340,7 @@ def send_postmessage(root, hwnd, text, active, *, target_valid=lambda: True, tar
 def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need_click, touched):
     import wx_desktop
 
-    wait_until = time.monotonic() + 3.2
+    wait_until = time.monotonic() + (8.0 if need_click else 3.2)
 
     def defer_input(reason):
         logging.info("%s hwnd=%s fg=%s need_click=%s",

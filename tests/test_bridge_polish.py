@@ -382,7 +382,7 @@ def test_postmessage_refocus_at_null_foreground(postmessage_window, refocus_cloc
     else:
         with pytest.raises(wx_sender.SendDeferred):
             send()
-        assert now[0] == pytest.approx(103.2)
+        assert now[0] == pytest.approx(108.0)
         desktop.PostMessageW.assert_not_called()
     desktop.GetGUIThreadInfo.assert_not_called()
     desktop.SetWindowPos.assert_not_called()
@@ -541,7 +541,7 @@ def test_postmessage_focus_recovery_defers_when_unsafe(
     with pytest.raises(wx_sender.SendDeferred) as deferred:
         send()
     assert deferred.value.code == "input_busy"
-    assert now[0] - started == pytest.approx(0.0 if activity == "fullscreen" else 3.2)
+    assert now[0] - started == pytest.approx(0.0 if activity == "fullscreen" else 8.0)
     assert 42 not in wx_sender._FOCUSED_HWNDS
     desktop.PostMessageW.assert_not_called()
 
@@ -552,7 +552,7 @@ def test_postmessage_focus_recovery_respects_deadline_after_preparation(postmess
     stamp.return_value = [1]
 
     def prepare():
-        now[0] += 3.3
+        now[0] += 8.1
         return True
 
     with pytest.raises(wx_sender.SendDeferred) as deferred:
@@ -562,11 +562,18 @@ def test_postmessage_focus_recovery_respects_deadline_after_preparation(postmess
     desktop.PostMessageW.assert_not_called()
 
 
-def test_postmessage_focus_recovery_waits_for_quiet(postmessage_window, refocus_clock):
+def test_postmessage_focus_recovery_waits_for_quiet(postmessage_window, refocus_clock, monkeypatch):
     desktop, stamp, send = postmessage_window
     now, monitor = refocus_clock
     stamp.side_effect = [[1], [2]]
-    monitor.last_action_mono = 97.2
+    monitor.last_action_mono = 100.0
+
+    def sleep(seconds):
+        now[0] += seconds
+        if now[0] <= 102.01:
+            monitor.last_action_mono = now[0]
+
+    monkeypatch.setattr(wx_sender.time, "sleep", sleep)
     clicked_at = []
 
     def post(_, message, value, coordinates):
@@ -577,7 +584,7 @@ def test_postmessage_focus_recovery_waits_for_quiet(postmessage_window, refocus_
     desktop.PostMessageW.side_effect = post
     assert send() is True
     assert len(clicked_at) == 1
-    assert 100.2 <= clicked_at[0] <= 100.25
+    assert 105.0 <= clicked_at[0] <= 105.06
     assert posted_messages(desktop) == POST_CLICK + POST_KEYS
 
 
