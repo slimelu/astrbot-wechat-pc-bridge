@@ -96,7 +96,7 @@ def delivery_plan(chain, idle, reason="idle_gate", *, nickname=lambda qq: "ç¾¤æˆ
             continue
         elif kind == "image" and not idle:
             skipped = True
-        elif kind in ("image", "record", "video"):
+        elif kind in ("image", "record", "video", "file"):
             flush()
             parts.append(segment)
         else:

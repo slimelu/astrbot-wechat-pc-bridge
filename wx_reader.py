@@ -7,6 +7,7 @@ import sqlite3
 import time
 from urllib.parse import urlsplit
 from collections import Counter, OrderedDict, defaultdict
+from threading import Event, Lock
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as MediaTimeout
 from io import BytesIO
 from typing import NamedTuple
@@ -14,13 +15,13 @@ from wx_files import atomic_write
 
 from runtime import STATE
 from wx_crypto.mention_metadata import parse_source_mentions
-from wx_crypto.reader_snapshot import CONTACT, fingerprint, message_table, read_keys, snapshot
+from wx_crypto.reader_snapshot import CONTACT, clear_snapshots, fingerprint, message_table, read_keys, snapshot
 from wx_crypto.message_content import Payloads, decode_text, strip_sender_prefix, xml_node
 from wx_crypto.sqlcipher_snapshot import SnapshotError
-from wx_document import IMAGE_SUFFIXES, valid_title
+from wx_document import IMAGE_SUFFIXES, MAX_MP4_BYTES, MAX_MP4_FILE_BYTES, valid_title
 from wx_crypto.app_metadata import document_metadata, finder_card, finder_details, xml_int
 from wx_media import (WXGF_UNAVAILABLE, cache_emoticon, cache_image, cache_image_file,
-                      cached_emoticon_path, media_keys, video_files)
+                      cache_pending_mp4, cached_emoticon_path, media_keys, video_files)
 
 EMOTICON_DB = "emoticon/emoticon.db"
 GROUP_MEDIA_WAIT = 0.65
@@ -57,7 +58,7 @@ class MessageRow(NamedTuple):
     image: object = None
     quote_meta: tuple | None = None
     ref_image: object = None
-    video: dict | None = None
+    video: dict | Future | None = None
     finder_meta: tuple | None = None
     attachment: dict | None = None
     forward_videos: dict[int, str] | None = None
@@ -65,6 +66,7 @@ class MessageRow(NamedTuple):
     share_card: dict[str, str] | None = None
     ref_share_card: dict[str, str] | None = None
     forward_images: dict | None = None
+    forward_details: dict | None = None
 
 
 class Pat(NamedTuple):
@@ -178,7 +180,8 @@ def record_items(app, limit_items):
         record = xml_node(app.findtext("recorditem") or "", "recordinfo")
     if record is None:
         return []
-    return record.findall("./datalist/dataitem")[:limit_items]
+    from itertools import islice
+    return list(islice(record.iterfind("./datalist/dataitem"), max(0, min(MAX_RECORD_ITEMS, limit_items))))
 
 
 def record_item_kind(item):
@@ -188,11 +191,97 @@ def record_item_kind(item):
         return 0
 
 
+def quoted_item(item):
+    return (item.find("refermsg") is not None or item.find("appmsg/refermsg") is not None
+            or item.find("revokemsg") is not None
+            or any(tag in (item.findtext("datadesc") or "") for tag in ("<refermsg", "<revokemsg")))
+
+
+def forward_details(items):
+    """Keep the top-level media indices stable. Never trust copied quote text or paths."""
+    from wx_history import clean
+    items = items[:MAX_RECORD_ITEMS]
+    budget = MAX_RECORD_ITEMS - len(items)
+    deadline = time.monotonic() + 0.04
+    result = {}
+    remaining = 2000
+    docs = 0
+
+    def visit(item, depth, nested):
+        nonlocal budget, remaining, docs
+        if remaining <= 0 or time.monotonic() >= deadline:
+            return []
+        kind = record_item_kind(item)
+        title = (item.findtext("datatitle") or "").strip()
+        desc = (item.findtext("datadesc") or "").strip()
+        lines = []
+        if item.find("revokemsg") is not None or "<revokemsg" in desc:
+            return []
+        if quoted_item(item):
+            title = "[引用消息]"
+            kind = 0
+        if nested:
+            who = clean((item.findtext("sourcename") or "群友")[:80])[:24]
+            label = {2: "[图片]", 3: "[语音]", 4: "[视频]", 8: "[文件]", 17: "[聊天记录]"}.get(kind, "")
+            body = desc if kind == 1 and "<" not in desc else title
+            lines.append(f"{'  ' * depth}{who}：{label}{clean(body[:512])[:240]}")
+        if kind == 3:
+            voice = item.find("voicetrans")
+            transcript = ((voice.get("transtext") or voice.text) if voice is not None else None)
+            transcript = transcript or item.findtext("transtext")
+            duration = xml_int(item, "duration") or xml_int(item, "voicelength")
+            if 0 < duration <= 600000:
+                lines.append(f"{duration / 1000:g} 秒")
+            if transcript:
+                lines.append("转写：" + clean(transcript[:512])[:240])
+        if kind == 8 and docs < 2:
+            from wx_document import is_supported_document
+            size = xml_int(item, "datasize")
+            md5 = (item.findtext("fullmd5") or item.findtext("datamd5") or item.findtext("md5") or "").lower()
+            if is_supported_document(title, size, md5):
+                lines.append(("document", title, size, md5))
+                docs += 1
+        ref = item.find("refermsg")
+        if ref is None:
+            ref = item.find("appmsg/refermsg")
+        if ref is None and "<refermsg" in desc and len(desc) <= 65536:
+            app = xml_node(desc, "appmsg")
+            if app is not None:
+                ref = app.find("refermsg")
+        if ref is not None and 0 < (server := xml_int(ref, "svrid")) <= 2**63 - 1:
+            lines.append(("quote", str(server)))
+        remaining -= sum(len(line) for line in lines if isinstance(line, str))
+        if kind == 17 and depth < 3 and budget > 0 and remaining > 0:
+            record = item.find("recordinfo")
+            if record is None:
+                record = item.find("recorditem/recordinfo")
+            if record is None:
+                record = item.find("recordxml/recordinfo")
+            if record is None and item.find("datalist") is not None:
+                record = item
+            if record is None:
+                raw = item.findtext("recordxml") or item.findtext("recorditem") or desc
+                if len(raw) <= 131072:
+                    record = xml_node(raw, "recordinfo")
+            if record is not None:
+                for child in record.iterfind("./datalist/dataitem"):
+                    if budget <= 0 or remaining <= 0 or time.monotonic() >= deadline:
+                        break
+                    budget -= 1
+                    lines.extend(visit(child, depth + 1, True))
+        return lines
+
+    for index, item in enumerate(items):
+        if lines := visit(item, 1, False):
+            result[index] = lines
+    return result
+
+
 def chat_record_cards(app, *, limit_items=MAX_RECORD_ITEMS):
     """Keep the share fields needed by the upstream media parser."""
     cards = {}
     for index, item in enumerate(record_items(app, limit_items)):
-        if record_item_kind(item) not in {5, 33, 36, 51}:
+        if quoted_item(item) or record_item_kind(item) not in {5, 33, 36, 51}:
             continue
         card = {}
         for key, paths in {
@@ -220,7 +309,9 @@ def chat_record(app, title, limit_items=MAX_RECORD_ITEMS, limit_chars=2000):
         who = " ".join((item.findtext("sourcename") or "").split()).replace("：", ":") or "群友"
         kind = record_item_kind(item)
         content = labels.get(kind)
-        if content is None:
+        if quoted_item(item):
+            content = "[引用消息]"
+        elif content is None:
             content = " ".join((item.findtext("datadesc") or "").split())
             if kind != 1 and not content:
                 content = "[消息]"
@@ -251,7 +342,7 @@ def _forward_video_ref(item):
 def chat_record_video_refs(app, *, limit_items=MAX_RECORD_ITEMS):
     refs = {}
     for index, item in enumerate(record_items(app, limit_items)):
-        if record_item_kind(item) == 4 and (locator := _forward_video_ref(item)):
+        if not quoted_item(item) and record_item_kind(item) == 4 and (locator := _forward_video_ref(item)):
             refs[index] = locator
             if len(refs) == MAX_FORWARD_VIDEOS:
                 break
@@ -445,7 +536,9 @@ class Reader:
                 logging.warning("微信读取游标暂不可用，从新快照建立基线")
         self.cursor_dirty = False
         self.warned = set()
+        self._key_lock = Lock()
         self.keys, self.key_stamp = {}, None
+        self.video_stop = Event()
         self.group_media_pool = ThreadPoolExecutor(max_workers=GROUP_MEDIA_WORKERS, thread_name_prefix="wx-media")
         self.group_media_jobs = {}
         self.group_media_pending = {}
@@ -518,13 +611,25 @@ class Reader:
                         if counts[name] == 1 and name not in ("微信", "WeChat", "Weixin")}
         self.names = names
 
+    def refresh_keys(self):
+        with self._key_lock:
+            try:
+                stamp = fingerprint(STATE / "account-keys.dpapi")
+                if stamp != self.key_stamp:
+                    keys = read_keys() if stamp is not None else {}
+                    clear_snapshots(self.root)
+                    self.keys, self.key_stamp = keys, stamp
+            except (OSError, ValueError, RuntimeError, KeyError):
+                self.keys, self.key_stamp = {}, None
+                clear_snapshots(self.root)
+                raise
+            return self.keys
+
     def poll(self, contacts_only=False):
         try:
-            key_stamp = fingerprint(STATE / "account-keys.dpapi")
-            if key_stamp != self.key_stamp:
-                self.keys, self.key_stamp = read_keys(), key_stamp
+            self.refresh_keys()
             self.warned.discard(("keys",))
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, KeyError):
             if ("keys",) not in self.warned:
                 self.warned.add(("keys",))
                 logging.warning("数据库密钥暂不可用，稍后再读")
@@ -534,11 +639,14 @@ class Reader:
         if not contacts_only:
             try:
                 shards = tuple(self.shards())
+                missing = sum(name not in self.keys for name in shards)
+                interrupted = bool(missing or not shards or ("keys",) in self.warned)
                 if self.startup_shards is None:
                     self.startup_shards = set(shards)
                 names += shards
                 self.warned.discard(("message",))
             except OSError as exc:
+                missing, interrupted = getattr(self, "missing_key_count", 0), True
                 if ("message",) not in self.warned:
                     self.warned.add(("message",))
                     logging.warning("微信消息目录暂不可用，下轮再读 (%s)", type(exc).__name__)
@@ -571,6 +679,8 @@ class Reader:
                     if not pending_media:
                         stamps[name] = stamp
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                if name != CONTACT:
+                    interrupted = True
                 error_type = type(exc).__name__
                 if isinstance(exc, SnapshotError):
                     error_type = "snapshot_validation_failed"
@@ -581,6 +691,8 @@ class Reader:
                     logging.warning("%s 快照暂不可用，下轮再读 (%s)", *warning)
                     self.warned.add(warning)
 
+        if not contacts_only:
+            self.missing_key_count, self.receive_interrupted = missing, interrupted
         if not contacts_only and self.refresh_contacts:
             self.refresh_contacts = False
             self.stamps.pop(CONTACT, None)
@@ -593,7 +705,7 @@ class Reader:
             for key, (expiry, event, base, image, quote_meta, ref_image) in self.group_media_pending.items():
                 if event.chat in blocked:
                     continue
-                if now < expiry and any(isinstance(job, Future) and not job.done() for job in (image, ref_image)):
+                if now < expiry and any(isinstance(job, Future) and not job.done() for job in (image, ref_image, event.video)):
                     blocked.add(event.chat)
                     continue
                 events.append(self.media_event(event, base, image, quote_meta, ref_image))
@@ -674,6 +786,7 @@ class Reader:
             allow_media = not private or self.media_private is None or group in self.media_private
             if allow_media:
                 recalled = set()
+                recalled_servers = set()
                 for local, server, created, body, compressed in db.execute(f"""SELECT local_id,server_id,create_time,
                     message_content,compress_content FROM {table}
                     WHERE local_type=10000 AND sort_seq>=? AND create_time>=?""",
@@ -681,11 +794,17 @@ class Reader:
                     if is_recall(body, compressed):
                         row_key = f"{group}:{shard}:{local}"
                         recalled.add(row_key)
+                        if server and server > 0:
+                            recalled_servers.add(str(server))
                         events.append(MessageRow(row_key, group, None, created, RECALL, server_id=server))
                 if recalled:
-                    for pending_key, (_, event, *_) in list(self.group_media_pending.items()):
-                        if event.key.rsplit(":", 1)[0] in recalled:
+                    for pending_key, (expiry, event, *media) in list(self.group_media_pending.items()):
+                        if event.chat != group:
+                            continue
+                        if event.key.rsplit(":", 1)[0] in recalled or str(event.server_id) in recalled_servers:
                             del self.group_media_pending[pending_key]
+                        elif event.video is not None and str(event.reply_server_id) in recalled_servers:
+                            self.group_media_pending[pending_key] = expiry, event._replace(video=None), *media
             if baseline:
                 continue
             tail = tails[table] if first_scan else self._tail(db, table)
@@ -802,14 +921,16 @@ class Reader:
         forward_videos = result[7] if len(result) > 7 else None
         forward_cards = None
         forward_items = []
+        details = None
         share_card = None
         ref_share_card = result[8] if allow_media and len(result) > 8 else None
         if allow_media and base == 49 and (app := parsed.node("appmsg")) is not None:
             if text.startswith("[合并转发："):
                 count = len(text.splitlines()) - 1
                 forward_cards = chat_record_cards(app, limit_items=count)
-                forward_items = [(index, item) for index, item in enumerate(record_items(app, count))
-                                 if record_item_kind(item) == 2]
+                items = record_items(app, count)
+                details = forward_details(items)
+                forward_items = [(index, item) for index, item in enumerate(items) if record_item_kind(item) == 2 and not quoted_item(item)]
             elif not reply_id and text.startswith("[分享: "):
                 share_card = app_share_card(app, app.findtext("title") or "", parsed.node("appinfo"))
         picture = (created, parsed, None, packed) if base == 3 and allow_media else None
@@ -874,10 +995,23 @@ class Reader:
                 # The database can publish the row before filling its attachment hash.
                 self.group_media_jobs.pop(key, None)
                 return None
+        if (image_file and image_file["title"].lower().endswith(".mp4") and image_file["md5"]
+                and 16 <= image_file["size"] <= MAX_MP4_FILE_BYTES):
+            # Use the original server ID for both inbound and quoted rows.
+            token = str(reply_id or server) if reply_id or server and server > 0 else event_key
+            video = self.group_media(("mp4", group, token, image_file["md5"]),
+                                     cache_pending_mp4, self.root.parent, image_file, stop=self.video_stop,
+                                     deadline=media_started + 640)
         if image_file and image_file["title"].lower().endswith(IMAGE_SUFFIXES):
             image = self.group_media(("file", group, reply_id or source_key), cache_image_file,
                                      self.root.parent, image_file)
-        expiry = media_started + (10 if private else 20)
+        native = video if base == 43 else quote_meta[3] if quote_meta and len(quote_meta) > 3 else None
+        if isinstance(native, dict) and native.get("paths"):
+            original_time = (created if base == 43 else quote_meta[1]) if native.get("size", 0) > MAX_MP4_BYTES else 0
+            video = self.group_media(("native_mp4", native["paths"][0]), cache_pending_mp4, self.root.parent,
+                                     native, native_created=original_time, stop=self.video_stop,
+                                     deadline=media_started + 640)
+        expiry = media_started + (45 if isinstance(video, Future) else 10 if private else 20)
         partial = {} if forward_items else None
         if forward_items:
             image = self.group_media(("record", group, source_key), self.forward_images,
@@ -898,10 +1032,10 @@ class Reader:
                            video=video, finder_meta=(finder, ref_finder) if finder or ref_finder else None,
                            attachment=attachment, forward_videos=forward_videos, forward_cards=forward_cards,
                            share_card=share_card, ref_share_card=ref_share_card,
-                           forward_images=partial)
+                           forward_images=partial, forward_details=details)
         # Reuse the ordered pending buffer so later questions cannot overtake their image.
         waiting = any(row.chat == group for _, row, *_ in self.group_media_pending.values())
-        if waiting or any(isinstance(job, Future) for job in (image, ref_image)):
+        if waiting or any(isinstance(job, Future) for job in (image, ref_image, event.video)):
             if len(self.group_media_pending) >= 128:
                 return None
             self.group_media_pending[source_key] = expiry, event, base, image, quote_meta, ref_image
@@ -909,6 +1043,14 @@ class Reader:
         return (self.media_event(event, base, image, quote_meta, ref_image),)
 
     def media_event(self, event, base, image, quote_meta, ref_image):
+        if event.video is not None and base in (43, 49):
+            clip = (event.video if isinstance(event.video, Future) and not event.video.done()
+                    else self.ready_media(event.video))
+            if event.reply_server_id and quote_meta:
+                if clip:
+                    quote_meta = (*quote_meta[:3], clip)
+                clip = None
+            event = event._replace(video=clip)
         if image is None and quote_meta is None and ref_image is None:
             return event
         image, ref_image = self.ready_media(image), self.ready_media(ref_image)
@@ -989,7 +1131,7 @@ class Reader:
     def _shard_reference(self, name, table, server_id, is_image, found):
         stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
         # A withdrawal on another shard wins even after a restart. Cache only
-        # its IDs, never decrypted databases or quoted bodies.
+        # its IDs here, never quoted bodies.
         key = name, table
         cached = self._old_recalls.get(key)
         if found and cached and cached[0] == stamp:
@@ -1208,9 +1350,7 @@ class Reader:
             )
             packed_hashes = IMAGE_HASH.findall(packed)[:4] if isinstance(packed, bytes) else []
             hashes = list(dict.fromkeys(digest.decode().lower() for digest in packed_hashes))
-            if not hashes:
-                hashes = list(dict.fromkeys(value.lower() for attr in ("md5", "newmd5", "rawmd5")
-                                           if re.fullmatch(r"[0-9a-fA-F]{32}", value := fields.get(attr, ""))))
+            # XML hashes are sender-controlled. Only the local row can bind a cache entry.
             paths, cover = video_files(self.root.parent, hashes, created) if created is not None else ([], None)
             label = f"[视频 {duration}秒]" if duration else "[视频]"
             return label, mentions, "", dict(duration=duration, size=size, paths=paths, cover=cover)

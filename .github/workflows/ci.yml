@@ -18,7 +18,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements.txt
+      - name: Check public files and protocol exceptions
+        shell: pwsh
+        run: |
+          $files = git ls-files
+          if ($LASTEXITCODE -ne 0 -or ($files -match '(^|/)(tests[_]private|astrbot[_]patches|data|config(\.local)?\.json)(/|$)')) { throw 'Private file' }
+          $expected = @{'bridge.py'=3; 'README.md'=1; 'tests/test_dashboard.py'=2; 'tests/test_group_pack.py'=2; 'tests/test_wechat_idle_image_gate.py'=5}
+          $count = 0
+          foreach ($path in $files) {
+            if ($path -like '*.png') { continue }
+            $body = Get-Content -Encoding utf8 -Raw -LiteralPath $path
+            if (!$body) { continue }
+            $allowed = '\bdsh[_]requested_image(_turn|_deferred)?\b'
+            if ($expected.ContainsKey($path)) {
+              if ([regex]::Matches($body, $allowed).Count -ne $expected[$path]) { throw 'Image receipt drift' }
+              $count += [regex]::Matches($body, $allowed).Count
+              $body = $body -creplace $allowed, ''
+            }
+            if ($body -match '(?im)(api[_-]?key|password|access_token|ws_token|client_secret)\s*=\s*[a-z0-9_-]{12,}\s*$') { throw 'Credential' }
+            if ($body -match 'dsh[_]|deep[s]eek|tests[_]private|astrbot[_]patches|[a-z]:[\\/]+(users|program files|astrbot)[\\/]+|wxid[_](?!example_\d+\b)[a-z0-9_-]+|(?<!\w)(?!100000\d{2}@)[\w-]+@chatroom|gh[pousr]_\w{20,}|sk-[a-z0-9_-]{20,}') { throw 'Private content' }
+          }
+          if ($count -ne 13) { throw 'Review image receipt exceptions' }
+      - run: python -m pip install -r requirements.txt imageio-ffmpeg
       - name: Run public tests
         shell: pwsh
         env:

@@ -13,7 +13,7 @@ from id_map import IdMap
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("private", [False, True])
-async def test_numbered_reply_window_is_bound_to_confirmed_batch(monkeypatch, private):
+async def test_retired_parts_cannot_extend_reply_window(monkeypatch, private):
     group = "test-contact" if private else "10000001@chatroom"
     config = dict(bot_wxid="test-bot", bot_self_id=1000, owner_wxids={},
                   allowed_groups=[] if private else [group], reply_window_sec=180)
@@ -62,27 +62,13 @@ async def test_numbered_reply_window_is_bound_to_confirmed_batch(monkeypatch, pr
         await bridge.receive(Socket(), queue)
         return await asyncio.wait_for(receipts.get(), 1)
 
-    a, b, c = "a" * 32, "b" * 32, "c" * 32
     try:
-        assert (await request(a, 2))["retcode"] == 1403
-        first = await request(a, 1)
-        assert first["retcode"] == 0 and first["data"]["message_id"]
-        sender.send.return_value = False
-        assert (await request(c, 1))["retcode"] == 1500
-        sender.send.return_value = True
-        assert (await request(b, 1))["retcode"] == 0
+        assert (await request("a" * 32, 1))["retcode"] == 1403
+        assert (await request())["retcode"] == 0
         now = 181
         assert (await request())["retcode"] == 1403
-        assert (await request(c, 2))["retcode"] == 1403
-        assert (await request(a, 3))["retcode"] == 1403
-        second = await request(a, 2)
-        assert second["retcode"] == 0 and second["data"] != first["data"]
-        assert (await request(a, 2))["retcode"] == 1403
-        assert (await request(b, 2))["retcode"] == 0
-        assert len(bridge.sends) == 4
-        now = 238
-        assert (await request(a, 3))["retcode"] == 1403
-        assert sender.send.await_count == 5
+        assert (await request("a" * 32, 2))["retcode"] == 1403
+        assert sender.send.await_count == 1
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

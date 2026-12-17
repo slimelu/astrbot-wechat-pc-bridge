@@ -178,7 +178,7 @@ def test_group_history_reuses_each_snapshot_for_transcript_context(setup, monkey
 
     instance = SimpleNamespace(root=root, config={"allowed_groups": [group]},
                                shards=lambda: [SHARD, other_shard], nicknames={}, cards={})
-    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: dict.fromkeys(instance.shards()))
+    instance.refresh_keys = lambda: dict.fromkeys(instance.shards())
     monkeypatch.setattr(reader_snapshot, "snapshot", snapshot)
     output = group_history(instance, group, 1, 6, "keyword", now=104)
     assert "【命中】[语音：keyword transcript]" in output
@@ -381,7 +381,7 @@ def test_history_hides_withdrawn_cross_shard_data_and_quotes(setup, monkeypatch,
     shards = instance.shards()[::-1 if reverse else 1]
     monkeypatch.setattr(instance, "shards", lambda: shards)
     monkeypatch.setattr(reader_snapshot, "snapshot", wx_reader.snapshot)
-    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: dict.fromkeys(shards))
+    instance.refresh_keys = lambda: dict.fromkeys(shards)
     for needle in (None, "visible", "withdrawn"):
         output = wx_history.group_history(instance, GROUP, 1, 10, needle, now=now)
         assert "withdrawn" not in output
@@ -407,7 +407,7 @@ def test_withdrawn_document_in_another_shard_is_never_returned(setup, monkeypatc
     instance = reader(root)
     monkeypatch.setattr(app_metadata, "document_metadata", lambda *_: {"title": "withdrawn"})
     monkeypatch.setattr(reader_snapshot, "snapshot", wx_reader.snapshot)
-    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: dict.fromkeys(instance.shards()))
+    instance.refresh_keys = lambda: dict.fromkeys(instance.shards())
     assert wx_history.quoted_document(instance, FIRST, 3) is None
 
 
@@ -692,12 +692,12 @@ def test_keyword_history_releases_obsolete_shards_before_next_open(setup, monkey
 
     inst = Reader(root, dict(CONFIG, allowed_groups=[GROUP]))
     monkeypatch.setattr(reader_snapshot, "snapshot", snapshot)
-    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: dict.fromkeys(inst.shards()))
+    inst.refresh_keys = lambda: dict.fromkeys(inst.shards())
     assert "current text" in group_history(inst, GROUP, 1, 6, "current")
     assert not opened
 
 
-def test_readable_history_remains_when_shard_key_is_missing(setup, monkeypatch):
+def test_all_history_fails_when_shard_key_is_missing(setup, monkeypatch):
     import wx_history
     from wx_crypto import reader_snapshot
     from .test_wechat_bridge import GROUP
@@ -706,10 +706,12 @@ def test_readable_history_remains_when_shard_key_is_missing(setup, monkeypatch):
     database(path.with_name("message_1.db"))
     add(path, GROUP, "old text")
     inst = Reader(root, dict(CONFIG, allowed_groups=[GROUP]))
-    monkeypatch.setattr(reader_snapshot, "read_keys", lambda: {SHARD: "fixture"})
+    inst.refresh_keys = lambda: {SHARD: "fixture"}
     monkeypatch.setattr(reader_snapshot, "snapshot", wx_reader.snapshot)
-    assert "old text" in wx_history.group_history(inst, GROUP, 1, 10)
-    assert wx_history.quoted_document(inst, GROUP, 3) is None
+    for query, args in ((wx_history.group_history, (1, 10)), (wx_history.group_history, (1, 10, "old")),
+                        (wx_history.quoted_document, (3,)), (wx_history.late_voice, (3,))):
+        with pytest.raises(KeyError, match="missing shard key"):
+            query(inst, GROUP, *args)
 
 
 @pytest.mark.asyncio

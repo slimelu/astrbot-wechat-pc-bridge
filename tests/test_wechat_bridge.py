@@ -557,7 +557,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await call("get_status"))["online"])
         self.assertEqual(await call("get_version_info"),
                          dict(app_name="WeChatBridge", app_version="1.6.0", protocol_version="v11"))
-        self.assertEqual(await call("get_friend_list"), [])
+        self.assertEqual(await call("get_friend_list"), [dict(user_id=10000001, nickname=OWNER, remark="")])
         await call("unsupported_action", code=1404)
         await ws.send_str("{")
         self.assertEqual((await recv())["retcode"], 1400)
@@ -603,8 +603,8 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         try:
-            with timeout_after(submitted):
-                self.assertTrue(await sender.run_worker(worker, time.monotonic() + 3, timeout=2))
+            with timeout_after(submitted), self.assertRaises(TimeoutError):
+                await sender.run_worker(worker, time.monotonic() + 3, timeout=2)
             self.assertTrue(submitted.is_set())
             self.assertTrue(sender.worker_busy())
         finally:
@@ -696,14 +696,14 @@ class UiaTests(unittest.TestCase):
         with (patch.object(wx_sender, "_FOCUSED_HWNDS", {123: None}),
               patch.object(wx_sender.user32, "GetForegroundWindow", return_value=0),
               patch.object(wx_sender, "_idle_for_post", return_value=True),
-              patch.object(wx_sender, "_db_stamp", return_value=[]),
+              patch.object(wx_sender, "send_anchor", return_value=("chat", {})),
               patch.object(wx_sender.user32, "GetClientRect", side_effect=client_rect),
               patch.object(wx_sender.user32, "GetDpiForWindow", return_value=96),
               patch.object(wx_sender.user32, "SetThreadDpiAwarenessContext", return_value=None),
               patch.object(wx_sender.user32, "PostMessageW", side_effect=post),
               patch.object(wx_sender.time, "sleep", side_effect=lambda sec: trace.append(("sleep", sec))),
-              self.assertLogs(level="WARNING")):
-            self.assertTrue(wx_sender.send_postmessage(TMP, 123, "A🐋B", lambda: True))
+              patch.object(wx_sender, "confirm_sent", return_value=False)):
+            self.assertFalse(wx_sender.send_postmessage(TMP, 123, "A🐋B", lambda: True))
         self.assertEqual([value for msg, value in trace if msg == 0x0102], [65, 0xD83D, 0xDC0B, 66])
         high = trace.index((0x0102, 0xD83D))
         self.assertEqual(trace[high + 1], (0x0102, 0xDC0B))
@@ -719,7 +719,9 @@ class UiaTests(unittest.TestCase):
 
     @patch("wx_desktop.human_input_stamp", new=lambda **_: 1)
     @patch("wx_sender._idle_for_post", new=lambda _: True)
-    def test_target_account_has_priority_and_draft_is_never_overwritten(self):
+    @patch("wx_sender.send_anchor", new=lambda active: ("chat", {}))
+    @patch("wx_sender.confirm_sent", new=lambda *args: True)
+    def test_target_account_has_priority_and_is_rechecked(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -731,61 +733,20 @@ class UiaTests(unittest.TestCase):
         sibling = root(2, "", "Fixture Group")
         wrong_account = root(3, exact.AutomationId, "Fixture Group")
         desktop = SimpleNamespace(GetChildren=lambda: [wrong_account, sibling, exact])
-        value = Mock(IsReadOnly=False, Value="")
-        value.SetValue.side_effect = lambda text: setattr(value, "Value", text)
-        invoke = Mock()
-        edit = Mock(IsEnabled=True, IsOffscreen=False)
-        edit.GetValuePattern.return_value = value
-        button = Mock(IsEnabled=True, IsOffscreen=False)
-        button.GetInvokePattern.return_value = invoke
         with (patch.object(sender, "account_pids", return_value=({1}, {1: 0, 2: 1})),
               patch.object(sender.auto, "UIAutomationInitializerInThread", return_value=nullcontext()),
               patch.object(sender.auto, "GetRootControl", return_value=desktop),
               patch.object(sender.user32, "IsIconic", return_value=False),
               patch.object(sender.user32, "IsWindowVisible", return_value=True),
               patch.object(sender, "_native_chat_windows", return_value=[]),
-              patch.object(sender, "controls", return_value=([edit], [button])) as controls):
+              patch.object(sender, "send_postmessage", return_value=True) as post):
             self.assertTrue(send_uia(TMP, GROUP, "Fixture Group", "validated", lambda: True))
-            controls.assert_called_once_with(exact)
-            value.SetValue.assert_called_once_with("validated")
-            invoke.Invoke.assert_called_once()
-            value.Value = "手工草稿"
-            with self.assertRaisesRegex(RuntimeError, "已有草稿"):
-                send_uia(TMP, GROUP, "Fixture Group", "discard", lambda: True)
-            self.assertEqual(value.Value, "手工草稿")
-            value.SetValue.assert_called_once()
-            invoke.Invoke.assert_called_once()
-
-            value.Value = ""
-            clock = iter([True, False])
-            with self.assertRaisesRegex(RuntimeError, "已跳过"):
-                send_uia(TMP, GROUP, "Fixture Group", "expired after edit", lambda: next(clock))
-            invoke.Invoke.assert_called_once()
-            self.assertEqual(value.Value, "")
-
-            def take_over_draft():
-                if value.Value:
-                    value.Value = "新的手工草稿"
-                    return False
-                return True
-
-            with self.assertRaisesRegex(RuntimeError, "已跳过"):
-                send_uia(TMP, GROUP, "Fixture Group", "replaced draft", take_over_draft)
-            self.assertEqual(value.Value, "新的手工草稿")
-
-            value.Value = ""
-            invoke.Invoke.side_effect = OSError("unknown delivery result")
-            with self.assertRaises(OSError):
-                send_uia(TMP, GROUP, "Fixture Group", "already invoked", lambda: True)
-            self.assertEqual(value.Value, "already invoked")
-
-            invoke.Invoke.reset_mock()
+            self.assertTrue(post.call_args.kwargs["target_ready"]())
+            post.reset_mock()
             desktop.GetChildren = lambda: [wrong_account, sibling]
-            controls.reset_mock()
             with self.assertRaisesRegex(RuntimeError, "独立窗口"):
                 send_uia(TMP, GROUP, "Fixture Group", "same name", lambda: True)
-            controls.assert_not_called()
-            invoke.Invoke.assert_not_called()
+            post.assert_not_called()
 
             titled_qt = SimpleNamespace(ProcessId=1, NativeWindowHandle=105, AutomationId="",
                                         ClassName="Qt51514QWindowIcon", Name="Fixture Group", IsOffscreen=False)
@@ -794,7 +755,6 @@ class UiaTests(unittest.TestCase):
             with self.assertRaises(sender.WindowMissing):
                 send_uia(TMP, GROUP, "Fixture Group", "unproven sibling", lambda: True)
             titled_qt.ProcessId = 1
-            controls.return_value = ([], [])
             with (patch.object(sender, "send_postmessage", return_value=True) as post_fn,
                   patch.object(sender, "_native_chat_windows", return_value=[(105, 1, "Fixture Group", True)]) as native,
                   patch.object(sender, "window_matches", return_value=False) as matches):
@@ -1081,6 +1041,21 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[2] for call in bridge.sender.send.await_args_list],
                          ["＠群昵称 你好", "＠昵称 你好"])
 
+    async def test_outbound_reply_keeps_body_and_inbound_quote(self):
+        bridge = self.bridge_for()
+        bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
+        now = int(time.time())
+        bridge.remember(bridge.message(91, GROUP, USER, now, "原文"), GROUP, 701)
+        incoming = bridge.message(92, GROUP, USER, now, "追问", reply_svrid="701")
+        quote = {"type": "reply", "data": {"id": "91"}}
+        self.assertEqual(incoming["message"][0], quote)
+        result = await bridge.send_action(send_request(bridge, GROUP, [
+            quote, {"type": "text", "data": {"text": "自然正文"}},
+        ]))
+        self.assertEqual(result["retcode"], 0)
+        self.assertEqual(bridge.sender.send.await_args.args[2], "自然正文")
+        self.assertEqual(bridge.query_events("get_msg", result["data"])["raw_message"], "自然正文")
+
     async def test_reply_to_own_message_does_not_add_mention(self):
         bridge = self.bridge_for()
         bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
@@ -1120,12 +1095,12 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["message"][-1]["data"]["text"], summary)
         self.assertEqual(miss["message"][-1], dict(type="text", data=dict(text=summary)))
         self.assertEqual(miss["message"][0]["type"], "reply")
-        self.assertEqual(bridge.server_ids[(GROUP, str(ref_id))], first["message_id"])
+        self.assertEqual(bridge._live_id(bridge.recalls[(GROUP, str(ref_id))]), first["message_id"])
         from bridge import CACHE_LIMIT
         for seed in range(CACHE_LIMIT):
             bridge.remember(bridge.message(bridge.message_id(seed), GROUP, BOT, now, "发送"))
         self.assertNotIn(first["message_id"], bridge.cache)
-        self.assertFalse(bridge.server_ids)
+        self.assertFalse(any(map(bridge._live_id, bridge.recalls.values())))
 
     async def report_rows(self, bridge, rows):
         sent, committed = [], asyncio.Event()
@@ -1346,7 +1321,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(wx_sender, "_FOCUSED_HWNDS", {123: None}),
               patch.object(wx_sender.user32, "GetForegroundWindow", return_value=0),
               patch.object(wx_sender, "_idle_for_post", return_value=True),
-              patch.object(wx_sender, "_db_stamp", return_value=[]),
+              patch.object(wx_sender, "send_anchor", return_value=("chat", {})),
               patch.object(wx_sender.user32, "GetClientRect",
                            side_effect=lambda _, r: setattr(r._obj, "right", 500) or setattr(r._obj, "bottom", 400) or True),
               patch.object(wx_sender.user32, "GetDpiForWindow", return_value=96),
@@ -1456,7 +1431,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 responses = [await bridge.send_action(queue.get_nowait())]
                 self.assertEqual(responses[0]["retcode"], 1500)
                 self.assertEqual(responses[0]["echo"], echo)
-                self.assertEqual(responses[0]["data"], {})
+                self.assertIn("wx_media_deferred", responses[0]["data"])
                 self.assertFalse(any(term in responses[0]["message"] for term in
                                      ("timeout", "timed out", "eof", "disconnect", "reset")))
                 self.assertFalse(desktop.mock_calls)
@@ -1541,13 +1516,10 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 kernel.GlobalLock.side_effect = lambda handle: ctypes.addressof(buffers[handle])
                 kernel.GlobalSize.side_effect = lambda handle: len(buffers[handle]) - 1
 
-                stamps = iter([0] * 16 if mode == "stamp_timeout" else [0, 0, 1])
-
-                def database_stamp(account):
-                    self.assertEqual(account, root)
-                    stamp = next(stamps)
-                    timeline.append(("stamp", stamp))
-                    return stamp
+                def confirmed(target, kind, before):
+                    self.assertEqual(kind, "image")
+                    timeline.append("confirm")
+                    return mode != "stamp_timeout"
 
                 checks = iter([(True, "idle")] + [(False, "input_active")
                                if mode == "second_check_busy" else (True, "idle")])
@@ -1568,7 +1540,8 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 with (patch("wx_media.DATA", root),
                       patch.object(media, "user32", desktop), patch.object(media, "kernel", kernel),
                       patch.object(media, "sleep"), patch.object(media, "_keyboard_idle", return_value=True),
-                      patch.object(media, "_db_stamp", side_effect=database_stamp),
+                      patch.object(media, "send_anchor", return_value=("chat", {})),
+                      patch.object(media, "confirm_sent", side_effect=confirmed),
                       patch.object(media, "pc_is_truly_idle", side_effect=lambda *_: next(checks)) as idle,
                       patch.object(media.auto, "UIAutomationInitializerInThread", side_effect=nullcontext),
                       patch.object(media, "window_matches", return_value=True),
@@ -1579,10 +1552,10 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                     replies = [await bridge.send_action(queue.get_nowait())]
                 self.assertTrue(all(call.args[0] == 240.0 for call in idle.call_args_list))
                 self.assertEqual(replies[0]["echo"], 72)
-                expected_code = 1403 if mode == "rate_limited" else (1500 if mode in ("exception", "second_check_busy") else 0)
+                expected_code = 1403 if mode == "rate_limited" else (1500 if mode in ("exception", "second_check_busy", "stamp_timeout") else 0)
                 self.assertEqual(replies[0]["retcode"], expected_code)
                 sent = mode in ("success", "no_original_text", "stamp_timeout")
-                self.assertEqual(len(bridge.sends), 24 if mode == "rate_limited" else int(sent))
+                self.assertEqual(len(bridge.sends), 24 if mode == "rate_limited" else int(sent and mode != "stamp_timeout"))
                 if mode in ("second_check_busy", "rate_limited"):
                     open_clip.assert_not_called()
                     self.assertFalse(actions)
@@ -1600,13 +1573,17 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(foreground, 5)
                 if sent:
                     self.assertEqual(actions[-2:], [[(13, 0), (13, 2)], 5])
-                    expected_timeline = [("clipboard", 15), ("focus", 9), ("stamp", 0), "enter"]
+                    expected_timeline = [("clipboard", 15), ("focus", 9), "enter"]
                     if mode != "no_original_text":
                         expected_timeline.append(("clipboard", 13))
                     expected_timeline.append(("focus", 5))
-                    expected_timeline += [("stamp", 0)] * 5 if mode == "stamp_timeout" else [("stamp", 0), ("stamp", 1)]
+                    expected_timeline.append("confirm")
                     self.assertEqual(timeline, expected_timeline)
                     self.assertEqual(idle.call_count, 2)
+                    if mode == "stamp_timeout":
+                        self.assertNotIn("message_id", replies[0]["data"])
+                        self.assertEqual(actions.count([(13, 0), (13, 2)]), 1)
+                        continue
                     cached = bridge.query_events("get_msg", {"message_id": replies[0]["data"]["message_id"]})
                     self.assertEqual(cached["message"], [dict(type="image", data=dict(file=path.as_uri()))])
                 else:
@@ -2040,6 +2017,7 @@ class MediaTests(unittest.TestCase):
                     stack.enter_context(patch.object(media.auto, "UIAutomationInitializerInThread", nullcontext))
                     stack.enter_context(patch.object(media, "find_group_window", return_value=(9, Mock(), True)))
                     stack.enter_context(patch.object(media, "_media_editor", return_value=(None, None)))
+                    stack.enter_context(patch.object(media, "send_anchor", return_value=("chat", {})))
                     self.assertEqual(media.send_images(TMP, GROUP, "群", [TMP / "fixture.jpg"], 30.0,
                                                        lambda: True), expected)
                     self.assertFalse(os_api.mock_calls)

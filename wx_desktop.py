@@ -21,7 +21,7 @@ from comtypes import COMMETHOD, GUID, HRESULT, IUnknown, COMError, CoCreateInsta
 from runtime import DATA
 from wx_sender import (
     WindowMissing, account_pids, auto, check_restored, find_group_window, controls,
-    _post_click, _db_stamp, observe_foreground,
+    _post_click, send_anchor, confirm_sent, worker_stopped, observe_foreground,
 )
 from wx_windows import dpi_context, window_matches
 from wx_voice import VoiceGateDeferred, play_voice_pcm, virtual_mic_status, voice_device
@@ -34,6 +34,12 @@ IMAGE_GATE_REASONS = frozenset("""
     gamepad_check_error audio_check_error foreground_check_error clipboard_busy clipboard_changed
     window_missing window_changed editor_unavailable draft_or_unavailable foreground_denied
     focus_changed paste_denied enter_denied worker_busy idle_probe_timeout idle_gate manual_pause
+""".split())
+GATE_REASONS = IMAGE_GATE_REASONS | frozenset("""
+    idle unknown sensor_unavailable virtual_mic_unavailable virtual_mic_unbound
+    voice_too_long voice_interrupted capsule_missing voice_source_unavailable
+    voice_database_unavailable voice_window_expiring voice_cancel_unconfirmed gate_check_error
+    voice_capture_lost voice_frame_unavailable voice_playback_failed
 """.split())
 MAX_CLIPBOARD_BYTES = 32 * 1024 * 1024
 PRESERVED_STD_FORMATS = {1, 7, 8, 13, 15, 16, 17}
@@ -804,8 +810,6 @@ def _snapshot_clipboard():
             raw = _read_hglobal(fmt, limit=remaining)
         except OSError:
             return None
-        if raw == b"" and name in {"vscode-editor-data", "MSDEVLineSelect", "VisualStudioEditorOperationsLineCutCopyClipboardTag"}:
-            continue
         if not raw:
             return None
         if name == "Preferred DropEffect" and (len(raw) < 4 or struct.unpack_from("<I", raw)[0] & 2):
@@ -889,6 +893,15 @@ def text_quiet(config):
 
 def check_send_idle(min_idle_sec, root, group, title):
     return pc_is_truly_idle(min_idle_sec, lambda: _target(root, group, title))
+
+
+def media_ready(root, chat, title, active, *, restored=None):
+    with auto.UIAutomationInitializerInThread():
+        selected = find_group_window(root, chat, title, visible_only=True)
+        if not active() or restored is not None and not check_restored(selected, restored, title):
+            return False
+        _, reason = _media_editor(*selected[1:])
+        return not reason
 
 
 def restorable_foreground(api, hwnd):
@@ -1002,23 +1015,55 @@ def send_images(root, group, title, paths, min_idle_sec, active, *, restored=Non
             if reason:
                 return False, reason
             pid, native_title = window.ProcessId, window.Name
-            return _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=window, root=root,
+            target, before = send_anchor(active)
+            sent, reason = _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=window,
                           target_valid=lambda: window_matches(user32, hwnd, pid, native_title))
+            if not sent:
+                return False, reason
+            suffix = paths[0].suffix.lower()
+            kind = "video" if suffix == ".mp4" else "gif" if suffix == ".gif" else "image" if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"} else "file"
+            if not confirm_sent(target, kind, before):
+                return False, "unconfirmed"
+            return True, "sent"
     except WindowMissing:
-        return False, "window_missing"
-    except (OSError, RuntimeError, COMError, ValueError, TimeoutExpired):
+        raise
+    except (OSError, RuntimeError, COMError, ValueError, TimeoutExpired, sqlite3.Error, KeyError):
         return False, "image_send_error"
 
 
+def try_multiline(hwnd, window, exact, text, active, target_valid):
+    """None permits background delivery only before any paste attempt."""
+    threshold = active.media_idle_sec
+    if not pc_is_truly_idle(threshold, hwnd)[0] or _desktop_locked():
+        return None
+    edit, reason = _media_editor(window, exact)
+    if edit is None:
+        return None if reason != "draft_or_unavailable" else False
+    if not target_valid() or not active():
+        return False
+    target, before = send_anchor(active)
+    sent, reason = _paste(hwnd, edit, text, threshold, active, uia_win=window, target_valid=target_valid)
+    if sent is None:
+        return None
+    return sent and confirm_sent(target, "text", before)
+
+
 def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, target_valid=lambda: True):
-    payload = struct.pack("<IiiII", 20, 0, 0, 0, 1)
-    payload += ("\0".join(str(p.resolve()) for p in paths) + "\0\0").encode("utf-16-le")
+    text = paths if isinstance(paths, str) else None
+    denied = None if text is not None else False
+    if text is not None:
+        if "\0" in text:
+            return False, "invalid_text"
+        payload = (text + "\0").encode("utf-16-le")
+    else:
+        payload = struct.pack("<IiiII", 20, 0, 0, 0, 1)
+        payload += ("\0".join(str(p.resolve()) for p in paths) + "\0\0").encode("utf-16-le")
     ready = pc_is_truly_idle(min_idle_sec, hwnd)
     if not ready[0] or not active() or not target_valid():
-        return ready if not ready[0] else (False, "expired")
+        return (denied, ready[1]) if not ready[0] else (False, "expired")
     original = user32.GetForegroundWindow()
     if not original:
-        return False, "screen_locked"
+        return denied, "screen_locked"
     above = user32.GetWindow(hwnd, 3) if original != hwnd else None
     stamp = human_input_stamp(monitored=True)
     owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, w.HWND(-3), None, None, None)
@@ -1028,50 +1073,55 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
     def idle():
         return stamp is not None and _keyboard_idle(min_idle_sec) and human_input_stamp(monitored=True) == stamp
 
+    def own_text():
+        return edit.GetValuePattern().Value.replace("\r\n", "\n") == text.replace("\r\n", "\n")
+
     saved_items = None
     clip_seq = None
     changed = switched = False
     pressed = []
+    pasted = False
     try:
         with _clipboard(owner):
             saved_items = _snapshot_clipboard()
             if saved_items is None:
-                return False, "clipboard_busy"
+                return denied, "clipboard_busy"
             if not active() or not idle() or user32.GetForegroundWindow() != original:
-                return False, "input_active"
+                return denied, "input_active"
             try:
                 blocked = _notification_blocked()
             except OSError:
-                return False, "notification_check_error"
+                return denied, "notification_check_error"
             if blocked:
-                return False, blocked
-            _write_clipboard_items([(15, payload)], restore_on_error=saved_items)
+                return denied, blocked
+            _write_clipboard_items([(13 if text is not None else 15, payload)], restore_on_error=saved_items)
             clip_seq = user32.GetClipboardSequenceNumber()
             if not clip_seq:
                 _write_clipboard_items(saved_items)
-                return False, "clipboard_changed"
+                return denied, "clipboard_changed"
             changed = True
         if not active() or not idle() or user32.GetForegroundWindow() != original:
-            return False, "input_active"
+            return denied, "input_active"
         if original != hwnd:
             switched = True
             if not _activate_window(hwnd, original, lambda: active() and target_valid() and idle(), uia_win):
-                return False, "foreground_denied"
+                return denied, "foreground_denied"
         if user32.GetForegroundWindow() != hwnd or not active() or not target_valid() or not idle():
-            return False, "focus_changed"
+            return denied, "focus_changed"
         if not _focus_editor(hwnd, edit):
-            return False, "editor_unavailable"
+            return denied, "editor_unavailable"
         if not active() or not target_valid() or not idle() or user32.GetForegroundWindow() != hwnd:
-            return False, "input_active"
+            return denied, "input_active"
         if user32.GetClipboardSequenceNumber() != clip_seq:
-            return False, "clipboard_changed"
-        if not _send_keys([(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)], pressed):
+            return denied, "clipboard_changed"
+        if text is not None and (not edit.HasKeyboardFocus or edit.GetValuePattern().Value
+                                 or not idle() or user32.GetForegroundWindow() != hwnd or not target_valid()):
+            return False, "draft_or_unavailable"
+        denied = False  # Even a partial Ctrl+V may have modified the editor.
+        if worker_stopped(active) or not _send_keys([(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)], pressed):
             return False, "paste_denied"
+        pasted = True
         sleep(0.30)
-        try:
-            before = _db_stamp(root) if root is not None else None
-        except OSError:
-            before = None
         if not target_valid() or user32.GetForegroundWindow() != hwnd:
             return False, "focus_changed"
         if not idle():
@@ -1081,15 +1131,37 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
             return False, "input_active"
         if user32.GetClipboardSequenceNumber() != clip_seq:
             return False, "clipboard_changed"
-        if not permitted:
-            _send_keys([(0x08, 0), (0x08, 2)] * len(paths), pressed)
+        def ready_to_enter():
+            return ((text is None or own_text()) and target_valid() and (edit is None or edit.HasKeyboardFocus) and idle()
+                    and user32.GetForegroundWindow() == hwnd and user32.GetClipboardSequenceNumber() == clip_seq)
+
+        if not permitted or worker_stopped(active):
             return False, "expired"
+        submit = getattr(active, "submitting", None)
+        if not (submit(ready_to_enter) if submit else ready_to_enter()):
+            return False, "focus_changed"
+        pasted = False  # Enter may be partially injected. Never undo after this point.
         if not _send_keys([(0x0D, 0), (0x0D, 2)], pressed):
             return False, "enter_denied"
     except ClipboardBusy:
-        return False, "clipboard_busy"
+        return denied, "clipboard_busy"
     finally:
         try:
+            if pasted:
+                try:
+                    if (not worker_stopped(active) and target_valid() and edit is not None and edit.HasKeyboardFocus
+                            and idle() and user32.GetForegroundWindow() == hwnd and not worker_stopped(active)):
+                        if text is not None:
+                            if (own_text() and idle() and target_valid() and edit.HasKeyboardFocus
+                                    and user32.GetForegroundWindow() == hwnd):
+                                count = len(text.replace("\r\n", "\n"))
+                                _send_keys([(0x08, 0), (0x08, 2)] * count, pressed)
+                        elif not _send_keys([(0x08, 0), (0x08, 2)] * len(paths), pressed):
+                            logging.warning("附件草稿清理失败")
+                    else:
+                        logging.warning("输入或焦点变化，未清理附件草稿")
+                except (OSError, RuntimeError, COMError):
+                    logging.warning("附件草稿状态不可用")
             if pressed:
                 release = [(key, 2) for key in sorted(pressed, key=lambda k: k == 0x11)]
                 if not _send_keys(release, pressed):
@@ -1104,20 +1176,11 @@ def _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=None, root=None, tar
                 logging.warning("微信群图片投递后无法恢复剪贴板")
             finally:
                 try:
-                    if switched:
+                    if switched and not worker_stopped(active):
                         _restore_window(hwnd, original, above, idle, target_valid)
                 finally:
                     user32.DestroyWindow(owner)
 
-    # Only observe the database after returning the clipboard and foreground.
-    if before is not None:
-        for _ in range(5):
-            sleep(0.10)
-            try:
-                if _db_stamp(root) != before or not active() or not idle():
-                    break
-            except OSError:
-                break
     return True, "sent"
 
 
@@ -1289,26 +1352,46 @@ def _recording_capsule(before, after, dpi):
 
 
 def _voice_db_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0):
+    return _sent_state(reader, chat, own, baseline, checked, minimum_ms)
+
+
+def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *, kind="voice"):
+    local_type = {"gif": 3, "voice": 34, "text": 1, "image": 3, "video": 43, "file": (6 << 32) | 49}[kind]
+    type_expr = "m.local_type" if kind == "file" else "(m.local_type & 4294967295)"
+    predicate = f"{type_expr}=?"
+    if kind == "gif":
+        predicate = f"({predicate} OR {type_expr}=47)"
+    elif kind == "video":
+        predicate = f"({predicate} OR m.local_type IN (49, {(6 << 32) | 49}))"
     table = message_table(chat)
     shards = reader.shards()
-    if "message/message_0.db" not in shards or baseline is not None and set(shards) != baseline.keys():
-        raise ValueError("voice database shards changed")
+    keys = reader.keys
+    if kind == "voice" and ("message/message_0.db" not in shards or baseline is not None and set(shards) != baseline.keys()):
+        raise ValueError("message database shards changed")
     root = reader.root
     current = {}
     unresolved = False
     if checked is None:
         checked = {}
     for name in shards:
+        if kind != "voice":
+            if name not in keys:
+                if baseline is None or name in baseline and name not in checked:
+                    logging.warning("发信确认跳过缺密钥分片")
+                    checked[name] = None
+                continue
+            if baseline is not None and name not in baseline:
+                continue  # No pre-submit watermark for this shard.
         stamp = fingerprint(root / name), fingerprint(root / (name + "-wal"))
-        if stamp[0] is None or name not in reader.keys:
-            raise ValueError("voice database shard unavailable")
+        if stamp[0] is None or name not in keys:
+            raise ValueError("message database shard unavailable")
         if baseline is not None:
             initial, previous = baseline[name]
             if stamp[0][2:] != initial[0][2:]:
-                raise ValueError("voice database shard replaced")
+                raise ValueError("message database shard replaced")
             if stamp == initial or checked.get(name) == stamp:
                 continue
-        with snapshot(root, name, reader.keys, stamp) as db:
+        with snapshot(root, name, keys, stamp) as db:
             exists = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
             if baseline is None:
                 row = db.execute(f"SELECT MAX(local_id) FROM {table}").fetchone() if exists else None
@@ -1316,11 +1399,16 @@ def _voice_db_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0
                 continue
             pending = False
             if exists:
-                rows = db.execute(f"""SELECT n.user_name, m.message_content, m.compress_content
+                rows = db.execute(f"""SELECT n.user_name, m.message_content, m.compress_content, m.local_type
                     FROM {table} m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id
-                    WHERE m.local_id>? AND (m.local_type & 4294967295)=34
-                    AND (n.user_name=? OR n.user_name IS NULL OR n.user_name='')""", (previous, own))
-                for sender, content, compressed in rows:
+                    WHERE m.local_id>? AND {predicate}
+                    AND (n.user_name=? OR n.user_name IS NULL OR n.user_name='')""", (previous, local_type, own))
+                for sender, content, compressed, stored_type in rows:
+                    if kind == "video" and stored_type & 0xffffffff == 49:
+                        app = Payloads(content, compressed, sender=own).node("appmsg")
+                        if (app is None or (app.findtext("type") or str(stored_type >> 32)).strip() != "6"
+                                or not (app.findtext("title") or "").strip().lower().endswith(".mp4")):
+                            continue
                     pending = True
                     if not sender:
                         continue
@@ -1355,7 +1443,7 @@ def _wait_for_voice_row(reader, chat, own, baseline, minimum_ms=0):
     return last
 
 
-def send_voice(reader, chat, title, own, pcm, config, min_idle_sec, latest_start, active):
+def send_voice(reader, chat, title, own, pcm, config, min_idle_sec, latest_start, active, *, restored=None):
     """Record in the verified chat and confirm the new outgoing voice row."""
     root = reader.root
     if not active():
@@ -1365,24 +1453,25 @@ def send_voice(reader, chat, title, own, pcm, config, min_idle_sec, latest_start
     idle, reason = check_send_idle(max(30, min_idle_sec), root, chat, title)
     if not idle:
         raise VoiceGateDeferred(reason)
-    try:
-        with auto.UIAutomationInitializerInThread(), dpi_context(user32):
-            hwnd, window, exact = find_group_window(root, chat, title, visible_only=True)
-            pid, native_title = window.ProcessId, window.Name
-            device, reason = voice_device({pid}, config)
-            if device is None:
-                raise VoiceGateDeferred(reason)
-            # The chat must be bound, but a helper process may own the live capture session.
-            pids = {pid} | set(account_pids(root)[1])
-            try:
-                baseline = _voice_db_state(reader, chat, own)
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                raise VoiceGateDeferred("voice_database_unavailable") from exc
-            return _record_voice(reader, chat, own, hwnd, window, exact, pid, native_title,
-                                 device, pcm, baseline, max(30, min_idle_sec), active,
-                                 latest_start=latest_start, pids=pids)
-    except WindowMissing as exc:
-        raise VoiceGateDeferred("window_missing") from exc
+    with auto.UIAutomationInitializerInThread(), dpi_context(user32):
+        selected = find_group_window(root, chat, title, visible_only=True)
+        if restored is not None and not check_restored(selected, restored, title):
+            raise VoiceGateDeferred("window_changed")
+        hwnd, window, exact = selected
+        pid, native_title = window.ProcessId, window.Name
+        device, reason = voice_device({pid}, config)
+        if device is None:
+            raise VoiceGateDeferred(reason)
+        # The chat must be bound, but a helper process may own the live capture session.
+        pids = {pid} | set(account_pids(root)[1])
+        try:
+            baseline = _voice_db_state(reader, chat, own)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise VoiceGateDeferred("voice_database_unavailable") from exc
+        return _record_voice(reader, chat, own, hwnd, window, exact, pid, native_title,
+                             device, pcm, baseline, max(30, min_idle_sec), active,
+                             latest_start=latest_start, pids=pids)
+
 
 
 def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pcm, baseline, threshold, active,
@@ -1472,7 +1561,7 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
         return False
 
     def cancel_recording():
-        if not target_valid():
+        if not target_valid() or worker_stopped(active):
             return False
         # Targeted posts leave the user's new foreground window alone.
         down = user32.PostMessageW(hwnd, 0x0100, 0x1B, 0x00010001)
@@ -1529,7 +1618,7 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                 raise
         if not recording_allowed() or user32.GetAsyncKeyState(key) & 0x8000:
             raise VoiceGateDeferred("input_active")
-        if monotonic() >= latest_start:
+        if monotonic() >= latest_start or worker_stopped(active):
             raise VoiceGateDeferred("voice_window_expiring")
         if not _send_keys([(key, 1)], pressed):
             raise VoiceGateDeferred("capsule_missing")
@@ -1595,7 +1684,8 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                     cancelled = False
         finally:
             capture_manager = None
-            _restore_window(hwnd, original, above, input_unchanged, target_valid)
+            if not worker_stopped(active):
+                _restore_window(hwnd, original, above, input_unchanged, target_valid)
 
     logging.info("voice_record phase=%s start=%s pre_ms=%d hold_ms=%d warmup_ms=%d play_ms=%d cancel_cleared=%s",
                  "released" if released else reason, "capture" if via_capture else "capsule" if capsule else "none",

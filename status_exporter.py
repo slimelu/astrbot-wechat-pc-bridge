@@ -223,6 +223,8 @@ class StatusExporter:
             targets, acl = collect_targets(config, reader, db)
         health, matches = probe({title for _, _, title in targets if title}, snapshot["media_idle_sec"])
         snapshot.update(health)
+        snapshot.update(missing_key_count=getattr(reader, "missing_key_count", 0),
+                        receive_interrupted=getattr(reader, "receive_interrupted", False))
         if snapshot.get("pause_remaining_sec", 0) > 0:
             snapshot.update(can_send_media=False, can_send_voice=False,
                             media_gate_reason="manual_pause", wx_voice_gate_reason="manual_pause")

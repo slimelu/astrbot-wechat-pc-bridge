@@ -36,7 +36,7 @@ def group_table(reader, group, name, keys, since=None):
                 opened.close()
                 available = False
                 if attempt or isinstance(exc, KeyError):
-                    break
+                    raise
                 time.sleep(0.05)
         if available:
             yield db, table
@@ -45,28 +45,37 @@ def group_table(reader, group, name, keys, since=None):
 
 
 def _sources(reader):
-    from wx_crypto.reader_snapshot import read_keys
-
-    keys, shards = read_keys(), list(reader.shards())
-    return keys, [name for name in shards if name in keys]
+    keys, shards = reader.refresh_keys(), list(reader.shards())
+    if not shards or any(name not in keys for name in shards):
+        raise KeyError("missing shard key")
+    return keys, shards
 
 
 def _query(db, sql, params):
-    # A corrupt B-tree can also fail on the first SELECT after a valid schema read.
-    for attempt in range(2):
-        try:
-            cursor = db.execute(sql, params)
-            break
-        except sqlite3.OperationalError:
-            if attempt:
-                return
-            time.sleep(0.05)
-        except sqlite3.DatabaseError:
-            return
     try:
-        yield from cursor
-    except sqlite3.DatabaseError:
-        return
+        cursor = db.execute(sql, params)
+    except sqlite3.OperationalError:
+        time.sleep(0.05)
+        cursor = db.execute(sql, params)
+    yield from cursor
+
+
+def late_voice(reader, chat, server):
+    from wx_crypto.message_content import Payloads
+    from wx_reader import RECALL, reference_row, voice_text
+
+    keys, shards = _sources(reader)
+    transcript = None
+    for name in shards:
+        with group_table(reader, chat, name, keys) as (db, table):
+            if db is None:
+                continue
+            row = reference_row(db, table, server, True)
+            if row is RECALL:
+                return RECALL
+            if row and row[2] & 0xFFFFFFFF == 34:
+                transcript = voice_text(Payloads(*row[3:5], sender=row[0]))
+    return transcript
 
 
 def quoted_document(reader, chat, server):

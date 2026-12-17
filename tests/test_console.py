@@ -130,7 +130,6 @@ def test_discovery_and_binding(model, tmp_path, monkeypatch):
     (first / "db_storage/message").mkdir(parents=True)
     (first / "db_storage/message/message_0.db").write_bytes(bytes(4096))
     monkeypatch.setattr(runtime, "account_folders", lambda extra: [first])
-    monkeypatch.setattr(dashboard_data, "read_keys", lambda: {})
     monkeypatch.setattr(wx_sender, "account_pids", lambda p, **_: ({1}, {}))
     monkeypatch.setattr(wx_sender, "_weixin_parents", lambda: {1: 0})
     item, = dashboard_data.accounts(bridge.c)["items"]
@@ -191,7 +190,7 @@ async def test_revoking_during_history_read_withholds_result(monkeypatch):
     monkeypatch.setattr(module, "group_history", read)
     ws = Mock(closed=False, send_json=AsyncMock())
     try:
-        await b.start_read(ws, "id", "wx_get_group_history", {"message_id": 3, "group_id": group, "user_id": user}, GROUP)
+        await b.start_read(ws, "id", {"message_id": 3, "group_id": group, "user_id": user}, GROUP)
         assert await asyncio.to_thread(started.wait, 3)
         b.private_generation[GROUP] = 1
         release.set()
@@ -256,26 +255,15 @@ async def test_group_media_is_dropped_when_revoked_during_packing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_settings_api_reload_and_dynamic_acl(model):
-    b, path = model
-    b.ids.db.execute("INSERT INTO private_acl(wxid,status,nickname,remark,notified_at,updated_at) "
-                     "VALUES ('example-peer','pending','','',0,0)")
-    b.ids.db.commit()
+async def test_retired_write_routes_and_windows_get_are_absent(model):
+    b, _ = model
     async with TestClient(TestServer(dashboard_app(b, 24561))) as client:
         auth = {**HEADERS, "X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token")}
         async def post(route, data):
             return await client.post("/api/" + route, headers=auth, json=data)
-        change = {"revision": config_io.revision(path.read_bytes()), "peer": "example-peer",
-                  "before": "pending", "status": "approved"}
-        response = await post("acl", change)
-        assert (await response.json())["dynamic"]["example-peer"] == "approved"
-        assert (await post("acl", change)).status == 409
-        config = json.loads(path.read_bytes())
-        config.update(media_idle_sec=240, quiet_text_input=True)
-        path.write_text(json.dumps(config))
-        response = await post("reload", {})
-        assert response.status == 200
-        assert b.sender.media_idle_sec == 240 and b.c["quiet_text_input"]
+        for route in ("acl", "reload", "config"):
+            assert (await post(route, {})).status in (404, 405)
+        assert (await client.get("/api/windows", headers=auth)).status == 404
 
 
 def test_text_quiet_switches(monkeypatch):
@@ -404,7 +392,6 @@ def test_account_discovery_takes_one_process_snapshot(tmp_path, monkeypatch):
 
     folders = [tmp_path / name for name in ("one", "two", "three")]
     monkeypatch.setattr(runtime, "account_folders", lambda _: folders)
-    monkeypatch.setattr(dashboard_data, "read_keys", lambda: {})
     monkeypatch.setattr(wx_sender, "_weixin_parents", Mock(return_value={9: 0}))
     monkeypatch.setattr(wx_sender, "_restart_manager_pids", lambda _: {9})
     assert len(dashboard_data.accounts({})["items"]) == 3

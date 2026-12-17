@@ -1,8 +1,8 @@
 # WeChatBridge
 
-面向 Windows 桌面微信（4.2.x）的轻量 OneBot v11 反向 WebSocket 桥接器。原生适配 AstrBot，全程零进程内存注入，自带开箱即用的本地 Web 控制台。
+面向 Windows 桌面微信（4.2.1.53）的轻量 OneBot v11 反向 WebSocket 桥接器。原生适配 AstrBot，全程零进程内存注入，自带开箱即用的本地 Web 控制台。
 
-[![CI](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/slimelu/astrbot-wechat-pc-bridge)](https://github.com/slimelu/astrbot-wechat-pc-bridge/releases) ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![WeChat PC](https://img.shields.io/badge/WeChat_PC-4.2.x-07C160) ![OneBot](https://img.shields.io/badge/OneBot-v11-0EA5E9) [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+[![CI](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/slimelu/astrbot-wechat-pc-bridge/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/slimelu/astrbot-wechat-pc-bridge)](https://github.com/slimelu/astrbot-wechat-pc-bridge/releases) ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![WeChat PC](https://img.shields.io/badge/WeChat_PC-4.2.1.53-07C160) ![OneBot](https://img.shields.io/badge/OneBot-v11-0EA5E9) [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 > [!IMPORTANT]
 > - **零内存注入**：桥接进程在桌面微信所在的交互式 Windows 会话中独立运行，通过 Windows UI Automation 与窗口消息完成收发，不挂钩 `Weixin.exe`、不注入 DLL、不读写无关进程内存。
@@ -15,12 +15,11 @@
 
 ### 1. 全类型入站消息解析
 - **基础与互动事件**：完整上报私聊/群聊文本、群内 `@` 提及、引用回复、拍一拍、消息撤回与表情包；入站游标自动落盘，重启后无缝续读（首次扫描自动跳过既有会话表的陈旧历史，运行中新建会话表从首条消息起读）。
-- **图片引用**：支持在同一会话中引用已落盘的图片，重启后仍可从本地历史恢复。无效图片仅保留文字标记。
 - **高清图片与音视频**：支持微信 V2 `.dat` 图片解码，优先通过本机 FFmpeg 将 `wxgf` 高清原图转为 PNG（转换失败自动回退已落盘缩略图）；支持从 `media_0.db` 等媒体分库提取 `SILK` 语音并转为 `WAV`，视频优先复用本地已下载文件。
 - **卡片、文档与群爬楼**：支持解包网页分享与视频号卡片；自动提取已下载附件（`49/6`）正文，覆盖纯文本、DOCX、XLSX 及含文本层的 PDF；支持 `wx_get_group_history` 动作按授权群回溯近期上下文。
 
 ### 2. 前台零打扰出站投递
-- **后台无焦点发字**：文字优先经 UI Automation 写入输入框发送；已弹出的独立聊天小窗支持 `PostMessageW` 无焦点投递，锁屏状态下依然可达，发送前自动校验目标窗口与输入框草稿。
+- **文字投递**：实测 Windows 微信 4.2.1.53。单行文字通过独立聊天小窗后台发送。多行文字在桌面空闲、输入框可验证且剪贴板可完整恢复时粘贴保留换行。桌面忙、剪贴板占用或 UIA 业务树为空时降级为 PostMessage，行间用两个空格连接。开始粘贴后遇中断或提交结果不明不会重发。
 - **排版与链接保护**：保留可点击的 `HTTP(S)` 链接，自动展开 `[标题](网址)`、保护链接内的 `@` 字符并脱敏敏感查询参数；长文本智能分段不截断网址，自动将 GFM 表格转为微信易读的纯文本排版。
 - **桌面空闲发图门禁**：发图与恢复独立小窗均受空闲门禁保护，综合检测 `SHQueryUserNotificationState`、键鼠与手柄输入、系统音频及全屏前台应用——全屏游戏或正在操作电脑时绝不抢焦点、不污染剪贴板；主动要图（`dsh_requested_image`）遇锁屏或忙碌时会自动改发文字提示。所有出站动作共用单把异步锁串行排队并按会话限速。
 

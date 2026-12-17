@@ -577,6 +577,10 @@ document.addEventListener('DOMContentLoaded', () => {
     window_missing: '独立小窗未打开', worker_busy: '发送队列忙碌', idle_probe_timeout: '门禁检测超时',
     voice_source_unavailable: '音频源不可用', voice_database_unavailable: '消息库暂不可读',
     foreground_denied: '无法切入聊天窗', editor_unavailable: '输入框暂不可用', draft_or_unavailable: '输入框有草稿已避让',
+    clipboard_busy: '剪贴板占用', clipboard_changed: '剪贴板已更改', window_changed: '聊天窗口已变化',
+    focus_changed: '焦点变化', paste_denied: '粘贴失败', enter_denied: '回车失败', idle_gate: '等待空闲',
+    voice_window_expiring: '语音发送时间不足', voice_cancel_unconfirmed: '语音取消结果待确认',
+    voice_capture_lost: '录音中断', voice_frame_unavailable: '录音画面不可用', voice_playback_failed: '语音播放失败',
     unknown: '等待门禁状态'
   };
   const reasonText = (reason) => (typeof reason === 'string' && reason.endsWith('_check_error'))
@@ -761,6 +765,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const pids = Array.isArray(st.account_pids) ? st.account_pids : null;
     out.weixin = reported(r.weixin) || norm(ck.weixin) || (pids ? (pids.length ? { state: 'ok', detail: '检测到 ' + pids.length + ' 个微信进程' } : { state: 'fail', detail: '未发现微信进程' }) : null);
     out.sqlite = reported(r.sqlite) || norm(ck.database) || (st.last_decrypt_at ? { state: t - st.last_decrypt_at < 600 ? 'ok' : 'warn', detail: '最近解密 ' + ago(st.last_decrypt_at) } : null);
+    if (st.receive_interrupted || st.missing_key_count) out.sqlite = { state: 'fail', detail: st.missing_key_count ? st.missing_key_count + ' 个分片缺密钥，部分收信中断' : '收信中断，请检查消息数据库' };
     out.ffmpeg = reported(r.ffmpeg) || norm(ck.ffmpeg);
     out.voice_key = reported(r.voice_key) || norm(ck.voice_key);
     out.virtual_mic = reported(r.virtual_mic) || norm(ck.virtual_mic);

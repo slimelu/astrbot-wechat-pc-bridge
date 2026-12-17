@@ -192,7 +192,7 @@ def test_manual_pause_preserves_text_and_never_materializes_image(monkeypatch, r
         image = {"type": "image", "data": {"file": "base64://AAAA", "dsh_requested_image": requested}}
         try:
             receipt = await bridge.send_action(send_request(bridge, GROUP, [text, image]))
-            assert receipt["retcode"] == 0
+            assert receipt["retcode"] == 0 and receipt["data"]["wx_partial_delivery"]
             assert receipt["data"].get("dsh_requested_image_deferred") == ("manual_pause" if requested else None)
             sent = [call.args[2] for call in bridge.sender.send.await_args_list]
             assert sent[0] == "synthetic message"

@@ -71,7 +71,7 @@ async def test_bridge_idle_gate_reports_requested_image_deferral(probes, monkeyp
                                         "dsh_requested_image_turn": "turn"}}
     request = send_request(bridge, GROUP, [text, image])
     receipt = await bridge.send_action(request)
-    assert receipt["retcode"] == 0
+    assert receipt["retcode"] == 0 and receipt["data"]["wx_partial_delivery"]
     assert receipt["data"].get("dsh_requested_image_deferred") == ("screen_locked" if requested else None)
     sent = [call.args[2] for call in bridge.sender.send.await_args_list]
     assert sent[0] == "hello"
@@ -143,6 +143,7 @@ async def test_bridge_preserves_full_voice_worker_budget(monkeypatch, remaining,
         media_idle_sec = 30
         last = {}
         pace = AsyncMock()
+        send_voice_with_recovery = Mock()
         run_worker = AsyncMock(return_value=True)
         record_send_result = Mock()
 
@@ -588,25 +589,17 @@ def test_winmm_removes_invalidated_output_handle(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["sent", "deferred", "unknown", "text_failed", "paired",
                                      "paired_unknown", "cancel_unconfirmed", "paired_cancel_unconfirmed"])
-async def test_stella_sidecar_falls_back_only_before_voice_send(tmp_path, monkeypatch, outcome):
+async def test_stella_wire_falls_back_only_before_voice_send(tmp_path, monkeypatch, outcome):
     import base64
-    import struct
     import wave
 
-    import bridge as bridge_module
     from wx_voice import VoiceGateDeferred
 
-    monkeypatch.setattr(bridge_module, "VOICE_TEMP", tmp_path)
-    wav_path = tmp_path / "deepseek-example1.wav"
+    wav_path = tmp_path / "fixture-example1.wav"
     with wave.open(str(wav_path), "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
         wav.writeframes(b"\x01\x00" * 24)
     raw = wav_path.read_bytes()
-    marker = b"WXFB" + struct.pack("<I", 8) + b"example1"
-    raw = raw[:4] + struct.pack("<I", len(raw) + len(marker) - 8) + raw[8:] + marker
-    wav_path.write_bytes(raw)
-    sidecar = wav_path.with_suffix(".wav.txt")
-    sidecar.write_text("fallback https://example.com/a?pass_ticket=fixture", encoding="utf-8")
 
     bridge = bridge_tests.DeliveryV11Tests().bridge_for()
     bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
@@ -621,7 +614,8 @@ async def test_stella_sidecar_falls_back_only_before_voice_send(tmp_path, monkey
     else:
         error = None
     monkeypatch.setattr(bridge, "deliver_voice", AsyncMock(side_effect=error))
-    voice = {"file": "base64://" + base64.b64encode(raw).decode()}
+    voice = {"file": "base64://" + base64.b64encode(raw).decode(),
+             "wx_fallback_text": "fallback https://example.com/a?pass_ticket=fixture"}
     if outcome.startswith("paired"):
         voice["wx_voice_fallback"] = False
     request = send_request(bridge, GROUP, [
@@ -638,7 +632,7 @@ async def test_stella_sidecar_falls_back_only_before_voice_send(tmp_path, monkey
         assert bridge.sender.send.await_args.args[2] == "＠Example fallback https://example.com/a"
     else:
         bridge.sender.send.assert_not_awaited()
-    assert not sidecar.exists()
+    assert list(tmp_path.iterdir()) == [wav_path]
 
 
 def test_voice_cancel_database_cannot_clear_unknown_sender_in_second_shard(monkeypatch, tmp_path):
@@ -687,48 +681,16 @@ def test_selfcheck_reuses_shard_results_and_refreshes_virtual_mic(monkeypatch):
     assert all(result[key] for key in ("database", "key", "weixin", "wxgf", "ffmpeg", "voice_key"))
     assert result["virtual_mic"]["ok"] is False
     assert "未绑定" in result["virtual_mic"]["detail"]
-    media.assert_called_once_with(bridge.reader.root, "fixture")
+    media.assert_called_once_with(bridge.reader, "fixture")
     microphone.assert_called_once_with({10, 11}, bridge.c, force_refresh=True)
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["oversized", "linked", "mismatched_audio"])
-def test_voice_input_ignores_untrusted_sidecars(tmp_path, monkeypatch, invalid):
-    import base64
-    import os
-    import struct
-    import wave
-
-    import bridge as bridge_module
-
-    monkeypatch.setattr(bridge_module, "VOICE_TEMP", tmp_path)
-    wav_path = tmp_path / "deepseek-example1.wav"
-    with wave.open(str(wav_path), "wb") as wav:
-        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
-        wav.writeframes(b"\x01\x00" * 24)
-    raw = wav_path.read_bytes()
-    marker = b"WXFB" + struct.pack("<I", 8) + b"example1"
-    raw = raw[:4] + struct.pack("<I", len(raw) + len(marker) - 8) + raw[8:] + marker
-    if invalid != "mismatched_audio":
-        wav_path.write_bytes(raw)
-    sidecar = wav_path.with_suffix(".wav.txt")
-    outside = tmp_path / "unrelated.txt"
-    outside.write_text("sensitive fixture", encoding="utf-8")
-    if invalid == "linked":
-        os.link(outside, sidecar)
-    else:
-        sidecar.write_bytes(b"x" * (65537 if invalid == "oversized" else 5))
-    source = "base64://" + base64.b64encode(raw).decode()
-    with bridge_module.voice_input(source) as (audio, text):
-        assert audio == raw
-        assert text == ""
-    assert outside.read_text(encoding="utf-8") == "sensitive fixture"
-    assert sidecar.exists()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat", [GROUP, OWNER])
-@pytest.mark.parametrize(("windows", "expected"), [([(7, True)], "idle"), ([(7, False)], "window_missing"),
+@pytest.mark.parametrize(("windows", "expected"), [([(7, True)], "idle"), ([(7, False)], "idle"),
                                                   ([(8, True)], "window_missing"),
                                                   ([(7, True), (7, True)], "window_missing"),
                                                   ([], "window_missing")])
@@ -746,7 +708,7 @@ async def test_voice_preflight_uses_native_window_probe(monkeypatch, tmp_path, c
     message_dir = tmp_path / "message"
     message_dir.mkdir()
     (message_dir / "message_0.db").touch()
-    bridge.sender = Mock(spec=Sender, pending=None, media_idle_sec=30, root=tmp_path)
+    bridge.sender = Mock(spec=Sender, pending=None, worker_busy=Mock(return_value=False), media_idle_sec=30, root=tmp_path)
     bridge.respond = AsyncMock()
     monkeypatch.setattr(bridge_module, "account_pids", lambda _: ({7}, {7, 8}))
     voice_gate = Mock(return_value=(True, "idle"))
@@ -934,21 +896,6 @@ async def test_slow_probe_cannot_pile_up_after_timeout(monkeypatch, tmp_path, op
         release.set()
         await asyncio.gather(*bridge._probes.values())
     assert not bridge._probes
-
-
-def test_replaced_sidecar_survives_long_voice_attempt(tmp_path, monkeypatch):
-    import bridge as mod
-    monkeypatch.setattr(mod, "VOICE_TEMP", tmp_path)
-    wav = tmp_path / "deepseek-example1.wav"
-    wav.write_bytes(b"RIFF" + bytes(4) + b"WAVE" + bytes(64))
-    sidecar = wav.with_suffix(".wav.txt")
-    sidecar.write_bytes(b"first")
-    with mod.voice_input(str(wav)) as (_, fallback):
-        assert fallback == "first"
-        fresh = tmp_path / "next"
-        fresh.write_bytes(b"second")
-        fresh.replace(sidecar)
-    assert sidecar.read_bytes() == b"second"
 
 
 @pytest.mark.asyncio

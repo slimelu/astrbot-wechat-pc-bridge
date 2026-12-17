@@ -4,7 +4,7 @@ import hashlib
 import re
 from pathlib import Path
 import runtime
-from wx_crypto.reader_snapshot import CONTACT, read_keys
+from wx_crypto.reader_snapshot import CONTACT
 from wx_crypto.sqlcipher_snapshot import PAGE_SIZE, decrypt_page
 
 SHARDS = ("message/message_0.db", CONTACT, "message/media_0.db")
@@ -24,10 +24,10 @@ def probe_shard(path, key):
     return {"readable": len(page) == PAGE_SIZE, "matched": matched}
 
 
-def accounts(config, *, for_binding=False):
+def accounts(config, reader=None, *, for_binding=False):
     from wx_sender import account_pids, _weixin_parents
     try:
-        keys = read_keys()
+        keys = reader.refresh_keys() if reader else {}
     except (ValueError, KeyError, OSError, RuntimeError):
         keys = {}
     rows = []
@@ -114,10 +114,11 @@ def logs(path, level):
     return rows[-100:]
 
 
-def media_health(root, executable):
+def media_health(reader, executable):
+    root = getattr(reader, "root", None)
     import subprocess
     try:
-        keys = read_keys()
+        keys = reader.refresh_keys() if reader else {}
     except (ValueError, KeyError, RuntimeError, OSError):
         keys = {}
     shards = {Path(name).name: probe_shard(root / name, keys.get(name)) for name in SHARDS} if root else {}

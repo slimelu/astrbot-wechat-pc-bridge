@@ -17,12 +17,13 @@ import re
 import shutil
 import sys
 import subprocess
+import tempfile
 from pathlib import Path
 import socket
 import struct
 import stat
 from threading import BoundedSemaphore, Lock
-from time import monotonic, time
+from time import monotonic, sleep, time
 from uuid import uuid4
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener, url2pathname
@@ -33,7 +34,7 @@ from aiohttp.resolver import ThreadedResolver
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from runtime import DATA, WindowsDPAPI
-from wx_document import MAX_IMAGE_BYTES, image_file_bytes, _same_path
+from wx_document import MAX_MP4_FILE_BYTES, MAX_MP4_BYTES, _verified_file, mp4_header, MAX_IMAGE_BYTES, image_file_bytes, _same_path
 from wx_files import atomic_write
 
 MAX_IMAGE = 15 * 1024 * 1024
@@ -168,6 +169,12 @@ def cleanup_media():
                     try:
                         if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
                             os.unlink(entry.path)
+                        elif (name == "outbound_media" and re.fullmatch("[0-9a-f]{32}", entry.name)
+                              and entry.is_dir(follow_symlinks=False) and entry.stat().st_mtime < cutoff):
+                            for child in Path(entry.path).iterdir():
+                                if child.is_file():
+                                    child.unlink()
+                            os.rmdir(entry.path)
                     except OSError:
                         continue
         except FileNotFoundError:
@@ -349,6 +356,202 @@ def cache_image(account, digest, hashes, created, keys, *, allow_thumb: bool = T
     return WXGF_UNAVAILABLE if wxgf_failed else None
 
 
+_mp4_lock = Lock()
+_mp4_cache = OrderedDict()
+
+
+def _run_video(args, *, timeout, stop, **kwargs):
+    if stop is None:
+        return subprocess.run(args, timeout=timeout, **kwargs)
+    end = monotonic() + timeout
+    if stop.is_set() or timeout <= 0:
+        raise subprocess.TimeoutExpired(args, timeout)
+    with subprocess.Popen(args, **kwargs) as proc:
+        try:
+            while not stop.is_set() and (remaining := end - monotonic()) > 0:
+                try:
+                    out, err = proc.communicate(timeout=min(0.5, remaining))
+                    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    continue
+            raise subprocess.TimeoutExpired(args, timeout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+
+def _compact_mp4(src, folder, deadline=float("inf"), stop=None):
+    """Decode the verified source read-only. Keep the original timeline and optional audio."""
+    exe = ffmpeg_executable()
+    if not exe or deadline - monotonic() < 135:
+        return None
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        dst = Path(work) / "out.mp4"
+        timeout = max(120, src.stat().st_size // (1024**2) * 3)
+        try:
+            # The bundled ffmpeg also reports duration when no ffprobe is installed.
+            probe = _run_video([str(exe), "-nostdin", "-hide_banner", "-protocol_whitelist", "file",
+                                    "-f", "mov", "-enable_drefs", "0", "-i", str(src)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   timeout=15, stop=stop, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            match = re.search(rb"Duration: (\d+):(\d+):([\d.]+)", probe.stderr)
+            if not match:
+                return None
+            hours, minutes, seconds = map(float, match.groups())
+            duration = hours * 3600 + minutes * 60 + seconds
+            if duration <= 0:
+                return None
+            bitrate = int(MAX_MP4_BYTES * 7.2 / duration / 1000) - 96
+            if bitrate <= 0:
+                return None
+            result = _run_video([
+                str(exe), "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+                "-xerror", "-f", "mov", "-enable_drefs", "0", "-max_pixels", "16777216", "-threads", "2",
+                "-i", str(src), "-map", "0:V:0", "-map", "0:a:0?", "-map_metadata", "-1",
+                "-map_chapters", "-1", "-filter_threads", "1", "-vf",
+                "fps=15,scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-threads", "2",
+                "-crf", "22", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate * 2}k",
+                "-c:a", "aac", "-ac", "2", "-b:a", "96k", str(dst)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=min(timeout, deadline - monotonic()), stop=stop, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode or not 16 <= dst.stat().st_size < MAX_MP4_BYTES:
+            return None
+        data = dst.read_bytes()
+        return data if mp4_header(data[:16], len(data)) else None
+
+
+def cache_pending_mp4(account, metadata, *, deadline=float("inf"), native_created=None, stop=None):
+    # A DB row often precedes the completed file by several seconds.
+    native = native_created is not None
+    created = native_created if native else metadata["created"]
+    waiting = min(deadline, monotonic() + min(12, max(0, created + 12 - time())))
+    while True:
+        if monotonic() >= deadline or stop is not None and stop.is_set():
+            return metadata if native else None
+        if not _mp4_lock.acquire(timeout=min(0.5, max(0, deadline - monotonic()))):
+            continue
+        try:
+            if native:
+                path = local_video(account, metadata, limit=MAX_MP4_FILE_BYTES)
+                if path:
+                    size = path.stat().st_size
+                    if size >= metadata.get("size", 0):
+                        if size <= MAX_MP4_BYTES:
+                            return metadata
+                        if size <= MAX_MP4_FILE_BYTES:
+                            clip = _store_mp4(path, size, deadline, stop=stop)
+                            if clip:
+                                return dict(metadata, paths=clip["paths"], size=clip["size"])
+                        return metadata
+            else:
+                match = _verified_file(account, metadata["title"], metadata["created"], metadata["size"],
+                                       metadata["md5"], video=True)
+                if match:
+                    return _store_mp4(match[0], metadata["size"], deadline, metadata["md5"], stop)
+        except (OSError, ValueError, RuntimeError):
+            logging.info("微信 MP4 校验或转码失败")
+            return metadata if native else None
+        finally:
+            _mp4_lock.release()
+        if monotonic() >= waiting:
+            return metadata if native else None
+        sleep(0.5)
+
+
+def _store_mp4(path, size, deadline, expected_md5=None, stop=None):
+    # Deny writes and replacement throughout validation and both ffmpeg opens.
+    import msvcrt
+    import win32file
+    try:
+        handle = win32file.CreateFile(str(path), win32file.GENERIC_READ, win32file.FILE_SHARE_READ,
+                                      None, win32file.OPEN_EXISTING, 0, None)
+    except win32file.error:
+        return None
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        handle.Close()
+        raise
+    handle.Detach()
+    try:
+        source = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with source as stream:
+        if (path.resolve(strict=True) != path or not _same_path(stream, path)
+                or path.stat().st_nlink != 1 or path.stat().st_size != size
+                or not mp4_header(stream.read(16), size)):
+            return None
+        stream.seek(0)
+        sha = hashlib.sha256()
+        md5 = hashlib.md5(usedforsecurity=False) if expected_md5 else None
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+            if md5:
+                md5.update(chunk)
+        if stream.tell() != size or md5 and md5.hexdigest() != expected_md5.lower():
+            return None
+        return _cache_verified_mp4(path, stream, size, sha.hexdigest(), deadline, stop)
+
+
+def _cache_verified_mp4(path, stream, size, digest, deadline, stop):
+    folder = _cache_dir("inbound_media")
+    key = folder, digest
+    cached = _mp4_cache.get(key)
+    if cached and _reuse_media(cached):
+        return dict(paths=[str(cached)], size=cached.stat().st_size, cover=None, duration=0)
+    if folder.resolve(strict=True) != folder:
+        return None
+    if size > MAX_MP4_BYTES:
+        if shutil.disk_usage(folder).free < MAX_MP4_BYTES + 256 * 1024**2:
+            return None
+        raw = _compact_mp4(path, folder, deadline, stop)
+        if not raw:
+            raise ValueError("MP4 compression failed")
+    else:
+        stream.seek(0)
+        raw = stream.read(size)
+    target = folder / (hashlib.sha256(raw).hexdigest() + ".mp4")
+    if target.is_symlink() or target.exists() and target.stat().st_nlink != 1:
+        return None
+    if not _reuse_media(target):
+        used = sum(p.stat().st_size for p in folder.glob("*.mp4") if not p.is_symlink())
+        if used + len(raw) > 512 * 1024**2 or shutil.disk_usage(folder).free < len(raw) + 256 * 1024**2:
+            return None
+        atomic_write(target, raw, content_addressed=True)
+    _mp4_cache[key] = target
+    if len(_mp4_cache) > 128:
+        _mp4_cache.popitem(last=False)
+    return dict(paths=[str(target)], size=len(raw), cover=None, duration=0)
+
+
+def local_video(account, info, *, limit=MAX_MP4_BYTES):
+    for value in info.get("paths", ())[:8]:
+        path = Path(value)
+        inbound = (path.parent == DATA / "tmp/inbound_media" and re.fullmatch(r"[0-9a-f]{64}\.mp4", path.name))
+        if not inbound and not (path.parent.parent == account / "msg/video"
+                                and re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", path.parent.name)
+                                and re.fullmatch(r"[0-9a-f]{32}(?:_raw)?\.mp4", path.name)):
+            continue
+        try:
+            if not path.is_file() or path.resolve(strict=True) != path:
+                continue
+            st = path.stat()
+            if st.st_nlink != 1 or not 16 <= st.st_size <= limit:
+                continue
+            with path.open("rb") as stream:
+                if _same_path(stream, path) and mp4_header(stream.read(16), st.st_size):
+                    return path
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return None
+
+
 def video_files(account, hashes, created, *, include_cover=True):
     """Locate the local cache by message month without opening the video."""
     try:
@@ -358,20 +561,29 @@ def video_files(account, hashes, created, *, include_cover=True):
     folder = account / "msg/video" / month
     paths, cover = [], None
     for digest in hashes:
+        if not re.fullmatch("[a-f0-9]{32}", digest):
+            continue
         paths.extend(str(folder / (digest + suffix)) for suffix in (".mp4", "_raw.mp4"))
         if not include_cover or cover is not None:
             continue
         source = folder / (digest + "_thumb.jpg")
         try:
+            if source.resolve(strict=True) != source or source.stat().st_nlink != 1:
+                continue
             with source.open("rb") as stream:
+                if not _same_path(stream, source):
+                    continue
                 raw = stream.read(MAX_VIDEO_COVER + 1)
             if len(raw) > MAX_VIDEO_COVER or image_ext(raw) != "jpg":
                 continue
             target = _cache_dir("inbound_media") / (hashlib.sha256(raw).hexdigest() + "_thumb.jpg")
+            if target.parent.resolve() != target.parent or target.is_symlink() or (
+                    target.exists() and target.stat().st_nlink != 1):
+                continue
             if not _reuse_media(target):
                 atomic_write(target, raw, content_addressed=True)
             cover = str(target)
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             continue
     return paths, cover
 
@@ -579,6 +791,37 @@ def _download(url):
                 break
             raw.extend(part)
     return bytes(raw)
+
+
+def materialize_attachment(path, kind, temp):
+    """Copy only a verified local file. Never hand an upstream path to the desktop."""
+    folder = DATA / "tmp/outbound_media"
+    if kind not in {"file", "video"} or path.parent not in (temp, folder) or path.is_reserved():
+        raise ValueError("untrusted file")
+    ext = path.suffix.lower()
+    video = kind == "video"
+    if ext not in ({".mp4"} if video else {".txt", ".md", ".csv", ".docx", ".pdf", ".xlsx", ".pptx"}):
+        raise ValueError("unsupported file type")
+    limit = MAX_MP4_BYTES if video else 20 * 1024**2
+    for parent in (path.parent, DATA, DATA / "tmp", folder):
+        if parent.resolve() != parent:
+            raise ValueError("redirected folder")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit
+            or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("invalid attachment")
+    with path.open("rb") as src:
+        if not _same_path(src, path) or not os.path.samestat(info, os.fstat(src.fileno())):
+            raise ValueError("file changed")
+        raw = src.read(limit + 1)
+    if len(raw) != info.st_size or video and not mp4_header(raw[:16], len(raw)):
+        raise ValueError("invalid attachment bytes")
+    directory = _cache_dir("outbound_media") / uuid4().hex
+    directory.mkdir()
+    dest = directory / re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", path.name)
+    with dest.open("xb") as out:
+        out.write(raw)
+    return [dest]
 
 
 def materialize_images(sources):

@@ -48,9 +48,9 @@ def configure(bot_wxid, owner_wxid=None, bot_self_id=1001, owner_id=1002, groups
                   allowed_groups=groups or [], ws_token=token)
     if STATE != ROOT / "data/state":
         config["state_dir"] = str(STATE)
-    with (ROOT / "config.json").open("x", encoding="utf-8") as file:
-        json.dump(config, file, ensure_ascii=False, indent=2)
-        file.write("\n")
+    from dashboard_auth import private_write
+    content = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    private_write(ROOT / "config.json", content.encode("utf-8"), create=True)
     print("本地配置已生成。Token 来源为" + source + "。")
 
 

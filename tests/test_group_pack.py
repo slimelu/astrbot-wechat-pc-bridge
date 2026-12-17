@@ -15,7 +15,7 @@ from .bridge_fixtures import peer_key, send_request
     ("Chromium internal source URL", b"source", [(13, b"original"), (0xC001, b"source")]),
     ("PNG", None, None),
     ("PNG", b"", None),
-    ("vscode-editor-data", b"", [(13, b"original")]),
+    ("vscode-editor-data", b"", None),
     ("HTML Format", None, None),
     ("Preferred DropEffect", b"\x02\0\0\0", None),
 ])
@@ -116,8 +116,8 @@ def test_text_before_skipped_meme_sends_once_and_counts_once(reason, monkeypatch
         until = time.monotonic() + 5
         reply, = await case.responses(bridge, [(1, GROUP, until, "",
             [("text", "正文"), ("images", ["base64://AAAA"])], time.monotonic(), 0)])
-        assert reply["status"] == "ok"
-        assert reply["retcode"] == 0
+        assert reply["retcode"] == 0 and reply["data"]["wx_partial_delivery"]
+        assert reply["data"]["wx_media_deferred"] == reason
         cached = bridge.cache[reply["data"]["message_id"]]
         assert cached["message"] == [{"type": "text", "data": {"text": "正文"}}]
         bridge.sender.send.assert_awaited_once()
@@ -139,7 +139,7 @@ async def test_requested_image_worker_rejection_reports_failed_notice(monkeypatc
     request = send_request(bridge, GROUP, chain)
     receipt = await bridge.send_action(request)
     assert receipt["retcode"] == 1500
-    assert receipt["data"] == {"dsh_requested_image_deferred": "clipboard_busy"}
+    assert receipt["data"]["dsh_requested_image_deferred"] == "clipboard_busy"
     repeated = await bridge.send_action(request)
     assert repeated["retcode"] == 1500
     bridge.sender.send.assert_awaited_once()
@@ -175,3 +175,20 @@ def test_round_is_charged_when_cancelled_after_first_confirmed_bubble():
         assert len(bridge.sends) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_confirmed_text_before_unknown_image_is_not_retried(monkeypatch):
+    from unittest.mock import AsyncMock
+    bridge = bridge_tests.DeliveryV11Tests().bridge_for(sent=True)
+    bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
+    monkeypatch.setattr(wx_desktop, "check_send_idle", Mock(return_value=(True, "idle")))
+    bridge.deliver_images = AsyncMock(side_effect=TimeoutError)
+    request = send_request(bridge, GROUP, [{"type": "text", "data": {"text": "body"}},
+                                           {"type": "image", "data": {"file": "base64://AAAA"}}])
+    receipt = await bridge.send_action(request)
+    assert receipt["retcode"] == 0 and receipt["data"]["wx_partial_delivery"]
+    assert receipt["data"]["wx_media_unconfirmed"]
+    assert "wx_media_deferred" not in receipt["data"]
+    bridge.sender.send.assert_awaited_once()
+    bridge.deliver_images.assert_awaited_once()

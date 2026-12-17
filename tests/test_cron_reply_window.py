@@ -145,21 +145,10 @@ async def test_cron_continuation_cannot_change_target_payload_policy_or_deadline
         SimpleNamespace(send_json=receipts.put), queue,
     ))
     try:
-        assert await receive(bridge, queue, pending, OWNER, [TEXT], part=[BATCH, 1, 3]) is None
-        assert (await asyncio.wait_for(receipts.get(), 1))["retcode"] == 0
-        await receive(bridge, queue, pending, GROUP, [TEXT], source=None, part=[BATCH, 2, 3])
-        assert (await asyncio.wait_for(receipts.get(), 1))["retcode"] == 1403
-        await receive(bridge, queue, pending, OWNER, [TEXT, AT], source=None, part=[BATCH, 2, 3])
-        assert (await asyncio.wait_for(receipts.get(), 1))["retcode"] == 1403
-        clock.now = 159.0
-        assert await receive(bridge, queue, pending, OWNER, [TEXT],
-                             source=None, part=[BATCH, 2, 3]) is None
-        assert (await asyncio.wait_for(receipts.get(), 1))["retcode"] == 0
-        assert bridge.sender.send.call_args.args[-1] == 160.0
-        clock.now = 160.0
-        await receive(bridge, queue, pending, OWNER, [TEXT], part=[BATCH, 3, 3])
-        assert (await asyncio.wait_for(receipts.get(), 1))["retcode"] == 1403
-        assert bridge.sender.send.await_count == 2
+        for index in (1, 2):
+            await receive(bridge, queue, pending, OWNER, [TEXT], part=[BATCH, index, 3])
+            assert (await asyncio.wait_for(receipts.get(), 1))["retcode"] == 1403
+        bridge.sender.send.assert_not_awaited()
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)

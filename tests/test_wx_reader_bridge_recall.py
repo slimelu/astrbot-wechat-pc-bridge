@@ -183,11 +183,11 @@ async def test_late_server_id_tracks_private_and_group_and_purges_aliases(instan
     await tick(instance, monkeypatch, [row])
     mid = next(iter(instance.cache))
     await tick(instance, monkeypatch, [row._replace(server_id=21)])
-    assert instance.server_ids[chat, "21"] == mid
+    assert instance._live_id(instance.recalls[chat, "21"]) == mid
     # The in-place recall can lack the server ID after the earlier late binding.
     await tick(instance, monkeypatch, [MessageRow(f"{chat}:one:1", chat, None, 2, RECALL)])
-    assert (chat, "21") in instance.recalled_servers
-    assert not instance.server_ids
+    assert instance.recalls[chat, "21"].recalled
+    assert not any(map(instance._live_id, instance.recalls.values()))
     assert mid not in instance.cache
 
 
@@ -213,7 +213,7 @@ def test_cache_evicts_inline_data_and_pending_mentions_without_stale_indices(ins
     instance.remember(instance.message(21, GROUP, OWNER, 1, "", image_parts=[image]), GROUP, 21)
     assert list(instance.cache) == [21]
     assert peer not in instance.pending_mentions
-    assert instance.server_ids == {(GROUP, "21"): 21}
+    assert list(instance.recalls) == [(GROUP, "21")]
     instance.purge_recall(21)
     assert not instance.cache
 
@@ -417,3 +417,60 @@ async def test_unchanged_sort_key_binds_real_sqlite_row_and_retries_recall(insta
         assert instance.has_seen(f"{OWNER}:19")
         assert reader.points[names[0], OWNER] == (2, 20)
         assert not reader.awaiting_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [OWNER, GROUP])
+@pytest.mark.parametrize("kind", ["text", "image", "video", "forward", "reply"])
+async def test_cross_shard_withdrawal_blocks_queries(instance, monkeypatch, chat, kind):
+    from wx_reader import MessageRow, RECALL
+
+    row = MessageRow(f"{chat}:a:4:1", chat, OWNER, 1, "withdrawn", server_id=42)
+    if kind == "image":
+        row = row._replace(image=instance.reader.root / "withdrawn.png")
+    elif kind == "video":
+        row = row._replace(video={"paths": [], "title": "withdrawn"})
+    elif kind == "forward":
+        row = row._replace(text="[合并转发：测试]\n甲：withdrawn", forward_details={0: ["withdrawn"]})
+    elif kind == "reply":
+        row = row._replace(reply_server_id="123")
+    await tick(instance, monkeypatch, [row])
+    mid, event = next(iter(instance.cache.items()))
+    assert "wx_video" in event if kind == "video" else any(part["type"] == kind for part in event["message"])
+    quote = instance.message(99, chat, OWNER, 2, "answer", reply_svrid="42")
+    instance.remember(quote, chat, 43)
+    await tick(instance, monkeypatch, [MessageRow(f"{chat}:b:7", chat, None, 3, RECALL, server_id=42)])
+    for action in ("get_msg", "get_forward_msg"):
+        with pytest.raises(PermissionError):
+            instance.query_events(action, {"message_id": mid})
+    group = chat == GROUP
+    history = instance.query_events("get_group_msg_history" if group else "get_friend_msg_history",
+                                    {"group_id": event.get("group_id"), "user_id": event["user_id"]})
+    assert "withdrawn" not in str(history)
+    assert "withdrawn" not in str(instance.query_events("get_msg", {"message_id": 99}))
+    instance.message(100, chat, OWNER, 4, "again", reply_svrid="42", quote_meta=(OWNER, 1, "withdrawn"))
+    assert "withdrawn" not in str(instance.cache)
+
+
+@pytest.mark.asyncio
+async def test_local_tombstone_survives_next_batch_and_late_binding(instance, monkeypatch):
+    from wx_reader import MessageRow, RECALL
+
+    row = MessageRow(f"{OWNER}:a:4:1", OWNER, OWNER, 1, "withdrawn")
+    await tick(instance, monkeypatch, [row._replace(key=f"{OWNER}:a:4", text=RECALL)])
+    await tick(instance, monkeypatch, [row])
+    await tick(instance, monkeypatch, [row._replace(server_id=15)])
+    instance.ws.send_json.assert_not_awaited()
+    assert instance.recalls[OWNER, "15"].recalled
+    assert not instance.cache
+
+
+def test_server_entries_are_bounded_and_cannot_resurrect(instance, monkeypatch):
+    import bridge
+
+    monkeypatch.setattr(bridge, "CACHE_LIMIT", 3)
+    for index in range(1, 20):
+        instance.purge_recall(index, (GROUP, str(index)))
+        assert len(instance.recalls) <= 6
+    instance.remember(instance.message(19, GROUP, OWNER, 1, "withdrawn"), GROUP, 19)
+    assert not instance.cache

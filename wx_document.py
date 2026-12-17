@@ -18,6 +18,8 @@ SUFFIXES = set(".txt .md .csv .tsv .json .yaml .yml .log .ini .py .js .ts .html 
 OWNER_DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".xlsx", ".xls", ".txt", ".md", ".csv", ".pptx"})
 SUFFIXES.update(OWNER_DOCUMENT_SUFFIXES)
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+MAX_MP4_BYTES = 48 * 1024**2
+MAX_MP4_FILE_BYTES = 200 * 1024**2
 MAX_IMAGE_BYTES = 25 * 1024**2
 MAX_BYTES = 20 * 1024**2
 MAX_CHARS = 10_000
@@ -28,7 +30,7 @@ def valid_title(title):
     return (isinstance(title, str) and 0 < len(title) <= 255
             and PureWindowsPath(title).name == title and not re.search(r'[:<>"|?*\x00-\x1f]', title)
             and not PureWindowsPath(title).is_reserved()
-            and (Path(title).suffix.lower() in SUFFIXES or title.lower().endswith(IMAGE_SUFFIXES)))
+            and (Path(title).suffix.lower() in SUFFIXES or title.lower().endswith(IMAGE_SUFFIXES + (".mp4",))))
 
 
 def is_supported_document(title, size, md5, *, image=False):
@@ -66,11 +68,18 @@ def _same_path(stream, candidate):
     return Path(path) == candidate
 
 
-def _verified_file(account, title, created, size, md5, *, image=False):
-    if not is_supported_document(title, size, md5, image=image):
+def _verified_file(account, title, created, size, md5, *, image=False, video=False):
+    if video:
+        if not (valid_title(title) and title.lower().endswith(".mp4")
+                and type(size) is int and 16 <= size <= MAX_MP4_FILE_BYTES
+                and isinstance(md5, str) and re.fullmatch("[0-9a-fA-F]{32}", md5)):
+            return None
+    elif not is_supported_document(title, size, md5, image=image):
         return None
     try:
         root = (account / "msg" / "file").resolve(strict=True)
+        if video and root != account / "msg/file":
+            return None
         instant = datetime.fromtimestamp(created)
     except (OSError, ValueError, TypeError, OverflowError):
         return None
@@ -86,8 +95,22 @@ def _verified_file(account, title, created, size, md5, *, image=False):
                 try:
                     if not path.is_file() or path.stat().st_size != size:
                         continue
+                    if video and (path.resolve(strict=True) != path or path.stat().st_nlink != 1):
+                        continue
                     with path.open("rb") as stream:
                         if not _same_path(stream, path):
+                            continue
+                        if video and not mp4_header(stream.read(16), size):
+                            continue
+                        stream.seek(0)
+                        if video:
+                            digest = hashlib.md5(usedforsecurity=False)
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                                if stream.tell() > size:
+                                    break
+                            if stream.tell() == size and digest.hexdigest() == md5.lower():
+                                return path, None
                             continue
                         data = stream.read(size + 1)
                     if len(data) == size and hashlib.md5(data, usedforsecurity=False).hexdigest() == md5.lower():
@@ -97,6 +120,12 @@ def _verified_file(account, title, created, size, md5, *, image=False):
         except OSError:
             continue
     return None
+
+
+def mp4_header(header, size):
+    return (len(header) == 16 and 16 <= int.from_bytes(header[:4], "big") <= size
+            and header[4:8] == b"ftyp" and header[8:12] in
+            (b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ", b"MSNV"))
 
 
 def image_file_bytes(account, metadata):

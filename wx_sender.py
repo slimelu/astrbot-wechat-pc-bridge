@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 import ctypes as c
 from ctypes import wintypes as w
 import logging
@@ -261,23 +262,35 @@ def _idle_for_post(hwnd):
     return not any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x01, 0x02, 0x10, 0x11, 0x12, 0x5B, 0x5C))
 
 
-_MESSAGE_FILE = re.compile(r"message_[0-9]+\.db(?:-wal)?")
+def worker_stopped(active):
+    return hasattr(active, "stopped") and active.stopped()
 
 
-def _db_stamp(root):
-    stamps = []
-    try:
-        with os.scandir(root / "message") as entries:
-            for entry in entries:
-                if _MESSAGE_FILE.fullmatch(entry.name):
-                    try:
-                        stat = entry.stat()
-                    except OSError:
-                        continue
-                    stamps.append((entry.name, stat.st_mtime_ns, stat.st_size))
-    except FileNotFoundError:
-        pass
-    return sorted(stamps)
+def send_anchor(active):
+    from wx_desktop import _sent_state
+    reader, chat = active.target
+    baseline = _sent_state(reader, chat, reader.config["bot_wxid"], kind="text")
+    if not baseline:
+        raise SendFailure("没有可用于确认发送结果的消息分片")
+    return active.target, baseline
+
+
+def confirm_sent(target, kind, since_ts):
+    """since_ts is the pre-submit per-shard watermark, including same-second rows."""
+    import sqlite3
+    from wx_desktop import _sent_state
+    reader, chat = target
+    deadline = time.monotonic() + (2.0 if kind == "text" else 5.0)
+    checked = {}
+    while time.monotonic() < deadline:
+        try:
+            if _sent_state(reader, chat, reader.config["bot_wxid"], since_ts, checked, kind=kind):
+                return True
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            pass
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    logging.warning("微信%s已提交，目标会话未确认落库，不重试", kind)
+    return False
 
 
 def _post_click(hwnd, x, y):
@@ -415,9 +428,6 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
         if not need_click or can_refocus() is not None:
             if not target_ready():
                 return False
-            before = _db_stamp(root)
-            if not active() or not target_valid():
-                return False
             if not need_click:
                 waited = wait_for_input(late=True)
                 if waited is None:
@@ -434,9 +444,16 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
         if remaining <= 0:
             defer_refocus("键鼠正在操作或窗口状态不允许后台输入框重聚")
         time.sleep(min(0.05, remaining))
-    if need_click:
-        if not active():
+    target, before = send_anchor(active)
+    if not active() or not target_valid():
+        return False
+    if not need_click:
+        waited = wait_for_input(late=True)
+        if waited is None or waited and not target_ready():
             return False
+    if need_click:
+        if can_refocus() != prev_fg:
+            defer_refocus("锚点读取期间前台或输入状态变化")
         with _focus_lock:
             click_stamp = wx_desktop.human_input_stamp()
             can_click = (_observe_foreground_locked() or 0) == prev_fg and not touched.is_set()
@@ -445,6 +462,8 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
                 _focus_attempts[hwnd][touched] = click_stamp, True
         if not can_click:
             defer_refocus("键鼠正忙或菜单打开，暂缓后台发送")
+        if worker_stopped(active):
+            return False
         _post_click(hwnd, x, y)
         settle_until = time.monotonic() + 0.12
         while True:
@@ -472,24 +491,17 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
             _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
     elif sink_after_return and observe_foreground() == fg and not touched.is_set():
         _sink_below_foreground(hwnd, fg)
-    for _ in range(8):
-        time.sleep(0.10)
-        try:
-            refreshed = _db_stamp(root) != before
-        except OSError:
-            break
-        if refreshed:
-            valid = target_valid()
-            with _focus_lock:
-                confirmed_fg = _observe_foreground_locked()
-                if valid and not touched.is_set():
-                    if len(_FOCUSED_HWNDS) >= 128:
-                        _FOCUSED_HWNDS.pop(next(iter(_FOCUSED_HWNDS)))
-                    _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched][0]
-            if need_click and valid and confirmed_fg == hwnd and prev_fg and prev_fg != hwnd and not touched.is_set():
-                _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
-            return True
-    logging.warning("已投递后台消息，0.8s 内未观测到本地消息库刷新")
+    if not confirm_sent(target, "text", before):
+        return False
+    valid = target_valid()
+    with _focus_lock:
+        confirmed_fg = _observe_foreground_locked()
+        if valid and not touched.is_set() and not worker_stopped(active):
+            if len(_FOCUSED_HWNDS) >= 128:
+                _FOCUSED_HWNDS.pop(next(iter(_FOCUSED_HWNDS)))
+            _FOCUSED_HWNDS[hwnd] = _focus_attempts[hwnd][touched][0]
+    if not worker_stopped(active) and need_click and valid and confirmed_fg == hwnd and prev_fg and prev_fg != hwnd and not touched.is_set():
+        _sink_below_foreground(hwnd, prev_fg, asynchronous=True)
     return True
 
 
@@ -505,7 +517,7 @@ def _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
 
     def rollback_typed():
         for _ in range(typed):
-            if not target_valid() or not input_still_safe():
+            if not target_valid() or not input_still_safe() or worker_stopped(active):
                 return
             user32.PostMessageW(hwnd, 0x0100, 0x08, 0x000E0001)
             user32.PostMessageW(hwnd, 0x0101, 0x08, c.c_int32(0xC00E0001).value)
@@ -519,6 +531,8 @@ def _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
         if not input_still_safe():
             raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed} "
                               f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
+        if worker_stopped(active):
+            return False
         if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
             rollback_typed()
             raise SendFailure("WM_CHAR 投递失败")
@@ -718,7 +732,7 @@ def reopen_chat(root, chat, title, min_idle_sec, active, *, idle_checked=False):
                 time.sleep(0.05)
         finally:
             try:
-                if original != hwnd and user32.GetForegroundWindow() == hwnd:
+                if not worker_stopped(active) and original != hwnd and user32.GetForegroundWindow() == hwnd:
                     if not wx_desktop._keyboard_idle(min_idle_sec):
                         user_took_over = True
                         succeeded = False
@@ -727,7 +741,7 @@ def reopen_chat(root, chat, title, min_idle_sec, active, *, idle_checked=False):
                           or user32.GetForegroundWindow() != original)):
                         logging.debug("微信窗口恢复后无法还原前台")
             finally:
-                if not succeeded and not user_took_over and window_matches(user32, hwnd, pid, title):
+                if not succeeded and not user_took_over and window_matches(user32, hwnd, pid, title) and not worker_stopped(active):
                     if hidden:
                         user32.ShowWindow(hwnd, 0)
                     elif iconic:
@@ -749,79 +763,39 @@ def send_uia(root, group, title, text, active, *, restored=None):
             _invalidate_account_pids(root)
             return False
         hwnd, window, exact = selected
-        edits, buttons = controls(window)
-        if not exact and not edits and not buttons:
-            pid = window.ProcessId
+        pid = window.ProcessId
 
-            def target_ready():
-                current = find_group_window(root, group, title)
-                if not current[2] and check_restored(current, (hwnd, pid), title):
-                    return not any(controls(current[1]))
-                _invalidate_account_pids(root)
-                return False
-
-            def target_valid():
-                if window_matches(user32, hwnd, pid, title):
-                    return True
-                _invalidate_account_pids(root)
-                return False
-
-            return send_postmessage(root, hwnd, text, active,
-                                    target_valid=target_valid, target_ready=target_ready)
-        if len(edits) != 1 or len(buttons) != 1 or not edits[0].IsEnabled or edits[0].IsOffscreen or buttons[0].IsOffscreen:
-            raise SendFailure("微信窗口未暴露唯一可用的输入框和发送按钮")
-        value, invoke = edits[0].GetValuePattern(), buttons[0].GetInvokePattern()
-        if value is None or value.IsReadOnly or invoke is None:
-            raise SendFailure("微信输入框或发送按钮不支持后台发送")
-        import wx_desktop
-
-        def input_stamp():
-            reading = wx_desktop.human_input_stamp(monitored=True)
-            if reading is not None:
-                # Background UIA does not use the mouse. A click or key still cancels.
-                if isinstance(reading, tuple) and user32.GetForegroundWindow() != hwnd:
-                    return reading[0], reading[-1]
-                return reading
-            if wx_desktop._desktop_locked(confirmed=True):
-                return wx_desktop._locked_idle_tick(3.0)
-            return None
-
-        stamp = input_stamp()
-
-        def untouched():
-            return stamp is not None and _idle_for_post(hwnd) and input_stamp() == stamp
-
-        if not active():
-            return False
-        if value.Value != "" or not untouched():
-            raise SendFailure("微信输入框已有草稿，已跳过")
-        if not active() or input_stamp() != stamp:
-            raise SendFailure("微信输入框内容变动或发送按钮不可用，已跳过")
-        expected = text.replace("\r\n", "\n")
-        invoked = False
-        try:
-            value.SetValue(text)
-            submit = getattr(active, "submitting", None)
-            # Never mark the irreversible step before a potentially blocking COM read.
-            if (buttons[0].IsEnabled and active() and value.Value.replace("\r\n", "\n") == expected
-                    and (submit(untouched) if submit else active() and untouched())):
-                invoked = True
-                invoke.Invoke()
+        def target_ready():
+            current = find_group_window(root, group, title)
+            if current[2] == exact and check_restored(current, (hwnd, pid), title):
                 return True
-            raise SendFailure("微信输入框内容变动或发送按钮不可用，已跳过")
-        finally:
-            if not invoked:
-                try:
-                    if value.Value.replace("\r\n", "\n") == expected and untouched():
-                        value.SetValue("")
-                except (COMError, OSError):
-                    logging.warning("微信草稿清理失败")
+            _invalidate_account_pids(root)
+            return False
+
+        def target_valid():
+            if window_matches(user32, hwnd, pid, title):
+                return True
+            _invalidate_account_pids(root)
+            return False
+
+        if "\n" in text:
+            import wx_desktop
+            try:
+                result = wx_desktop.try_multiline(hwnd, window, exact, text, active, target_valid)
+            except WindowMissing:
+                return False  # Never reopen and replay an interrupted paste.
+            if result is not None or active.submitted.is_set() or not active():
+                return bool(result)
+        return send_postmessage(root, hwnd, text, active,
+                                target_valid=target_valid, target_ready=target_ready)
 
 
 class Sender:
     def __init__(self, root, interval, worker=send_uia, *, media_idle_sec=120.0):
         self.root, self.interval, self.worker = root, interval, worker
         self.lock, self.last, self.pending = asyncio.Lock(), {}, None
+        self.reader = None
+        self.pending_until = 0
         self.timeout = 15.0
         self.media_idle_sec, self.reopen_after = media_idle_sec, {}
         self.last_error, self.consecutive_send_failures = "", 0
@@ -904,42 +878,68 @@ class Sender:
             logging.warning("微信独立窗恢复失败 (%s)", type(exc).__name__)
             if text_send:
                 raise SendFailure(f"微信独立窗恢复失败 ({type(exc).__name__})") from exc
-        self.reopen_after[chat] = time.monotonic() + 60
+        self.reopen_after[chat] = time.monotonic() + 10
         logging.warning("微信独立窗无法恢复，请手动打开目标会话")
         return False
 
-    def send_with_recovery(self, root, chat, title, text, active):
+    def with_target_window(self, chat, title, active, operation, *, text=False):
+        """Only a missing window before submission permits one restored lookup."""
+        import wx_desktop
+
+        active.media_idle_sec = self.media_idle_sec
+        active.target = self.reader, chat
         try:
-            return self.worker(root, chat, title, text, active)
+            return operation(active)
         except WindowMissing as exc:
-            if getattr(active, "submitted", None) and active.submitted.is_set():
+            if active.submitted.is_set():
                 raise
-            restored = self.ensure_window(root, chat, title, active, text_send=True)
-            if restored and active():
-                import wx_desktop
+            restored = self.ensure_window(self.root, chat, title, active, text_send=text)
+            if not restored or not active():
+                if text and exc.unavailable and active():
+                    raise SendDeferred(str(exc), "window_missing") from exc
+                raise
 
-                def restored_active():
-                    return active() and wx_desktop._keyboard_idle(_TEXT_REOPEN_IDLE)
+        def ready():
+            return active() and (not text or wx_desktop._keyboard_idle(_TEXT_REOPEN_IDLE))
 
-                restored_active.submitting = getattr(active, "submitting", None)
-                restored_active.submitted = getattr(active, "submitted", None)
-                return self.worker(root, chat, title, text, restored_active, restored=restored)
-            if exc.unavailable and active():
-                raise SendDeferred(str(exc), "window_missing") from exc
-            raise
+        ready.media_idle_sec = active.media_idle_sec
+        ready.target, ready.stopped = active.target, active.stopped
+        ready.submitting, ready.submitted = active.submitting, active.submitted
+        return operation(ready, restored=restored)
+
+    def send_with_recovery(self, root, chat, title, text, active):
+        return self.with_target_window(chat, title, active, partial(self.worker, root, chat, title, text), text=True)
 
     def send_images_with_recovery(self, root, chat, title, paths, min_idle_sec, active):
         import wx_desktop
+        try:
+            return self.with_target_window(chat, title, active,
+                partial(wx_desktop.send_images, root, chat, title, paths, min_idle_sec))
+        except WindowMissing:
+            return False, "window_missing"
 
-        sent, reason = wx_desktop.send_images(root, chat, title, paths, min_idle_sec, active)
-        if reason == "window_missing":
-            restored = self.ensure_window(root, chat, title, active)
-            if restored and active():
-                return wx_desktop.send_images(root, chat, title, paths, min_idle_sec, active, restored=restored)
-        return sent, reason
+    def media_ready(self, chat, title, active):
+        import wx_desktop
+        try:
+            return self.with_target_window(chat, title, active, partial(wx_desktop.media_ready, self.root, chat, title))
+        except WindowMissing:
+            return False
+
+    def send_voice_with_recovery(self, reader, chat, title, own, pcm, config, idle, latest, active):
+        import wx_desktop
+        try:
+            return self.with_target_window(chat, title, active,
+                partial(wx_desktop.send_voice, reader, chat, title, own, pcm, config, idle, latest))
+        except WindowMissing as exc:
+            raise wx_desktop.VoiceGateDeferred("window_missing") from exc
 
     def worker_busy(self):
-        if self.pending and not self.pending.done():
+        pending = self.pending
+        if pending and not pending.done():
+            if time.monotonic() >= self.pending_until:
+                logging.warning("微信工作线程超时后仍未返回，放弃旧任务，不重试")
+                self.pending = None
+                return False
             logging.warning("上次微信调用仍在返回，已跳过本次发送")
             return True
         return False
@@ -965,8 +965,10 @@ class Sender:
             if not task.cancelled():
                 task.exception()  # Also collect failures after a caller timeout.
 
+        active.stopped = stopped.is_set
         active.submitting = submitting
         active.submitted = submitted
+        self.pending_until = time.monotonic() + timeout + 5
         self.pending = asyncio.create_task(asyncio.to_thread(worker, *args, active))
         self.pending.add_done_callback(finished)
         try:
@@ -975,7 +977,6 @@ class Sender:
             stopped.set()
             if submitted.is_set():
                 logging.warning("后台消息提交后工作线程未及时返回，发送结果待确认")
-                return True
             raise
         finally:
             stopped.set()

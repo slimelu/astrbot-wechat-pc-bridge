@@ -98,9 +98,9 @@ def test_bridge_routes_pats_and_filters_private_and_group(tmp_path):
             with pytest.raises(asyncio.CancelledError):
                 await bridge.poll()
         sent = [call.args[0] for call in bridge.ws.send_json.await_args_list]
-        assert [event["sub_type"] for event in sent] == ["poke", "wx_pat_observation", "poke"]
-        assert sent[0]["target_id"] == sent[2]["target_id"] == CONFIG["bot_self_id"]
-        assert "group_id" not in sent[0] and "group_id" in sent[2]
+        assert [event["sub_type"] for event in sent] == ["poke", "poke"]
+        assert sent[0]["target_id"] == sent[1]["target_id"] == CONFIG["bot_self_id"]
+        assert "group_id" not in sent[0] and "group_id" in sent[1]
         assert sent[0]["sender_name"] == "朋友"
         assert list(bridge.inbound) == [("private", ids.to_num("user", FRIEND)), ("group", ids.to_num("group", GROUP))]
         assert bridge.system_queue.qsize() == 1

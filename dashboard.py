@@ -13,6 +13,7 @@ from aiohttp import web
 import runtime
 import dashboard_config as config_io
 import dashboard_data
+from wx_desktop import GATE_REASONS
 from dashboard_auth import Sessions, load_token
 
 
@@ -21,13 +22,7 @@ ACTION_HEADER = "X-WeChatBridge-Action"
 PAYLOAD = web.RequestKey("payload", dict) if hasattr(web, "RequestKey") else "payload"
 SNAPSHOT_TTL = 6
 KINDS = frozenset({"text", "image", "voice", "video", "file", "card", "pat", "recall", "message", "forward", "notice"})
-GATE_REASONS = frozenset({
-    "idle", "manual_pause", "screen_locked", "input_active", "sensor_unavailable", "display_required",
-    "gamepad_active", "audio_playing", "fullscreen_window", "fullscreen_d3d", "presentation_mode",
-    "notification_check_error", "input_check_error", "power_check_error", "gamepad_check_error",
-    "audio_check_error", "foreground_check_error", "unknown",
-})
-STATUS_FIELDS = ("updated_at", "ws_reconnects", "ws_attempts", "last_decrypt_at",
+STATUS_FIELDS = ("missing_key_count", "receive_interrupted", "updated_at", "ws_reconnects", "ws_attempts", "last_decrypt_at",
                  "account_pids", "idle_sec", "media_idle_sec")
 
 
@@ -71,14 +66,16 @@ class DashboardState:
         paused = self.pause_remaining()
         fresh = snapshot_at is not None and time.monotonic() - snapshot_at <= SNAPSHOT_TTL
         reason = snapshot.get("media_gate_reason", "unknown") if fresh else "unknown"
-        if reason not in GATE_REASONS:
+        if not isinstance(reason, str) or reason not in GATE_REASONS:
             reason = "gate_check_error" if isinstance(reason, str) and reason.endswith("_check_error") else "unknown"
+        voice = snapshot.get("wx_voice_gate_reason") if fresh else None
+        if not isinstance(voice, str) or voice not in GATE_REASONS:
+            voice = "unknown"
         return {**{key: snapshot.get(key) for key in STATUS_FIELDS},
                 "wechat_alive": snapshot.get("wechat_alive") if fresh else None,
                 "screen_locked": snapshot.get("screen_locked") if fresh else None,
                 "can_send_voice": fresh and not paused and snapshot.get("can_send_voice") is True,
-                "wx_voice_gate_reason": ("manual_pause" if paused else
-                                         snapshot.get("wx_voice_gate_reason", "unknown") if fresh else "unknown"),
+                "wx_voice_gate_reason": "manual_pause" if paused else voice,
                 "can_send_media": not paused and reason == "idle" and snapshot.get("can_send_media") is True,
                 "media_gate_reason": "manual_pause" if paused else reason,
                 "pause_remaining_sec": paused,
@@ -91,6 +88,11 @@ def dashboard_app(bridge, port):
     host = f"{HOST}:{port}"
     hosts = {host, f"localhost:{port}"}
     state = bridge.dashboard
+    key_reader = getattr(bridge, "reader", None)
+    if key_reader is None:
+        # Initial account binding has no active reader yet.
+        from wx_reader import Reader
+        key_reader = Reader(runtime.DATA, {})
     sessions = Sessions(load_token(runtime.DATA / "dashboard_token"))
     cookie = f"wechat_console_{port}"
     path = runtime.ROOT / "config.json"
@@ -136,7 +138,7 @@ def dashboard_app(bridge, port):
                     body = await request.json()
                 except (LookupError, ValueError):
                     raise web.HTTPBadRequest() from None
-                if not isinstance(body, dict) or (request.path not in ("/api/config", "/api/acl") and body.keys() - payload_keys.get(request.path, set())):
+                if not isinstance(body, dict) or body.keys() - payload_keys.get(request.path, set()):
                     raise web.HTTPBadRequest()
                 request[PAYLOAD] = body
             response = await handler(request)
@@ -176,51 +178,12 @@ def dashboard_app(bridge, port):
         return response
 
     async def configuration(request):
-        if request.method == "GET":
-            cfg, raw = config_io.load(path)
-            return web.json_response(config_io.public_config(cfg, raw, bridge))
-        body = request[PAYLOAD]
-        candidate = None
-        if body.get("action") == "bind":
-            cfg, _ = config_io.load(path)
-            discovered = await asyncio.to_thread(dashboard_data.accounts, cfg, for_binding=True)
-            matches = [row for row in discovered["items"] if row["selector"] == body.get("selector")]
-            if len(matches) != 1:
-                raise ValueError("请重新发现账号")
-            candidate = matches[0]
-        return web.json_response(config_io.save(bridge, path, body, candidate))
-
-    async def acl(request):
         cfg, raw = config_io.load(path)
-        body = request[PAYLOAD]
-        if body.get("revision") != config_io.revision(raw) or bridge.ids is None or cfg["bot_wxid"] != bridge.c["bot_wxid"]:
-            raise config_io.Conflict("请刷新或重启至目标账号")
-        status = body.get("status")
-        peer = config_io.peer_id(body.get("peer"), False)
-        if status not in ("approved", "ignored", "pending") or peer in bridge.c["owner_wxids"]:
-            raise ValueError("动态授权状态无效")
-        with bridge.ids.db:
-            changed = bridge.ids.db.execute("UPDATE private_acl SET status=?, notified_at=0, updated_at=? "
-                "WHERE wxid=? AND status=?", (status, int(time.time()), peer, body.get("before"))).rowcount
-            if not changed:
-                raise config_io.Conflict("授权记录已有变化，请刷新")
-        bridge.private_generation[peer] = bridge.private_generation.get(peer, 0) + 1
-        for window in tuple(bridge.inbound):
-            if window[0] == "private" and bridge.peer(*window) == peer:
-                bridge.inbound.pop(window, None)
-        bridge.health.changed.set()
-        return web.json_response(config_io.public_config(cfg, raw, bridge))
-
-    async def reload_config(request):
-        cfg, raw = config_io.load(path)
-        config_io.validate(cfg)
-        config_io.verify_ids(bridge, cfg)
-        config_io.apply_live(bridge, cfg)
         return web.json_response(config_io.public_config(cfg, raw, bridge))
 
     async def accounts(request):
         cfg, _ = config_io.load(path)
-        rows = await asyncio.to_thread(dashboard_data.accounts, cfg)
+        rows = await asyncio.to_thread(dashboard_data.accounts, cfg, key_reader)
         for row in rows["items"]:
             row["active"] = (bridge.reader is not None and row["account"] == bridge.c.get("bot_wxid")
                              and row["folder"] == (bridge.c.get("account_folder") or row["folder"]))
@@ -230,7 +193,7 @@ def dashboard_app(bridge, port):
 
     async def bind(request):
         cfg, raw = config_io.load(path)
-        rows = await asyncio.to_thread(dashboard_data.accounts, cfg, for_binding=True)
+        rows = await asyncio.to_thread(dashboard_data.accounts, cfg, key_reader, for_binding=True)
         row = next((r for r in rows["items"] if r["id"] == request[PAYLOAD].get("id")), None)
         if not row or not row["key_ok"]:
             raise config_io.Conflict("账号或密钥尚未就绪")
@@ -366,9 +329,8 @@ def dashboard_app(bridge, port):
                     web.get("/api/whitelist", whitelist), web.post("/api/whitelist/add", whitelist),
                     web.post("/api/whitelist/remove", whitelist), web.post("/api/whitelist/map", whitelist),
                     web.post("/api/windows/refresh", windows), web.get("/api/config", configuration),
-                    web.post("/api/config", configuration), web.post("/api/acl", acl),
-                    web.post("/api/reload", reload_config), web.get("/api/accounts", accounts),
-                    web.get("/api/contacts", contacts), web.get("/api/windows", windows), web.get("/api/logs", logs), web.get("/api/status", status, allow_head=False),
+                    web.get("/api/accounts", accounts),
+                    web.get("/api/contacts", contacts), web.get("/api/logs", logs), web.get("/api/status", status, allow_head=False),
                     web.post("/api/selfcheck", selfcheck), web.post("/api/pause", pause), web.post("/api/resume", resume)])
     return app
 

@@ -121,6 +121,10 @@ def _checksum(data, state, endian):
 
 
 def parse_wal(wal: bytes) -> WalScan:
+    return _scan_wal(wal, 0)
+
+
+def _scan_wal(wal, _verified):
     """Verify framing, header and cumulative checksums; no page decryption.
 
     The report's committed_frames is the last commit frame index, not a count
@@ -144,7 +148,13 @@ def parse_wal(wal: bytes) -> WalScan:
     total = (len(wal) - 32) // FRAME_SIZE
     frames = []
     last_commit = database_pages = 0
-    for index in range(total):
+    # Only resume at a byte-identical, previously verified commit boundary.
+    if _verified:
+        offset = 32 + (_verified - 1) * FRAME_SIZE
+        state = struct.unpack_from(">II", wal, offset + 16)
+        database_pages = struct.unpack_from(">I", wal, offset + 4)[0]
+        last_commit = _verified
+    for index in range(_verified, total):
         offset = 32 + index * FRAME_SIZE
         header = wal[offset:offset + 24]
         if header[8:16] != salt:
@@ -165,7 +175,7 @@ def parse_wal(wal: bytes) -> WalScan:
         if size:
             last_commit = index + 1
             database_pages = size
-    validated = len(frames)
+    validated = _verified + len(frames)
     return WalScan(WalReport(total, validated, last_commit, validated - last_commit,
                              total - validated, database_pages), tuple(frames))
 
@@ -194,26 +204,37 @@ def decrypt_snapshot(database: bytes, key: bytes, wal: bytes | None = None) -> S
                                                enc_key, salt, mac_key, number, explicit)
     if pages[1][16:18] != b"\x10\x00" or pages[1][20] != RESERVE_SIZE:
         raise SnapshotError("unsupported_sqlite_page_layout")
-    report = None
-    if wal is not None:
-        scan = parse_wal(wal)
-        report = scan.report
-        pending = {}
-        for frame in scan.frames[:report.committed_frames]:
-            pending[frame.page_number] = _decrypt_authenticated(
-                frame.data, enc_key, salt, mac_key, frame.page_number, explicit)
-            if frame.database_pages:
-                size = frame.database_pages
-                # A validated commit is dense. Touch only the truncated tail and dirty pages.
-                for number in range(size + 1, len(pages) + 1):
-                    del pages[number]
-                for number, page in pending.items():
-                    if number <= size:
-                        pages[number] = page
-                pending.clear()
-                # Positive unique keys, all <= size, so count==size proves no
-                # holes. Check before allocating any size-controlled buffer.
-                if len(pages) != size:
-                    raise SnapshotError("missing_committed_pages")
+    data = b"".join(pages.values())
+    if wal is None:
+        return Snapshot(data, main_pages, None)
+    return apply_wal(data, key, salt, wal, main_pages)
+
+
+def apply_wal(base, key, salt, wal, main_pages, verified=0):
+    enc_key, salt, mac_key = _key_material(key, salt)
+    explicit = len(key) == 48
+    scan = _scan_wal(wal, verified) if verified else parse_wal(wal)
+    report = scan.report
+    if report.committed_frames == verified:
+        return Snapshot(base, main_pages, report)
+    view = memoryview(base)
+    pages = {i // PAGE_SIZE + 1: view[i:i + PAGE_SIZE] for i in range(0, len(base), PAGE_SIZE)}
+    pending = {}
+    for frame in scan.frames[:report.committed_frames - verified]:
+        pending[frame.page_number] = _decrypt_authenticated(
+            frame.data, enc_key, salt, mac_key, frame.page_number, explicit)
+        if frame.database_pages:
+            size = frame.database_pages
+            # A validated commit is dense. Touch only the truncated tail and dirty pages.
+            for number in range(size + 1, len(pages) + 1):
+                del pages[number]
+            for number, page in pending.items():
+                if number <= size:
+                    pages[number] = page
+            pending.clear()
+            # Positive unique keys, all <= size, so count==size proves no
+            # holes. Check before allocating any size-controlled buffer.
+            if len(pages) != size:
+                raise SnapshotError("missing_committed_pages")
     data = b"".join(pages[number] for number in range(1, len(pages) + 1))
     return Snapshot(data, main_pages, report)

@@ -72,12 +72,11 @@ def test_private_stub_without_sender_belongs_to_peer(bridge):
 async def test_multiple_bubbles_and_missing_reply_share_one_quota(bridge):
     bridge.sender.send = AsyncMock(return_value=True)
     bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
-    batch = "a" * 32
     for i, body in enumerate(("甲" * 2800, "乙" * 2800), 1):
         message = segments(body)
         if i == 1:
             message = segments("[CQ:reply,id=23][CQ:unrecognized,empty,]") + message
-        receipt = await bridge.send_action(send_request(bridge, GROUP, message, wx_reply_part=[batch, i, 2]))
+        receipt = await bridge.send_action(send_request(bridge, GROUP, message))
         assert receipt["retcode"] == 0
     assert len(bridge.sends) == 2 and bridge.sender.send.await_count > 2
     assert "".join(c.args[2] for c in bridge.sender.send.await_args_list) == "甲" * 2800 + "乙" * 2800
@@ -85,7 +84,7 @@ async def test_multiple_bubbles_and_missing_reply_share_one_quota(bridge):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("uri", [True, False])
-async def test_approved_voice_remembers_sent_event_and_consumes_sidecar(bridge, tmp_path, uri):
+async def test_approved_voice_remembers_sent_event_and_ignores_sidecar(bridge, tmp_path, uri):
     bridge.c["allowed_private_wxids"] = []
     bridge.ids.db.execute("INSERT INTO private_acl(wxid,status,nickname,remark,updated_at) VALUES(?, 'approved','','',0)", (USER,))
     wav = tmp_path / "ordinary file.wav"
@@ -99,7 +98,7 @@ async def test_approved_voice_remembers_sent_event_and_consumes_sidecar(bridge, 
     request = send_request(bridge, USER, [{"type": "record", "data": {"file": wav.as_uri() if uri else str(wav)}}])
     result = await bridge.send_action(request)
     assert result["retcode"] == 0
-    assert not side.exists() and wav.exists() and key not in bridge.pending_mentions
+    assert side.exists() and wav.exists() and key not in bridge.pending_mentions
     sent = bridge.event(result["data"]["message_id"])
     assert sent["post_type"] == "message_sent" and bridge.event_peer(sent) == key
 
@@ -107,8 +106,7 @@ async def test_approved_voice_remembers_sent_event_and_consumes_sidecar(bridge, 
 @pytest.mark.parametrize("source", ["file://remote/example.wav", r"\\server\share\example.wav", "file:///D:/a.wav:bad.wav"])
 def test_voice_rejects_nonlocal_and_streams(source):
     with pytest.raises(core.VoiceGateDeferred):
-        with core.voice_input(source):
-            pytest.fail("unexpected voice")
+        core.voice_input(source)
 
 
 @pytest.mark.parametrize("url", ["https://example.org/中文", "https://example.org/路径?q=例子",
@@ -279,7 +277,7 @@ async def test_independent_probes_can_overlap(bridge):
         await task
 
 
-def test_history_retries_then_skips_unavailable_shard(bridge, monkeypatch):
+def test_history_retries_then_raises_on_unavailable_shard(bridge, monkeypatch):
     from wx_crypto import reader_snapshot
     from wx_history import group_table
     from contextlib import nullcontext
@@ -289,9 +287,10 @@ def test_history_retries_then_skips_unavailable_shard(bridge, monkeypatch):
         db.execute(f"CREATE TABLE {table}(create_time)")
         read = Mock(side_effect=[PermissionError(), nullcontext(db), sqlite3.OperationalError(), PermissionError()])
         monkeypatch.setattr(reader_snapshot, "snapshot", read)
-        for expected in (db, None):
-            with group_table(bridge.reader, GROUP, "shard", {}) as (actual, _):
-                assert actual is expected
+        with group_table(bridge.reader, GROUP, "shard", {}) as (actual, _):
+            assert actual is db
+        with pytest.raises(PermissionError), group_table(bridge.reader, GROUP, "shard", {}):
+            pass
         assert read.call_count == 4
 
 
@@ -331,7 +330,7 @@ async def test_read_worker_reports_unexpected_failure(bridge, monkeypatch):
     event = bridge.message(12, GROUP, USER, 1, "test")
     bridge.remember(event)
     monkeypatch.setattr(core, "group_history", Mock(side_effect=IndexError))
-    await bridge.start_read(bridge.ws, "echo", "wx_get_group_history", event, GROUP)
+    await bridge.start_read(bridge.ws, "echo", event, GROUP)
     await bridge.read_tasks["history"]
     assert bridge.ws.send_json.await_args.args[0]["retcode"] == 1500
     bridge.read_workers["history"].shutdown()

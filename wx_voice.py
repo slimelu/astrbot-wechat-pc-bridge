@@ -34,12 +34,12 @@ def voice_row(db, chat, server):
     return row[0] if row else None
 
 
-def find_voice(root, chat, server):
-    from wx_crypto.reader_snapshot import fingerprint, read_keys, snapshot
+def find_voice(reader, chat, server):
+    from wx_crypto.reader_snapshot import fingerprint, snapshot
 
     if type(server) is not int or server <= 0:
         return None
-    keys = read_keys()
+    root, keys = reader.root, reader.refresh_keys()
     for name in sorted(keys):
         if not re.fullmatch(r"message/media_[0-9]+\.db", name):
             continue
@@ -109,43 +109,22 @@ def voice_source(source):
 
 
 def load_voice_pcm(raw, config=None, *, rate=24000, channels=1):
-    """Read WAV directly, converting to signed 16-bit PCM for the output device."""
+    from wx_media import ffmpeg_executable
+
+    executable = ffmpeg_executable()
+    if not executable:
+        raise VoiceGateDeferred("voice_source_unavailable") from None
     try:
-        with wave.open(BytesIO(raw), "rb") as wav:
-            source_rate, source_channels, width = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
-            if wav.getnframes() > VOICE_MAX_SEC * source_rate:
-                raise VoiceGateDeferred("voice_too_long")
-            pcm = wav.readframes(wav.getnframes())
-        if (source_rate, source_channels, width) != (rate, channels, 2):
-            import audioop
-
-            if source_channels not in (1, 2):
-                raise ValueError("unsupported channel layout")
-            if width == 1:
-                pcm = audioop.bias(pcm, 1, -128)
-            pcm = audioop.lin2lin(pcm, width, 2)
-            if source_channels == 2:
-                pcm = audioop.tomono(pcm, 2, 0.5, 0.5)
-            pcm, _ = audioop.ratecv(pcm, 2, 1, source_rate, rate, None)
-            if channels == 2:
-                pcm = audioop.tostereo(pcm, 2, 1, 1)
-    except (wave.Error, EOFError, ValueError, ImportError):
-        from wx_media import ffmpeg_executable
-
-        executable = ffmpeg_executable()
-        if not executable:
-            raise VoiceGateDeferred("voice_source_unavailable") from None
-        try:
-            result = subprocess.run(
-                [executable, "-v", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
-                 "-vn", "-sn", "-dn", "-ac", str(channels), "-ar", str(rate),
-                 "-t", str(VOICE_MAX_SEC + 0.1), "-f", "s16le", "pipe:1"],
-                input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
-            )
-            pcm = result.stdout
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise VoiceGateDeferred("voice_source_unavailable") from exc
+        result = subprocess.run(
+            [executable, "-v", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
+             "-vn", "-sn", "-dn", "-ac", str(channels), "-ar", str(rate),
+             "-t", str(VOICE_MAX_SEC + 0.1), "-f", "s16le", "pipe:1"],
+            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+        )
+        pcm = result.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VoiceGateDeferred("voice_source_unavailable") from exc
     if not pcm:
         raise VoiceGateDeferred("voice_source_unavailable")
     bytes_per_second = rate * channels * 2
