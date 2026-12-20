@@ -1,5 +1,10 @@
 """Console configuration edits. Calls run serially on the bridge event loop."""
+from contextlib import contextmanager
+import win32con
+import win32file
 import hashlib
+import ipaddress
+from yarl import URL
 import json
 import math
 import re
@@ -16,6 +21,10 @@ HOT = ("allowed_private_wxids", "allowed_groups", "min_send_interval_sec", "medi
 COLD = ("bot_wxid", "account_folder", "bot_self_id", "owner_wxids", "group_ids", "private_ids", "ws_url", "ws_token",
         "xwechat_files_dir", "dependency_dirs", "state_dir", "media_python", "dashboard")
 COOKIE_MASK = "••••••••"
+
+
+class InvalidEndpoint(ValueError):
+    pass
 
 
 class Conflict(ValueError):
@@ -75,20 +84,50 @@ def validate(cfg):
             if peer_id(peer, group) == cfg["bot_wxid"] or number(n) in nums or type(n) is not int:
                 raise ValueError("主人或群映射冲突")
             nums.add(n)
+    validate_settings(cfg, {*HOT, "ws_url"})
+
+
+def validate_settings(cfg, changed):
     for key in ("min_send_interval_sec", "media_idle_sec"):
+        if key not in changed:
+            continue
         val = cfg.get(key, DEFAULTS[key])
         if type(val) not in (int, float) or not math.isfinite(val) or not 0 <= val <= 86400:
             raise ValueError("时间须为 0 至 86400 秒之间的数值")
     for key in ("quiet_text_input", "quiet_text_fullscreen", "pause_on_lock"):
-        if type(cfg.get(key, False)) is not bool:
+        if key in changed and type(cfg.get(key, False)) is not bool:
             raise ValueError("防打扰开关格式有误")
+    if "ws_url" not in changed:
+        return
     url = cfg.get("ws_url")
-    if not isinstance(url, str) or any(c.isspace() or ord(c) < 32 for c in url):
-        raise ValueError("WebSocket 地址无效")
-    parts = urlsplit(url)
-    if (parts.scheme not in ("ws", "wss") or not parts.hostname or parts.username is not None
-            or parts.fragment or parts.port == 0):
-        raise ValueError("请填写有效的 ws 或 wss 地址")
+    error = "请填写有效的 ws 或 wss 地址，检查主机名和端口，不能包含反斜杠。"
+    if not isinstance(url, str) or re.search(r"[\s\\\x00-\x1f\x7f]", url):
+        raise InvalidEndpoint(error)
+    try:
+        parts = URL(url)
+        host = parts.raw_host or ""
+        if (parts.scheme not in ("ws", "wss") or parts.user is not None or parts.fragment
+                or not host or parts.port == 0):
+            raise ValueError
+        if ":" in host or re.fullmatch(r"[\d.]+", host):
+            ipaddress.ip_address(host)
+        elif len(host.rstrip(".")) > 253 or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.removesuffix(".").split(".")):
+            raise ValueError
+    except ValueError as exc:
+        raise InvalidEndpoint(error) from exc
+
+
+def authorization(cfg, dynamic, peer):
+    if peer in cfg["owner_wxids"]:
+        return dict(source="owner", status="approved")
+    static = peer in cfg["allowed_groups"] or peer in cfg.get("allowed_private_wxids", ())
+    acl = dynamic.get(peer)
+    source = ("both" if static and acl in ("approved", "ignored") else "static" if static
+              else "dynamic" if acl else "none")
+    status = "ignored" if acl == "ignored" else "approved" if static or acl == "approved" else "pending"
+    return dict(source=source, status=status)
 
 
 def approved_contacts(cfg, bridge):
@@ -100,6 +139,11 @@ def approved_contacts(cfg, bridge):
             elif status == "ignored":
                 peers.pop(peer, None)
     return [peer for peer in peers if peer not in cfg["owner_wxids"]]
+
+
+def pending_restart(cfg, bridge):
+    return bool((bridge.ids is None and cfg["bot_wxid"]) or any(
+        cfg.get(k, DEFAULTS.get(k)) != bridge.c.get(k, DEFAULTS.get(k)) for k in COLD))
 
 
 def public_config(cfg, raw, bridge):
@@ -122,8 +166,7 @@ def public_config(cfg, raw, bridge):
                   if peer in cfg.get("allowed_groups", [])}
         dynamic = dict(bridge.ids.db.execute("SELECT wxid,status FROM private_acl"))
     view.update(revision=revision(raw), bot_self_id=str(cfg["bot_self_id"]), has_token=bool(cfg.get("ws_token")),
-                restart_required=(bridge.ids is None and bool(cfg["bot_wxid"]) or any(
-                    cfg.get(k, DEFAULTS.get(k)) != bridge.c.get(k, DEFAULTS.get(k)) for k in COLD)),
+                restart_required=pending_restart(cfg, bridge),
                 active_account=bridge.c.get("bot_wxid", ""), mapped=mapped, dynamic=dynamic)
     return view
 
@@ -164,10 +207,38 @@ def apply_live(bridge, cfg):
     bridge.health.changed.set()
 
 
+@contextmanager
+def config_lock(path):
+    # Keep a stable lock name across ReplaceFile, including first-time creation.
+    # Deny in-place writers while allowing the atomic replacement itself.
+    handles = []
+    try:
+        try:
+            handles.append(win32file.CreateFile(str(path) + ".lock", win32con.GENERIC_WRITE, 0, None,
+                           win32con.OPEN_ALWAYS, win32con.FILE_FLAG_DELETE_ON_CLOSE, None))
+            if path.exists():
+                handles.append(win32file.CreateFile(str(path), win32con.GENERIC_READ,
+                               win32con.FILE_SHARE_READ | win32con.FILE_SHARE_DELETE, None,
+                               win32con.OPEN_EXISTING, 0, None))
+            yield
+        except (win32file.error, OSError) as exc:
+            if getattr(exc, "winerror", None) in (5, 32, 33, 1175, 1176):
+                raise Conflict("配置文件正被占用，请稍后重试。") from exc
+            raise
+    finally:
+        for handle in reversed(handles):
+            handle.Close()
+
+
 def save(bridge, path, body, candidate=None):
+    with config_lock(path):
+        return _save_locked(bridge, path, body, candidate)
+
+
+def _save_locked(bridge, path, body, candidate):
     cfg, raw = load(path)
     if body.get("revision") != revision(raw):
-        raise Conflict("配置已有更新，请刷新后再保存")
+        raise Conflict("配置已有更新，请重新读取后再保存。")
     action = body.get("action")
     if action == "bind" and candidate:
         if candidate["account"] != cfg.get("bot_wxid"):
@@ -185,7 +256,7 @@ def save(bridge, path, body, candidate=None):
                 "ws_url", "ws_token", "bot_self_id", *HOT[2:]}:
             raise ValueError("设置字段无效")
         fields = dict(fields)
-        if fields.get("ws_url") == "":
+        if fields.get("ws_url") == "" and public_config(cfg, raw, bridge)["private_url"]:
             fields.pop("ws_url")
         if fields.get("ws_token") in (None, "", COOKIE_MASK):
             fields.pop("ws_token", None)
@@ -203,7 +274,15 @@ def save(bridge, path, body, candidate=None):
         items = cfg.setdefault("allowed_groups" if group else "allowed_private_wxids", [])
         mapping = cfg.setdefault("group_ids" if group else "private_ids", {})
         names = cfg.setdefault("console_names", {})
+        dynamic = {}
+        if not group and bridge.ids is not None and cfg["bot_wxid"] == bridge.c["bot_wxid"]:
+            dynamic = dict(bridge.ids.db.execute("SELECT wxid,status FROM private_acl WHERE wxid=?", (peer,)))
+        acl = dynamic.get(peer)
         if action == "whitelist/add":
+            if acl == "ignored":
+                raise Conflict("动态名单已忽略此人，请主人先在微信解除忽略。")
+            if acl == "approved":
+                raise Conflict("此人已由动态名单放行，请刷新会话。")
             if peer in owners or peer in items:
                 raise Conflict("会话已授权")
             if body.get("type") != ("group" if group else "private"):
@@ -213,7 +292,10 @@ def save(bridge, path, body, candidate=None):
                 raise ValueError("名称无效")
             names[peer] = name
             items.append(peer)
-        elif peer not in owners and peer not in items:
+        elif action == "whitelist/remove" and acl == "approved":
+            raise Conflict("动态授权仍有效，请主人先在微信将此人设为忽略，再移出静态名单。"
+                           if peer in items else "动态授权请由主人通过微信名单移除。")
+        elif peer not in owners and peer not in items and acl != "approved":
             raise Conflict("会话不存在")
         if action == "whitelist/remove":
             if peer in owners:
@@ -255,15 +337,28 @@ def save(bridge, path, body, candidate=None):
                 cfg.setdefault("group_ids", {})[peer] = number(body["number"])
     else:
         raise ValueError("不支持此操作")
-    validate(cfg)
-    verify_ids(bridge, cfg)
+    if action == "settings":
+        # Do not reject unrelated hot edits because a hidden legacy field is invalid.
+        validate_settings(cfg, fields)
+        if "bot_self_id" in fields:
+            if any(cfg["bot_self_id"] in cfg.get(key, {}).values() for key in ("owner_wxids", "private_ids", "group_ids")):
+                raise ValueError("编号冲突")
+            verify_ids(bridge, cfg)
+    else:
+        validate(cfg)
+        verify_ids(bridge, cfg)
     if not raw or cfg != json.loads(raw):
         if raw:
             private_write(path.with_suffix(".json.bak"), raw)
-        if _read(path) != raw:
-            raise Conflict("配置已被其他程序更改")
         updated = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode()
-        private_write(path, updated, create=not raw)
+
+        def recheck():
+            if revision(_read(path)) != body["revision"]:
+                raise Conflict("配置已被其他程序更改")
+        try:
+            private_write(path, updated, create=not raw, before_replace=recheck)
+        except FileExistsError as exc:
+            raise Conflict("配置已被其他程序更改") from exc
         raw = updated
     apply_live(bridge, cfg)
     return public_config(cfg, raw, bridge)

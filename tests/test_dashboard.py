@@ -132,7 +132,7 @@ def test_pause_and_restore_preserve_base_gate_and_sanitize_status():
             assert state.watching() and len(probes) == 2
             assert data["media_gate_reason"] == "manual_pause" and not data["can_send_media"]
             assert len(data["events"]) == 20 and "wxid_example_14" not in str(data)
-            assert data["windows"] == [{"state": "open"}]
+            assert data["windows"] == [{"id": 1, "state": "open"}]
             response = await client.post("/api/resume", headers=headers, json={})
             assert (await response.json())["pause_remaining_sec"] == 0
             response = await client.get("/api/status", headers=headers)

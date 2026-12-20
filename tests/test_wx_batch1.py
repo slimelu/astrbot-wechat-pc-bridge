@@ -24,7 +24,7 @@ from .test_wechat_bridge import CONFIG, GROUP, OWNER
 
 @pytest.mark.parametrize("kind,code", [("image", 3 | (4 << 32)), ("text", 1), ("video", 43), ("gif", 47), ("video", 49), ("video", (6 << 32) | 49),
                                        ("file", 49 | (6 << 32))])
-def test_confirmation_requires_new_own_row_in_right_chat(tmp_path, monkeypatch, kind, code):
+def test_confirmation_requires_new_own_row_in_right_chat(tmp_path, monkeypatch, kind, code, caplog):
     shard = "message/message_0.db"
     reader = SimpleNamespace(root=tmp_path, keys={shard: ""}, shards=lambda: [shard, "message/message_1.db"], config=CONFIG)
     chat = desktop.message_table(GROUP)
@@ -50,9 +50,27 @@ def test_confirmation_requires_new_own_row_in_right_chat(tmp_path, monkeypatch, 
             db.execute(f"INSERT INTO {chat} VALUES(4,49,1,?,NULL)",
                        ("<appmsg><type>6</type><title>unrelated.pdf</title></appmsg>",))
             assert not sender.confirm_sent(target, kind, before)
-        db.execute(f"INSERT INTO {chat} VALUES(5,?,1,?,NULL)",
-                   (code, "<appmsg><type>6</type><title>clip.mp4</title></appmsg>"))
-        assert sender.confirm_sent(target, kind, before)
+        body = "<appmsg><type>6</type><title>clip.mp4</title></appmsg>"
+        digest = "a" * 32
+        if kind in ("image", "gif"):
+            tag = "img" if kind == "image" else "emoji"
+            body = f'<msg><{tag} md5="{digest}"/></msg>'
+            db.execute(f"INSERT INTO {chat} VALUES(4,?,1,?,NULL)", (code, body.replace(digest, "b"*32)))
+            # A large image may be recompressed as JPEG, or have no digest yet.
+            assert sender.confirm_sent(target, kind, before, expected_md5=digest)
+            assert "md5_mismatch" in caplog.text
+            db.execute(f"UPDATE {chat} SET message_content=NULL WHERE local_id=4")
+            caplog.clear()
+            assert sender.confirm_sent(target, kind, before, expected_md5=digest)
+            assert "md5_mismatch" in caplog.text
+            db.execute(f"DELETE FROM {chat} WHERE local_id=4")
+        db.execute(f"INSERT INTO {chat} VALUES(5,?,1,?,NULL)", (code, body))
+        assert sender.confirm_sent(target, kind, before, expected_md5=digest)
+        if kind in ("image", "gif"):
+            reader.shards = lambda: [shard, "message/message_1.db", "message/message_2.db"]
+            report = {}
+            assert not sender.confirm_sent(target, kind, before, expected_md5=digest, report=report)
+            assert report["last_error"] == "shards_changed"
 
 
 @pytest.mark.asyncio

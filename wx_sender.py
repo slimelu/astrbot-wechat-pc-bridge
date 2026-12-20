@@ -270,26 +270,42 @@ def send_anchor(active):
     from wx_desktop import _sent_state
     reader, chat = active.target
     baseline = _sent_state(reader, chat, reader.config["bot_wxid"], kind="text")
-    if not baseline:
+    if not any(baseline.values()):
         raise SendFailure("没有可用于确认发送结果的消息分片")
     return active.target, baseline
 
 
-def confirm_sent(target, kind, since_ts):
+class MediaUnconfirmed(SendFailure):
+    def __init__(self, elapsed_ms=0, last_error=None):
+        super().__init__("wx_media_unconfirmed")
+        self.elapsed_ms = elapsed_ms
+        self.last_error = last_error
+
+
+def confirm_sent(target, kind, since_ts, *, report=None, expected_md5=None):
     """since_ts is the pre-submit per-shard watermark, including same-second rows."""
     import sqlite3
     from wx_desktop import _sent_state
     reader, chat = target
-    deadline = time.monotonic() + (2.0 if kind == "text" else 5.0)
+    started = time.monotonic()
+    last_error = None
+    deadline = started + (2.0 if kind == "text" else 5.0)
     checked = {}
     while time.monotonic() < deadline:
         try:
-            if _sent_state(reader, chat, reader.config["bot_wxid"], since_ts, checked, kind=kind):
+            if _sent_state(reader, chat, reader.config["bot_wxid"], since_ts, checked, kind=kind,
+                           expected_md5=expected_md5):
                 return True
-        except (OSError, ValueError, KeyError, sqlite3.Error):
-            pass
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            if isinstance(exc, ValueError) and str(exc) in ("message database shards changed", "message database shard replaced"):
+                last_error = "shards_changed"
+                break
+            last_error = type(exc).__name__
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-    logging.warning("微信%s已提交，目标会话未确认落库，不重试", kind)
+    elapsed = round((time.monotonic() - started) * 1000)
+    if report is not None:
+        report.update(elapsed_ms=elapsed, last_error=last_error)
+    logging.warning("微信%s已提交，目标会话未确认落库，不重试 elapsed_ms=%d last_error=%s", kind, elapsed, last_error)
     return False
 
 
@@ -949,13 +965,16 @@ class Sender:
         timeout = self.timeout if timeout is None else timeout
         stopped, deadline = threading.Event(), min(until, time.monotonic() + timeout)
         submitted = threading.Event()
+        submitted_at = None
 
         def active():
             return not stopped.is_set() and time.monotonic() < deadline and (guard is None or guard())
 
         def submitting(ready=None):
+            nonlocal submitted_at
             if not active() or ready is not None and not ready() or stopped.is_set() or time.monotonic() >= deadline:
                 return False
+            submitted_at = time.monotonic()
             submitted.set()
             return not stopped.is_set()
 
@@ -972,11 +991,19 @@ class Sender:
         self.pending = asyncio.create_task(asyncio.to_thread(worker, *args, active))
         self.pending.add_done_callback(finished)
         try:
-            return await asyncio.wait_for(asyncio.shield(self.pending), timeout)
-        except TimeoutError:
+            result = await asyncio.wait_for(asyncio.shield(self.pending), timeout)
+            if worker == self.send_images_with_recovery and submitted.is_set() and not result[0]:
+                raise MediaUnconfirmed(round((time.monotonic() - submitted_at) * 1000))
+            return result
+        except MediaUnconfirmed:
+            raise
+        except Exception as exc:
             stopped.set()
             if submitted.is_set():
-                logging.warning("后台消息提交后工作线程未及时返回，发送结果待确认")
+                logging.warning("后台消息提交后工作线程异常，发送结果待确认")
+                if worker == self.send_images_with_recovery:
+                    raise MediaUnconfirmed(round((time.monotonic() - submitted_at) * 1000),
+                                           type(exc).__name__) from exc
             raise
         finally:
             stopped.set()

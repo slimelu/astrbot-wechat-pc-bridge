@@ -663,29 +663,38 @@ def test_voice_cancel_database_cannot_clear_unknown_sender_in_second_shard(monke
         assert wx_desktop._voice_db_state(reader, GROUP, "fixture-self", baseline, checked, 4240) is True
 
 
-def test_selfcheck_reuses_shard_results_and_refreshes_virtual_mic(monkeypatch):
-    import bridge as bridge_module
+@pytest.mark.asyncio
+async def test_selfcheck_reuses_shard_results_and_refreshes_virtual_mic(monkeypatch, tmp_path):
     import dashboard_data
+    import wx_sender
+    import wx_voice
 
     bridge = bridge_tests.DeliveryV11Tests().bridge_for()
-    media = Mock(return_value={"shards": {"message_0.db": {"readable": True, "matched": True}},
-                               "voice": True, "wxgf": True})
+    bridge.reader.root = tmp_path
+    (tmp_path / "message").mkdir()
+    (tmp_path / "message/message_2.db").touch()
+    bridge.reader.names = {OWNER: "Owner", GROUP: "Room"}
+    keys = {name: "key" for name in dashboard_data.SHARDS}
+    bridge.reader.refresh_keys = Mock(return_value=keys)
+    probe = Mock(side_effect=lambda path, key: {"readable": True, "matched": bool(key)})
     microphone = Mock(return_value=(False, "virtual_mic_unbound"))
-    monkeypatch.setattr(dashboard_data, "media_health", media)
-    monkeypatch.setattr(bridge_module, "account_pids", lambda root: ({10}, {10, 11}))
-    monkeypatch.setattr(bridge_module, "virtual_mic_status", microphone)
-    monkeypatch.setattr(bridge_module.wx_media, "ffmpeg_executable", lambda: "fixture")
-    run = Mock(side_effect=AssertionError("unnecessary version check"))
-    monkeypatch.setattr(bridge_module.subprocess, "run", run)
-    result = bridge.dashboard_selfcheck()
-    assert all(result[key] for key in ("database", "key", "weixin", "wxgf", "ffmpeg", "voice_key"))
-    assert result["virtual_mic"]["ok"] is False
-    assert "未绑定" in result["virtual_mic"]["detail"]
-    media.assert_called_once_with(bridge.reader, "fixture")
+    monkeypatch.setattr(dashboard_data, "probe_shard", probe)
+    monkeypatch.setattr(dashboard_data, "codec_ready", lambda: True)
+    monkeypatch.setattr(wx_sender, "account_pids", lambda root: ({10}, {10, 11}))
+    monkeypatch.setattr(wx_sender, "status_windows", lambda *a, **kw: (True, {"Owner": [True]}))
+    monkeypatch.setattr(wx_voice, "virtual_mic_status", microphone)
+    result = await bridge.dashboard_selfcheck()
+    assert result["database"]["state"] == "error" and result["window"]["state"] == "error"
+    assert result["shards"]["message_2.db"]["code"] == "key_missing"
+    assert {w["code"] for w in result["windows"]} == {"window_open", "window_missing"}
+    assert result["virtual_mic"]["state"] == "warn" and "未绑定" in result["virtual_mic"]["advice"]
+    assert result["ws"]["state"] == "error" and result["ffmpeg"]["state"] == "ok"
+    assert all({"state", "code", "advice", "checked_at"} <= item.keys() for item in
+               [*result["windows"], *result["shards"].values(), result["weixin"], result["ws"]])
+    bridge.reader.refresh_keys.assert_called_once()
+    assert probe.call_count == 4
     microphone.assert_called_once_with({10, 11}, bridge.c, force_refresh=True)
-    run.assert_not_called()
-
-
+    bridge.sender.send.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -728,7 +737,8 @@ async def test_voice_preflight_uses_native_window_probe(monkeypatch, tmp_path, c
 
     await bridge.receive(frames(), None)
     assert bridge.respond.await_args.args[3] == {
-        "online": True, "good": True, "wx_voice_ready": expected == "idle", "wx_voice_gate_reason": expected,
+        "online": True, "good": False, "db_ok": False, "receive_interrupted": True, "missing_key_count": None,
+        "wx_voice_ready": expected == "idle", "wx_voice_gate_reason": expected,
     }
     wx_desktop._target.assert_not_called()
     probe.assert_called_once_with({7, 8}, {title}, chat_class=True)

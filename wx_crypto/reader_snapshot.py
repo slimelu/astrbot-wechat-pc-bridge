@@ -30,6 +30,16 @@ _cache = OrderedDict()
 _cache_lock = Lock()
 _MAX_BYTES = 96 * 1024 * 1024
 _MAX_ENTRIES = 8
+_stats = dict(hits=0, misses=0, bytes=0, evictions=0)
+
+
+def cache_stats():
+    # The writer may be decrypting a large file. Never block the event loop here.
+    return _stats.copy()
+
+
+def _size():
+    return sum(len(b) + len(p) + (0 if b is m else len(m)) for b, _, m, p in _cache.values())
 
 
 def clear_snapshots(root):
@@ -37,12 +47,14 @@ def clear_snapshots(root):
         for identity in list(_cache):
             if identity[0].is_relative_to(root.absolute()):
                 del _cache[identity]
+        _stats['bytes'] = _size()
 
 
 def _snapshot_bytes(main, wal, key, stamp):
     identity = main.absolute(), stamp[0], hashlib.sha256(key).digest()
     with _cache_lock:
         entry = _cache.get(identity)
+        _stats['misses' if entry is None else 'hits'] += 1
         if entry is None:
             raw = main.read_bytes()
             base = decrypt_snapshot(raw, key).data
@@ -68,10 +80,10 @@ def _snapshot_bytes(main, wal, key, stamp):
             if old[0] == identity[0]:
                 del _cache[old]
         _cache[identity] = base, salt, merged, prefix
-        while len(_cache) > _MAX_ENTRIES or sum(
-                len(b) + len(p) + (0 if b is m else len(m)) for b, _, m, p in _cache.values()
-        ) > _MAX_BYTES:
+        while len(_cache) > _MAX_ENTRIES or _size() > _MAX_BYTES:
             _cache.popitem(last=False)
+            _stats['evictions'] += 1
+        _stats['bytes'] = _size()
         return merged
 
 

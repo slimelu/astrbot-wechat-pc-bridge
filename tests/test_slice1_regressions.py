@@ -226,8 +226,8 @@ async def test_dynamic_peer_windows_and_group_mapping(model, monkeypatch):
         assert USER in {item["id"] for item in (await result.json())["items"]}
         assert (await client.post("/api/windows/refresh", headers=auth, json={})).status == 200
         assert USER in windows.call_args.args[0]["allowed_private_wxids"]
-        result = await client.post("/api/whitelist/map", headers=auth, json={"id": GROUP, "onebot_id": "713"})
-        assert (await result.json())["restart_required"] is True
+        result = await client.post("/api/whitelist/map", headers=auth, json={"id": GROUP, "onebot_id": "713", "revision": dashboard_config.revision(path.read_bytes())})
+        assert "mapping" in (await result.json())["restart_required"]
         assert GROUP in b.c["allowed_groups"] and b.ids.to_num("group", GROUP) == before
 
 
@@ -295,7 +295,7 @@ def test_history_retries_then_raises_on_unavailable_shard(bridge, monkeypatch):
 
 
 def test_log_summary_preserves_non_sensitive_diagnostics():
-    assert dashboard_data.log_summary("图片缓存完成 variant=hd") == "图片缓存完成 variant=hd"
+    assert dashboard_data.log_summary("图片缓存完成 variant=hd") == "高清图片已缓存"
     assert "example" not in dashboard_data.log_summary("access_token=example")
     assert "example" not in dashboard_data.log_summary("example@openim")
 
@@ -303,7 +303,9 @@ def test_log_summary_preserves_non_sensitive_diagnostics():
 def test_configuration_and_backup_private_to_current_user(model):
     import win32api
     import win32security
+    from dashboard_auth import restrict_file
     b, path = model
+    restrict_file(path)
     dashboard_config.save(b, path, dict(action="settings", fields={"media_idle_sec": 77},
                                         revision=dashboard_config.revision(path.read_bytes())))
     for item in (path, path.with_suffix(".json.bak")):

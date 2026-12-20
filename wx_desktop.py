@@ -4,6 +4,7 @@ from concurrent.futures import Future, InvalidStateError
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 from ctypes import wintypes as w
+import hashlib
 import json
 import sqlite3
 import logging
@@ -21,7 +22,7 @@ from comtypes import COMMETHOD, GUID, HRESULT, IUnknown, COMError, CoCreateInsta
 from runtime import DATA
 from wx_sender import (
     WindowMissing, account_pids, auto, check_restored, find_group_window, controls,
-    _post_click, send_anchor, confirm_sent, worker_stopped, observe_foreground,
+    _post_click, send_anchor, MediaUnconfirmed, confirm_sent, worker_stopped, observe_foreground,
 )
 from wx_windows import dpi_context, window_matches
 from wx_voice import VoiceGateDeferred, play_voice_pcm, virtual_mic_status, voice_device
@@ -241,6 +242,7 @@ user32 = c.WinDLL("user32", use_last_error=True)
 kernel = c.WinDLL("kernel32", use_last_error=True)
 wts = c.WinDLL("wtsapi32", use_last_error=True)
 power = c.WinDLL("powrprof")
+dwm = c.WinDLL("dwmapi")
 try:
     xinput = c.WinDLL("xinput1_4")
 except OSError:
@@ -270,6 +272,9 @@ _signature(user32, "GetLastInputInfo", w.BOOL, c.POINTER(LastInput))
 _signature(user32, "GetForegroundWindow", w.HWND)
 _signature(user32, "IsWindow", w.BOOL, w.HWND)
 _signature(user32, "IsIconic", w.BOOL, w.HWND)
+_signature(dwm, "DwmGetWindowAttribute", w.LONG, w.HWND, w.DWORD, c.c_void_p, w.DWORD)
+_signature(user32, "IsZoomed", w.BOOL, w.HWND)
+_signature(user32, "IsWindowVisible", w.BOOL, w.HWND)
 _signature(user32, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
 _signature(user32, "GetAsyncKeyState", w.SHORT, c.c_int)
 _signature(user32, "RegisterRawInputDevices", w.BOOL, c.POINTER(RAWINPUTDEVICE), w.UINT, w.UINT)
@@ -662,15 +667,48 @@ def _foreground_blocked(target):
         if not hwnd:
             return "screen_locked" if _session_locked() else "foreground_check_error"
         name, rect = c.create_unicode_buffer(256), w.RECT()
-        if not user32.GetClassNameW(hwnd, name, len(name)):
-            raise c.WinError(c.get_last_error())
-        if name.value in {"Progman", "WorkerW", "Shell_TrayWnd"} or hwnd == target:
-            return None
+        shell = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+        overlay = 0x00080000 | 0x00000020  # WS_EX_LAYERED | WS_EX_TRANSPARENT
+        # Hidden HWNDs also count (55 steps to the first app on a busy desktop).
+        for depth in range(129):
+            if depth:  # Only look behind a click-through foreground overlay.
+                hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+                if not hwnd:
+                    return None
+                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                    continue
+            if not user32.GetClassNameW(hwnd, name, len(name)):
+                raise c.WinError(c.get_last_error())
+            if name.value in shell or hwnd == target:
+                if depth:
+                    continue
+                return None
+            if user32.GetWindowLongW(hwnd, -20) & overlay == overlay:  # GWL_EXSTYLE
+                continue
+            if depth:
+                cloaked = w.DWORD()
+                if dwm.DwmGetWindowAttribute(hwnd, 14, c.byref(cloaked), c.sizeof(cloaked)) == 0 and cloaked.value:
+                    continue  # DWMWA_CLOAKED windows can still have WS_VISIBLE.
+            if not user32.GetWindowRect(hwnd, c.byref(rect)):
+                raise c.WinError(c.get_last_error())
+            if depth and (rect.left >= rect.right or rect.top >= rect.bottom):
+                continue
+            if depth and callable(target):
+                target = target()
+                if hwnd == target:
+                    continue
+            break
+        else:
+            return "foreground_check_error"
         monitor = user32.MonitorFromWindow(hwnd, 2)
         info = MonitorInfo(size=c.sizeof(MonitorInfo))
-        if not monitor or not user32.GetMonitorInfoW(monitor, c.byref(info)) or not user32.GetWindowRect(hwnd, c.byref(rect)):
+        if not monitor or not user32.GetMonitorInfoW(monitor, c.byref(info)):
             raise c.WinError(c.get_last_error())
-        screen = info.monitor
+        screen, work = info.monitor, info.work
+        if (user32.IsZoomed(hwnd) and bytes(work) != bytes(screen)
+                and work.left <= rect.left and rect.right <= work.right
+                and work.top <= rect.top and rect.bottom <= work.bottom):
+            return None
         width = min(rect.right, screen.right) - max(rect.left, screen.left)
         height = min(rect.bottom, screen.bottom) - max(rect.top, screen.top)
         if width >= (screen.right - screen.left) * 0.99 and height >= (screen.bottom - screen.top) * 0.99:
@@ -1015,19 +1053,29 @@ def send_images(root, group, title, paths, min_idle_sec, active, *, restored=Non
             if reason:
                 return False, reason
             pid, native_title = window.ProcessId, window.Name
+            suffix = paths[0].suffix.lower()
+            kind = ("video" if suffix == ".mp4" else "gif" if suffix == ".gif" else
+                    "image" if suffix in {".jpg", ".jpeg", ".png", ".webp", ".bmp"} else "file")
+            expected = None
+            if kind in ("image", "gif"):
+                if len(paths) != 1:
+                    return False, "image_send_error"
+                with paths[0].open("rb") as stream:
+                    expected = hashlib.file_digest(stream, "md5").hexdigest()
             target, before = send_anchor(active)
             sent, reason = _paste(hwnd, edit, paths, min_idle_sec, active, uia_win=window,
                           target_valid=lambda: window_matches(user32, hwnd, pid, native_title))
             if not sent:
                 return False, reason
-            suffix = paths[0].suffix.lower()
-            kind = "video" if suffix == ".mp4" else "gif" if suffix == ".gif" else "image" if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"} else "file"
-            if not confirm_sent(target, kind, before):
-                return False, "unconfirmed"
+            report = {}
+            if not confirm_sent(target, kind, before, report=report, expected_md5=expected):
+                raise MediaUnconfirmed(**report)
             return True, "sent"
-    except WindowMissing:
+    except (WindowMissing, MediaUnconfirmed):
         raise
-    except (OSError, RuntimeError, COMError, ValueError, TimeoutExpired, sqlite3.Error, KeyError):
+    except (OSError, RuntimeError, COMError, ValueError, TimeoutExpired, sqlite3.Error, KeyError) as exc:
+        if getattr(active, "submitted", None) and active.submitted.is_set():
+            raise MediaUnconfirmed(last_error=type(exc).__name__) from exc
         return False, "image_send_error"
 
 
@@ -1355,7 +1403,7 @@ def _voice_db_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0
     return _sent_state(reader, chat, own, baseline, checked, minimum_ms)
 
 
-def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *, kind="voice"):
+def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *, kind="voice", expected_md5=None):
     local_type = {"gif": 3, "voice": 34, "text": 1, "image": 3, "video": 43, "file": (6 << 32) | 49}[kind]
     type_expr = "m.local_type" if kind == "file" else "(m.local_type & 4294967295)"
     predicate = f"{type_expr}=?"
@@ -1366,7 +1414,8 @@ def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *,
     table = message_table(chat)
     shards = reader.shards()
     keys = reader.keys
-    if kind == "voice" and ("message/message_0.db" not in shards or baseline is not None and set(shards) != baseline.keys()):
+    if ((kind == "voice" and "message/message_0.db" not in shards)
+            or (baseline is not None and set(shards) != baseline.keys())):
         raise ValueError("message database shards changed")
     root = reader.root
     current = {}
@@ -1379,9 +1428,11 @@ def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *,
                 if baseline is None or name in baseline and name not in checked:
                     logging.warning("发信确认跳过缺密钥分片")
                     checked[name] = None
+                if baseline is None:
+                    current[name] = None  # Track even shards with no readable watermark.
                 continue
-            if baseline is not None and name not in baseline:
-                continue  # No pre-submit watermark for this shard.
+            if baseline is not None and baseline[name] is None:
+                continue
         stamp = fingerprint(root / name), fingerprint(root / (name + "-wal"))
         if stamp[0] is None or name not in keys:
             raise ValueError("message database shard unavailable")
@@ -1412,6 +1463,13 @@ def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *,
                     pending = True
                     if not sender:
                         continue
+                    if kind in ("image", "gif"):
+                        payload = Payloads(content, compressed, sender=own)
+                        tag = "emoji" if stored_type & 0xffffffff == 47 else "img"
+                        if expected_md5 and not any(
+                                node.get(attr, "").lower() == expected_md5
+                                for node in payload.nodes(tag) for attr in ("md5", "originsourcemd5")):
+                            logging.warning("md5_mismatch 微信图片可能已转码或未回填摘要 kind=%s", kind)
                     if not minimum_ms:
                         return True
                     payload = Payloads(content, compressed, sender=own)

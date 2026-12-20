@@ -522,6 +522,8 @@ class Reader:
         self.startup_shards = None
         self.rebased = set()
         self.awaiting_ids = set()
+        self.sender_wait = {}
+        self.sender_timeouts = 0
         self._old_recalls = OrderedDict()
         self.cursor_path = cursor_path
         if cursor_path is not None:
@@ -618,6 +620,7 @@ class Reader:
                 if stamp != self.key_stamp:
                     keys = read_keys() if stamp is not None else {}
                     clear_snapshots(self.root)
+                    self.stamps.clear()
                     self.keys, self.key_stamp = keys, stamp
             except (OSError, ValueError, RuntimeError, KeyError):
                 self.keys, self.key_stamp = {}, None
@@ -636,6 +639,7 @@ class Reader:
         events, points, stamps = [], {}, {}
         self.group_media_deadline = 0.0
         names = (CONTACT,)
+        db_readable = True
         if not contacts_only:
             try:
                 shards = tuple(self.shards())
@@ -653,7 +657,10 @@ class Reader:
         for name in names:
             try:
                 stamp = fingerprint(self.root / name), fingerprint(self.root / (name + "-wal"))
-                if not stamp[0] or stamp == self.stamps.get(name):
+                if not stamp[0]:
+                    db_readable = False
+                    continue
+                if stamp == self.stamps.get(name):
                     continue
                 for attempt in range(2):
                     try:
@@ -679,6 +686,7 @@ class Reader:
                     if not pending_media:
                         stamps[name] = stamp
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                db_readable = False
                 if name != CONTACT:
                     interrupted = True
                 error_type = type(exc).__name__
@@ -693,6 +701,7 @@ class Reader:
 
         if not contacts_only:
             self.missing_key_count, self.receive_interrupted = missing, interrupted
+            self.db_readable = db_readable and not interrupted and CONTACT in self.keys
         if not contacts_only and self.refresh_contacts:
             self.refresh_contacts = False
             self.stamps.pop(CONTACT, None)
@@ -701,6 +710,9 @@ class Reader:
         delivered_media = []
         if not contacts_only:
             now = time.monotonic()
+            for location, (since, _) in tuple(self.sender_wait.items()):
+                if now - since > 300:
+                    del self.sender_wait[location]
             blocked = set()
             for key, (expiry, event, base, image, quote_meta, ref_image) in self.group_media_pending.items():
                 if event.chat in blocked:
@@ -716,6 +728,9 @@ class Reader:
                 self.points.update(points)
                 self.cursor_dirty = True
             self.stamps.update(stamps)
+            for location in tuple(self.sender_wait):
+                if location[:2] in points and points[location[:2]] >= location[2:]:
+                    del self.sender_wait[location]
             self.awaiting_ids.difference_update(row.key.rsplit(":", 1)[0] for row in events if row.text is SERVER_ID)
             for key in delivered_media:
                 self.group_media_pending.pop(key, None)
@@ -740,6 +755,7 @@ class Reader:
     def messages(self, db, shard, *, file_id=None):
         events, points = [], {}
         pending_media = False
+        waiting = set()
         now = time.time()
         groups = self.config["allowed_groups"]
         peers = dict.fromkeys((*groups, *self.config.get("owner_wxids", {}),
@@ -823,6 +839,9 @@ class Reader:
                     ORDER BY m.local_id,COALESCE(m.sort_seq,0)""",
                     previous):
                 incoming = self._read_message(db, shard, group, row, private, allow_media, now)
+                location = shard, group, row[0], row[1] or 0
+                if location in self.sender_wait:
+                    waiting.add(location)
                 if incoming is None:
                     pending_media = True
                     break
@@ -836,11 +855,18 @@ class Reader:
             self._discard_locations(shard, stale)
             self.points = {key: point for key, point in self.points.items() if key not in stale}
             self.cursor_dirty = True
+        # Retain timed-out positions until commit so a failed report can replay.
+        for location in tuple(self.sender_wait):
+            if location[0] == shard and location not in waiting:
+                del self.sender_wait[location]
         self._bind_late_ids(db, shard, tables, events)
         return events, points, pending_media
 
     def _discard_locations(self, shard, tables):
         self.rebased.update(tables)
+        for location in tuple(self.sender_wait):
+            if location[:2] in tables:
+                del self.sender_wait[location]
         prefixes = tuple(f"{chat}:{shard}:" for _, chat in tables)
         self.awaiting_ids = {key for key in self.awaiting_ids if not key.startswith(prefixes)}
         for key, (_, event, *_) in list(self.group_media_pending.items()):
@@ -897,7 +923,23 @@ class Reader:
             pat_key = source_key if private else event_key
             return tuple(MessageRow(f"{pat_key}:pat:{index}", group, actor, created, pat, server_id=server)
                          for index, actor, pat in pats)
-        if not sender or sender == self.config["bot_wxid"] or private and sender != group:
+        # Returning None leaves this chat's cursor and the shard stamp retryable.
+        location = shard, group, local, seq or 0
+        if not sender:
+            tick = time.monotonic()
+            if location not in self.sender_wait and len(self.sender_wait) >= 4096:
+                # Leave the cursor retryable until a slot is released on commit.
+                return None
+            since, warned = self.sender_wait.setdefault(location, (tick, False))
+            if tick - since < 10:
+                return None
+            if not warned:  # A failed report can replay this same row.
+                self.sender_wait[location] = (since, True)
+                self.sender_timeouts += 1
+                logging.warning("发送者映射等待超时，已跳过 1 条，累计 %d 条", self.sender_timeouts)
+            return ()
+        self.sender_wait.pop(location, None)
+        if sender == self.config["bot_wxid"] or private and sender != group:
             return ()
         result = self.trigger(sender, body, source, base, sub, compressed, group=group,
                               packed=packed if allow_media else None,

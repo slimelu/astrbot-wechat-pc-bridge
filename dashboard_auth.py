@@ -8,6 +8,7 @@ import tempfile
 import time
 
 import win32api
+import ctypes
 import win32security
 
 
@@ -26,7 +27,7 @@ def restrict_file(path):
         None, None, acl, None)
 
 
-def private_write(path, content, *, create=False, restrict=True):
+def private_write(path, content, *, create=False, restrict=True, before_replace=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
@@ -37,9 +38,30 @@ def private_write(path, content, *, create=False, restrict=True):
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_replace and create:
+            before_replace()
         if create:
             os.rename(pending, path)  # Windows refuses to replace an existing destination.
+        elif path.exists() and path.name == "config.json":
+            if path.is_symlink() or path.lstat().st_file_attributes & 0x400:
+                raise ValueError("配置路径无效")
+            # ReplaceFile preserves the destination DACL. Carry its integrity label
+            # on the replacement as well, and never ignore ACL merge failures.
+            label = win32security.LABEL_SECURITY_INFORMATION
+            sd = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT, label)
+            sacl = sd.GetSecurityDescriptorSacl()
+            if sacl and sacl.GetAceCount():
+                win32security.SetNamedSecurityInfo(str(pending), win32security.SE_FILE_OBJECT,
+                                                   label, None, None, None, sacl)
+            replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+            replace.argtypes = [ctypes.c_wchar_p] * 3 + [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+            if before_replace:
+                before_replace()
+            if not replace(str(path), str(pending), None, 0, None, None):
+                raise ctypes.WinError(ctypes.get_last_error())
         else:
+            if before_replace:
+                before_replace()
             os.replace(pending, path)
     finally:
         pending.unlink(missing_ok=True)

@@ -554,7 +554,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call("get_login_info", {"group_id": None}))["user_id"], 10000003)
         self.assertEqual((await call("get_group_list"))[0]["group_id"], FIRST_ID)
         self.assertEqual((await call("get_group_info", target))["group_name"], "Fixture Group")
-        self.assertTrue((await call("get_status"))["online"])
+        self.assertFalse((await call("get_status"))["online"])
         self.assertEqual(await call("get_version_info"),
                          dict(app_name="WeChatBridge", app_version="1.6.0", protocol_version="v11"))
         self.assertEqual(await call("get_friend_list"), [dict(user_id=10000001, nickname=OWNER, remark="")])
@@ -1516,7 +1516,8 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 kernel.GlobalLock.side_effect = lambda handle: ctypes.addressof(buffers[handle])
                 kernel.GlobalSize.side_effect = lambda handle: len(buffers[handle]) - 1
 
-                def confirmed(target, kind, before):
+                def confirmed(target, kind, before, *, report, expected_md5):
+                    self.assertEqual(len(expected_md5), 32)
                     self.assertEqual(kind, "image")
                     timeline.append("confirm")
                     return mode != "stamp_timeout"
@@ -1555,7 +1556,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                 expected_code = 1403 if mode == "rate_limited" else (1500 if mode in ("exception", "second_check_busy", "stamp_timeout") else 0)
                 self.assertEqual(replies[0]["retcode"], expected_code)
                 sent = mode in ("success", "no_original_text", "stamp_timeout")
-                self.assertEqual(len(bridge.sends), 24 if mode == "rate_limited" else int(sent and mode != "stamp_timeout"))
+                self.assertEqual(len(bridge.sends), 24 if mode == "rate_limited" else int(sent))
                 if mode in ("second_check_busy", "rate_limited"):
                     open_clip.assert_not_called()
                     self.assertFalse(actions)
@@ -1582,6 +1583,7 @@ class DeliveryV11Tests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(idle.call_count, 2)
                     if mode == "stamp_timeout":
                         self.assertNotIn("message_id", replies[0]["data"])
+                        self.assertTrue(replies[0]["data"]["wx_media_unconfirmed"])
                         self.assertEqual(actions.count([(13, 0), (13, 2)]), 1)
                         continue
                     cached = bridge.query_events("get_msg", {"message_id": replies[0]["data"]["message_id"]})
@@ -2018,7 +2020,9 @@ class MediaTests(unittest.TestCase):
                     stack.enter_context(patch.object(media, "find_group_window", return_value=(9, Mock(), True)))
                     stack.enter_context(patch.object(media, "_media_editor", return_value=(None, None)))
                     stack.enter_context(patch.object(media, "send_anchor", return_value=("chat", {})))
-                    self.assertEqual(media.send_images(TMP, GROUP, "群", [TMP / "fixture.jpg"], 30.0,
+                    sample = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=TMP))) / "fixture.jpg"
+                    sample.write_bytes(self.JPG)
+                    self.assertEqual(media.send_images(TMP, GROUP, "群", [sample], 30.0,
                                                        lambda: True), expected)
                     self.assertFalse(os_api.mock_calls)
 

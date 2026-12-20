@@ -166,6 +166,10 @@ class Bridge:
         self.dashboard = (DashboardState() if isinstance(dashboard_config, dict)
                           and dashboard_config.get("enabled") is True else None)
         self.ws_attempts = self.ws_reconnects = 0
+        self.send_queue = None
+        self.last_reason = None
+        self.backoff_until = 0.0
+        self.last_poll = None
         self.read_workers = {name: ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
                              for name in ("history", "voice")}
         self.read_tasks, self.voice_jobs = {}, {}
@@ -778,6 +782,7 @@ class Bridge:
                     self.reader.config = self.c
                 names_before = self.reader.names if isinstance(self.reader, Reader) else None
                 rows, commit = await asyncio.to_thread(self.reader.poll)
+                self.last_poll = monotonic()
                 if names_before is not None and names_before is not self.reader.names:
                     self.health.changed.set()
                 if isinstance(self.reader, Reader) and (rebased := getattr(self.reader, "rebased", None)):
@@ -790,6 +795,7 @@ class Bridge:
                         self.seen = OrderedDict.fromkeys(row[0] for row in self.ids.db.execute("SELECT source_key FROM seen ORDER BY seq"))
                         self.seen_spilled = False
             except Exception as exc:
+                self.last_poll = None
                 logging.warning("微信轮询失败，下轮重试 (%s)", type(exc).__name__)
             await asyncio.sleep(self.c["poll_interval_sec"])
 
@@ -1347,7 +1353,7 @@ class Bridge:
                     try:
                         data = await self._probe(0.60, self.voice_status, target)
                     except TimeoutError:
-                        data = dict(online=True, good=True, wx_voice_ready=False, wx_voice_gate_reason="idle_probe_timeout")
+                        data = dict(**self.business_status(), wx_voice_ready=False, wx_voice_gate_reason="idle_probe_timeout")
                 else:
                     data = self.query(action, params, group)
                 if data is None:
@@ -1402,6 +1408,8 @@ class Bridge:
         finally:
             sender.last[chat] = monotonic()
             self.health.changed.set()
+        if not sent and reason in ("unconfirmed", "wx_media_unconfirmed"):
+            raise wx_sender.MediaUnconfirmed()
         if not sent and self.images_paused():
             raise ImageGateDeferred("manual_pause")
         if not sent and reason in wx_desktop.IMAGE_GATE_REASONS:
@@ -1461,19 +1469,19 @@ class Bridge:
         self.record_flow("out", "message", started, result["retcode"])
         return result
 
-    def record_flow(self, direction, kind, started, result):
+    def record_flow(self, direction, kind, started, result, **details):
         if self.dashboard is not None:
-            self.dashboard.record(direction, kind, started, result)
+            self.dashboard.record(direction, kind, started, result, **details)
 
     def images_paused(self):
         return self.dashboard is not None and self.dashboard.pause_remaining() > 0
 
-    async def _probe(self, timeout, check, *args):
+    async def _probe(self, timeout, check, *args, probe_key=None, **kwargs):
         # Cancelling a waiter does not stop a blocked native call.
-        key = (check, args[0] if check == self.voice_status and args else None)
+        key = (check, args[0] if check == self.voice_status and args else probe_key)
         if key in self._probes:
             raise TimeoutError
-        job = self._probes[key] = asyncio.create_task(asyncio.to_thread(check, *args))
+        job = self._probes[key] = asyncio.create_task(asyncio.to_thread(check, *args, **kwargs))
 
         def finished(task):
             self._probes.pop(key, None)
@@ -1483,7 +1491,24 @@ class Bridge:
         job.add_done_callback(finished)
         return await asyncio.wait_for(asyncio.shield(job), timeout)
 
+    def business_status(self, alive=None):
+        # Background snapshots run every 15 seconds even without an open dashboard.
+        now = monotonic()
+        snap = self.health.snapshot
+        if alive is None:
+            alive = (self.health.snapshot_at is not None and now - self.health.snapshot_at <= 20
+                     and snap.get("wechat_alive") is True)
+        online = bool(alive)
+        poll_fresh = self.last_poll is not None and now - self.last_poll <= max(20, 3 * self.c.get("poll_interval_sec", 1))
+        interrupted = not poll_fresh or getattr(self.reader, "receive_interrupted", None) is not False
+        missing = getattr(self.reader, "missing_key_count", None)
+        db_ok = (not interrupted and missing == 0 and getattr(self.reader, "last_decrypt_at", None) is not None
+                 and getattr(self.reader, "db_readable", False) is True)
+        return dict(online=online, good=online and db_ok, db_ok=db_ok,
+                    receive_interrupted=interrupted, missing_key_count=missing)
+
     def voice_status(self, target=None):
+        alive = None
         sender = self.sender
         if not isinstance(sender, Sender):
             ready, reason = False, "virtual_mic_unavailable"
@@ -1494,17 +1519,20 @@ class Bridge:
         else:
             try:
                 holders, family = account_pids(sender.root)
+                alive = bool(holders)
                 if target is not None:
                     _, title = target
                     # Keep this probe native. send_voice verifies the chat identity via UI Automation.
                     windows = wx_sender._native_chat_windows(family, {title}, chat_class=True) if holders and title else []
                     if len(windows) != 1 or windows[0][1] not in holders:
-                        return dict(online=True, good=True, wx_voice_ready=False, wx_voice_gate_reason="window_missing")
+                        return dict(**self.business_status(alive), wx_voice_ready=False, wx_voice_gate_reason="window_missing")
                     family = {windows[0][1]}
                 ready, reason = wx_desktop.status_voice(sender.media_idle_sec, family, self.c)
             except (OSError, RuntimeError, ValueError):
+                if alive is None:
+                    alive = False
                 ready, reason = False, "virtual_mic_unavailable"
-        return dict(online=True, good=True, wx_voice_ready=ready, wx_voice_gate_reason=reason)
+        return dict(**self.business_status(alive), wx_voice_ready=ready, wx_voice_gate_reason=reason)
 
     async def deliver_voice(self, chat, raw, until, guard):
         sender = self.sender
@@ -1797,10 +1825,13 @@ class Bridge:
                 for item in chain:
                     if item["type"] == "image":
                         defer(item, blocked)
-            failure = None
+            failure = unconfirmed = None
+            media_failed = False
+            delivered = []
             for position, item in enumerate(plan):
                 try:
                     mid = await send_part(item)
+                    delivered.append(position)
                     if item["type"] == "text":
                         text_mid = mid
                 except ImageGateDeferred as exc:
@@ -1814,15 +1845,25 @@ class Bridge:
                             data["message_id"] = mid
                         return response(echo, 1500, data, "input_busy")
                     defer(item, str(exc))
+                except wx_sender.MediaUnconfirmed as exc:
+                    unconfirmed = exc
+                    uncertain_index = position
+                    skipped_image = "delivery_unknown"
+                    if mid is None:
+                        self.sends.append(monotonic())
+                    logging.warning("wx_media_unconfirmed 提交后未确认，禁止重发 elapsed_ms=%d last_error=%s",
+                                    exc.elapsed_ms, exc.last_error)
+                    break
                 except (PermissionError, RuntimeError, OSError, TimeoutError, ValueError) as exc:
+                    media_failed = item["type"] == "image" and not isinstance(exc, PermissionError)
                     if (text_mid is not None and item["type"] == "image"
                             and not isinstance(exc, PermissionError)
                             and all(part["type"] == "image" for part in plan[position + 1:])):
-                        skipped_image = "delivery_unknown"
+                        skipped_image = "delivery_failed"
                     else:
                         failure = exc
                     break
-            if failure is None and notice_key is not None and notice_key not in self.image_notices:
+            if failure is None and unconfirmed is None and notice_key is not None and notice_key not in self.image_notices:
                 self.image_notices[notice_key] = None
                 if len(self.image_notices) > CACHE_LIMIT:
                     self.image_notices.popitem(last=False)
@@ -1837,10 +1878,19 @@ class Bridge:
             if deferred is not None:
                 data["dsh_requested_image_deferred"] = deferred
             code = 0
+            if media_failed:
+                data["wx_media_failed"] = True
             if skipped_image is not None:
-                if skipped_image == "delivery_unknown":
-                    data["wx_media_unconfirmed"] = True
-                else:
+                if unconfirmed is not None:
+                    data.update(wx_media_unconfirmed=True, confirm_ms=unconfirmed.elapsed_ms,
+                                wx_partial_delivery=bool(delivered),
+                                segments={"sent": delivered, "unconfirmed": [uncertain_index],
+                                          "unsent": [i for i in range(len(plan))
+                                                     if i != uncertain_index and i not in delivered]},
+                                last_error=unconfirmed.last_error)
+                    if any(plan[i]["type"] == "text" for i in data["segments"]["unsent"]):
+                        code = 1500
+                elif not media_failed:
                     data["wx_media_deferred"] = skipped_image
                 if text_mid is not None:
                     data.update(message_id=text_mid, wx_partial_delivery=True)
@@ -1852,9 +1902,13 @@ class Bridge:
             if self.dashboard is not None:
                 flow_kind = ("forward" if action in FORWARD else
                              "image" if any(segment["type"] == "image" for segment in chain) else "text")
-                self.record_flow("out", flow_kind, arrived, code)
+                self.record_flow("out", flow_kind, arrived, code,
+                                 code="wx_media_unconfirmed" if unconfirmed else "wx_media_failed" if media_failed else None,
+                                 confirm_ms=unconfirmed.elapsed_ms if unconfirmed else 0,
+                                 last_error=unconfirmed.last_error if unconfirmed else None)
             if code:
-                message = "input_busy" if skipped_image is not None else "delivery failed"
+                message = ("wx_media_unconfirmed" if unconfirmed else
+                           "input_busy" if skipped_image is not None else "delivery failed")
                 if mid is None and isinstance(failure, SendDeferred):
                     message = f"wechat desktop deferred: {failure.code}"
                 return response(echo, code, data, message)
@@ -1867,6 +1921,13 @@ class Bridge:
                 await ws.send_json(await self.send_action(request))
             finally:
                 queue.task_done()
+
+    async def heartbeat(self, ws, interval=15):
+        while True:
+            await asyncio.sleep(interval)
+            await asyncio.wait_for(ws.send_json(dict(time=int(time.time()), self_id=self.c["bot_self_id"],
+                post_type="meta_event", meta_event_type="heartbeat", interval=round(interval * 1000),
+                status=self.business_status())), 5)
 
     async def connect(self):
         me = self.c["bot_self_id"]
@@ -1887,22 +1948,31 @@ class Bridge:
                         self.ws_reconnects += connected_before
                         connected_before = True
                         self.health.changed.set()
-                        queue = asyncio.Queue(maxsize=64)
+                        queue = self.send_queue = asyncio.Queue(maxsize=64)
                         receiver = asyncio.create_task(self.receive(ws, queue))
                         delivery = asyncio.create_task(self.deliver(ws, queue))
+                        heartbeat = asyncio.create_task(self.heartbeat(ws))
+                        tasks = (receiver, delivery, heartbeat)
                         try:
-                            done, _ = await asyncio.wait({receiver, delivery}, return_when=asyncio.FIRST_COMPLETED)
+                            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                             for task in done:
                                 task.result()
+                            self.last_reason = "ws_closed" if ws.close_code in (1000, 1001) else "ws_interrupted"
+                            logging.warning("OneBot WebSocket 已断开 (%s)", self.last_reason)
                         finally:
-                            self.ws = None
+                            self.ws = self.send_queue = None
+                            if queue.qsize():
+                                logging.warning("连接结束，放弃 %d 个排队请求，不跨连接重放", queue.qsize())
                             self.health.changed.set()
-                            for task in (receiver, delivery):
+                            for task in tasks:
                                 if not task.done():
                                     task.cancel()
-                            await asyncio.gather(receiver, delivery, return_exceptions=True)
-                except (ClientError, OSError, TimeoutError) as exc:
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                except (ClientError, OSError, TimeoutError, RuntimeError) as exc:
+                    self.last_reason = ("ws_timeout" if isinstance(exc, TimeoutError) else
+                                        "ws_handshake" if isinstance(exc, ClientError) else "ws_transport")
                     logging.warning("OneBot WebSocket 已断开 (%s)", type(exc).__name__)
+                self.backoff_until = monotonic() + delay
                 await asyncio.sleep(delay)
                 delay = min(15, delay * 2)
 
@@ -1925,39 +1995,9 @@ class Bridge:
         wechat_alive, windows = status_windows(self.sender.root, titles)
         return {"wechat_alive": wechat_alive, **wx_desktop.status_input(threshold)}, windows
 
-    def dashboard_selfcheck(self):
-        from dashboard import virtual_mic_readiness
-        from dashboard_data import media_health
-
-        snapshot_at = self.health.snapshot_at
-        window = (any(row["state"] == "open" for row in self.health.snapshot.get("windows", ()))
-                  if snapshot_at is not None and monotonic() - snapshot_at <= SNAPSHOT_TTL else None)
-        result = {"ffmpeg": False, "ws": self.ws is not None and not self.ws.closed,
-                  "window": window}
-        _, pids = account_pids(self.reader.root)
-        result["weixin"] = bool(pids)
-        ready, reason = virtual_mic_status(pids, self.c, force_refresh=True)
-        result["virtual_mic"] = {"ok": ready, "detail": virtual_mic_readiness(ready, reason)["detail"]}
-        try:
-            executable = wx_media.ffmpeg_executable()
-        except OSError:
-            executable = None
-        result.update(media_health(self.reader, executable))
-        message_shard = result["shards"].get("message_0.db", {})
-        result["database"] = message_shard.get("matched", False)
-        result["key"] = message_shard.get("matched", False)
-        result["voice_key"] = result["voice"]
-        result["ffmpeg"] = result["wxgf"]
-        try:
-            if executable and not result["ffmpeg"]:
-                result["ffmpeg"] = subprocess.run(
-                    [executable, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, timeout=4,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                ).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        return result
+    async def dashboard_selfcheck(self):
+        from dashboard_data import selfcheck
+        return await selfcheck(self)
 
     async def run(self):
         try:
@@ -1993,7 +2033,8 @@ async def run_configured(config):
             raise
         from types import SimpleNamespace
         setup = SimpleNamespace(c=config, dashboard=DashboardState(), health=StatusExporter(), reader=None, ids=None,
-                                dashboard_selfcheck=lambda: {"setup": True})
+                                dashboard_selfcheck=lambda: {"setup": {"state": "warn", "code": "account_missing",
+                                    "advice": "请先绑定已登录的微信账号，再重启微信桥。", "checked_at": int(time.time())}})
         logging.info("微信数据库待绑定，本地控制台已进入配置模式")
         async with serve_dashboard(setup):
             await asyncio.Event().wait()
@@ -2011,6 +2052,23 @@ async def run_configured(config):
         ids.db.close()
 
 
+async def run_until_stopped(config):
+    import win32event
+    event = win32event.CreateEvent(None, True, False, rf"Local\WeChatBridge.Stop.{os.getpid()}")
+    task = asyncio.create_task(run_configured(config))
+    try:
+        while not task.done():
+            if win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0:
+                logging.info("收到停止请求，正在关闭连接")
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                return
+            await asyncio.wait({task}, timeout=0.25)
+        await task
+    finally:
+        event.Close()
+
+
 if __name__ == "__main__":
     with startup() as config:
-        asyncio.run(run_configured(config))
+        asyncio.run(run_until_stopped(config))

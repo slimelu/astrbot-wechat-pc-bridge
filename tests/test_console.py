@@ -79,7 +79,7 @@ def test_session_cookie_origin_header_and_csp(model):
                 digest = base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
                 assert f"{tag}-src 'sha256-{digest}'" in index.headers["Content-Security-Policy"]
             for copy in ("闲时媒体与语音门禁", "已授权会话", "还没有授权任何会话",
-                         "可在桥接日志的「未授权会话」提示中找到；授权后请在微信双击该会话打开独立小窗。"):
+                         "双击微信会话弹出独立小窗", "部分修改需重启微信桥生效", "服务未响应"):
                 assert copy in html
             assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write\(|\beval\(", html)
             assert UNTRUSTED not in html
@@ -315,6 +315,8 @@ async def test_workbench_routes(model, monkeypatch):
     monkeypatch.setattr(dashboard_data, "windows", lambda *args: {"fresh": True, "items": []})
     async with TestClient(TestServer(dashboard_app(b, 24561))) as client:
         async def post(route, body, code=200):
+            if route.startswith("whitelist/") or route in ("accounts/bind", "settings"):
+                body = dict(body, revision=config_io.revision(path.read_bytes()))
             response = await client.post("/api/" + route, headers=h, json=body)
             assert response.status == code
             return await response.json()
@@ -329,6 +331,8 @@ async def test_workbench_routes(model, monkeypatch):
         candidate["key_ok"] = True
         await post("accounts/bind", {"id": candidate["id"]})
         await post("selfcheck", {})
+        assert (await get("status"))["readiness"]["sqlite"]["state"] == "unknown"
+        b.health.snapshot_at = __import__("time").monotonic()
         assert (await get("status"))["readiness"]["sqlite"]["state"] == "ok"
         assert (await post("pause", {}))["pause_remaining_sec"] > 0
         assert (await post("resume", {}))["pause_remaining_sec"] == 0
@@ -427,3 +431,48 @@ def test_config_revision_always_describes_the_returned_fields(model, monkeypatch
     with pytest.raises(config_io.Conflict):
         config_io.save(bridge, path, dict(request, revision=view["revision"]))
     assert json.loads(path.read_bytes())["media_idle_sec"] == 99
+
+
+@pytest.mark.asyncio
+async def test_same_folder_different_parents(model, monkeypatch, tmp_path):
+    b, path = model
+    b.c.update(xwechat_files_dir=str(tmp_path / "old"), account_folder="fixture")
+    b.reader.root = tmp_path / "old" / "fixture" / "db_storage"
+    path.write_text(json.dumps(dict(b.c, xwechat_files_dir=str(tmp_path / "new"))))
+    def accounts(*args, **kwargs):
+        return {"items": [dict(id=name, label=name, nickname="", data_dir="", db_ok=True,
+                               key_ok=True, last_seen=None, account=b.c["bot_wxid"],
+                               parent=str(tmp_path / name), folder="fixture") for name in ("old", "new")]}
+    monkeypatch.setattr(dashboard_data, "accounts", accounts)
+    headers = {**HEADERS, "X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token")}
+    async with TestClient(TestServer(dashboard_app(b, 24561))) as client:
+        rows = (await (await client.get("/api/accounts", headers=headers)).json())["items"]
+        assert [(r["active"], r["pending"]) for r in rows] == [(True, False), (False, True)]
+        assert not (await (await client.get("/api/contacts", headers=headers)).json())["available"]
+
+
+@pytest.mark.parametrize("url", [r"ws://host\bad", "ws://bad..host", "ws://999.0.0.1", "ws://host:99999"])
+def test_invalid_ws_host(url):
+    with pytest.raises(config_io.InvalidEndpoint):
+        config_io.validate_settings({"ws_url": url}, {"ws_url"})
+
+
+@pytest.mark.parametrize("code", [5, 32, 33, 1175, 1176])
+@pytest.mark.asyncio
+async def test_busy_config_returns_conflict(model, monkeypatch, code):
+    import ctypes
+    b, path = model
+    raw = path.read_bytes()
+    headers = {**HEADERS, "X-WeChatBridge-Token": load_token(runtime.DATA / "dashboard_token")}
+    original = config_io.private_write
+    def busy(target, *args, **kwargs):
+        if target == path:
+            raise ctypes.WinError(code)
+        return original(target, *args, **kwargs)
+    monkeypatch.setattr(config_io, "private_write", busy)
+    async with TestClient(TestServer(dashboard_app(b, 24561))) as client:
+        response = await client.post("/api/settings", headers=headers, json={
+            "revision": config_io.revision(raw), "changes": {"media_idle_sec": 71}})
+        assert response.status == 409
+        assert (await response.json())["error"] == "配置文件正被占用，请稍后重试。"
+        assert path.read_bytes() == raw

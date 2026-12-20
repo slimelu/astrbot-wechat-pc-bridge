@@ -50,13 +50,13 @@ py -3 -m venv .venv
 首次没有 `config.json` 时直接启动桥接器即可进入引导模式：
 
 ```powershell
-.\.venv\Scripts\python.exe bridge.py
+& (Resolve-Path .\.venv\Scripts\python.exe).Path (Resolve-Path .\bridge.py).Path
 ```
 
 在浏览器打开 `http://127.0.0.1:23200/`，用当前 Windows 用户打开 `data/dashboard_token` 复制本机管理令牌登录：
-1. 在 **微信号绑定** 页点击「扫描账号」，选择当前已登录的微信目录完成绑定；
-2. 在 **白名单与独立窗** 和 **连接与防打扰** 页填好主人标识、授权群以及 AstrBot 反向 WebSocket 地址与令牌；
-3. 保存配置并重启 `bridge.py` 即可正式运行。
+1. 在 **账号与配置管理** 点击「扫描本机」，选择已登录的微信账号完成绑定，设置反向 WebSocket 地址和令牌。
+2. 保存并重启微信桥，在 **会话与窗口映射** 搜索并放行联系人或群聊，双击微信会话弹出独立小窗。初次指定主人可使用下方离线向导。
+3. 在 **总览与健康诊断** 运行只读体检。若流水提示 `wx_media_unconfirmed`，请先人工核对是否送达，避免重复发送。
 
 **方式 B：命令行离线生成**
 
@@ -73,8 +73,12 @@ py -3 -m venv .venv
 确保当前 Windows 账户下的授权状态（如 `state/account-keys.dpapi`）就绪后启动服务：
 
 ```powershell
-.\.venv\Scripts\python.exe bridge.py
+& (Resolve-Path .\.venv\Scripts\python.exe).Path (Resolve-Path .\bridge.py).Path
 ```
+
+在仓库根目录用上述命令启动，确保命令行包含脚本绝对路径。停止时运行 `& (Resolve-Path .\Stop-WeChatBridge.cmd).Path`。只匹配当前会话和本目录脚本的绝对路径，找不到目标会提示并退出。先通知正常退出，等待 8 秒后仅停止仍在运行的目标进程。
+
+媒体提交后无法确认时返回非零状态和 `wx_media_unconfirmed`。请人工核对，不要重放整条消息。`data.segments` 按实际发送计划从 0 编号，分别列出已发、未确认和未发的位置。
 
 运行日志默认保存在 `data/logs/bridge.log`，控制台默认监听 `http://127.0.0.1:23200/`。已部署的实例升级时会自动保留原有的 `config.json` 与消息游标。
 
@@ -85,7 +89,7 @@ py -3 -m venv .venv
 ### 控制台使用与安全机制
 - **双令牌隔离与本机鉴权**：控制台登录令牌（`data/dashboard_token`，ACL 仅授权当前 Windows 用户）与 OneBot `Access Token` 完全独立，切勿将令牌写入命令行历史或公开日志。浏览器登录会话有效期 8 小时，重启进程后自动失效。除本机探活接口 `GET /api/health` 外，其余接口均校验令牌或 `HttpOnly; SameSite=Strict` Cookie，写请求额外强制核验精确 `Origin`、`X-WeChatBridge-Action: 1` 请求头与 JSON 正文。
 - **热更新与重启边界**：保存设置前会自动备份单文件 `config.json.bak` 并原子替换。增减授权群、静态私聊白名单、发图空闲阈值、最小间隔及普通回复避让开关均**即时热生效**（留空 Access Token 会自动保留原密钥）；切换绑定微信号、调整固定身份映射、为新群指定自定义编号或修改 WebSocket 连接参数则需**重启进程**后生效。
-- **授权与账号隔离**：切换绑定微信号会清空原账号授权，身份映射与消息游标均按账号隔离。私聊权限优先级为：**主人 > 动态屏蔽 > 静态私聊白名单 / 动态审批**；移除群白名单后仍保留 SQLite 内的历史群号映射，方便后续重新开启。运行总览页支持一键暂停发图 15 分钟。
+- **授权与账号隔离**：切换绑定微信号会清空原账号授权，身份映射与消息游标均按账号隔离。私聊权限优先级为：**主人 > 动态屏蔽 > 静态私聊白名单 / 动态审批**；移除群白名单后仍保留 SQLite 内的历史群号映射，方便后续重新开启。顶栏支持一键暂停发图和语音 15 分钟。配置写入须携带读取时的 `revision`，冲突返回 409。只有显式使用 `?demo=1` 才会进入只读演示。
 
 ### 可选环境与路径配置
 

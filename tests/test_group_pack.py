@@ -183,11 +183,13 @@ async def test_confirmed_text_before_unknown_image_is_not_retried(monkeypatch):
     bridge = bridge_tests.DeliveryV11Tests().bridge_for(sent=True)
     bridge.inbound[peer_key(bridge, GROUP)] = time.monotonic()
     monkeypatch.setattr(wx_desktop, "check_send_idle", Mock(return_value=(True, "idle")))
-    bridge.deliver_images = AsyncMock(side_effect=TimeoutError)
+    from wx_sender import MediaUnconfirmed
+    bridge.deliver_images = AsyncMock(side_effect=MediaUnconfirmed(5000, "ValueError"))
     request = send_request(bridge, GROUP, [{"type": "text", "data": {"text": "body"}},
                                            {"type": "image", "data": {"file": "base64://AAAA"}}])
     receipt = await bridge.send_action(request)
     assert receipt["retcode"] == 0 and receipt["data"]["wx_partial_delivery"]
+    assert receipt["data"]["message_id"] and receipt["data"]["segments"]["unsent"] == []
     assert receipt["data"]["wx_media_unconfirmed"]
     assert "wx_media_deferred" not in receipt["data"]
     bridge.sender.send.assert_awaited_once()

@@ -61,10 +61,14 @@ def test_cache_commit_reset_key_and_replacement(tmp_path, monkeypatch):
     main.parent.mkdir()
     main.write_bytes(encrypted(1))
     tail = Path(str(main) + "-wal")
+    initial = cache.cache_stats()
     with patch.object(sql, "_decrypt_authenticated", wraps=sql._decrypt_authenticated) as decrypt:
         with ThreadPoolExecutor(4) as pool:
             assert list(pool.map(version, [tmp_path] * 8)) == [1] * 8
         assert decrypt.call_count == 1
+        counts = cache.cache_stats()
+        assert counts["hits"] == initial["hits"] + 7 and counts["misses"] == initial["misses"] + 1
+        assert counts["bytes"] >= 4096
         tail.write_bytes(wal(2, -3))
         assert version(tmp_path) == 2 and decrypt.call_count == 2
         tail.write_bytes(wal(2, 3))
@@ -87,6 +91,7 @@ def test_cache_commit_reset_key_and_replacement(tmp_path, monkeypatch):
         assert set(main.parent.iterdir()) == {main, tail}
         monkeypatch.setattr(cache, "_MAX_BYTES", 1024)
         assert version(tmp_path) == 6 and not cache._cache
+        assert cache.cache_stats()["evictions"] > initial["evictions"] and cache.cache_stats()["bytes"] == 0
 
 
 def test_key_revocation_drops_cache(tmp_path, monkeypatch):
