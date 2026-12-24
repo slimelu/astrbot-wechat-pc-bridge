@@ -661,22 +661,53 @@ def _gamepad_active():
     return _gamepad_packets() != first
 
 
+_foreground_logged = {}
+_foreground_log_lock = Lock()
+
+
+def _foreground_error(reason, steps, error=None):
+    key = reason, error
+    with _foreground_log_lock:
+        now = monotonic()
+        if key in _foreground_logged and now - _foreground_logged[key] < 60:
+            return "foreground_check_error"
+        _foreground_logged[key] = now
+    logging.info("foreground_check_error reason=%s steps=%d error=%s", reason, steps, error)
+    return "foreground_check_error"
+
+
 def _foreground_blocked(target):
+    seen: set[int] = set()
+    try:
+        return _scan_foreground(target, seen)
+    except OSError as exc:
+        return _foreground_error("api_error", max(0, len(seen) - 1),
+                                 getattr(exc, "winerror", None) or type(exc).__name__)
+
+
+def _scan_foreground(target, seen):
     with dpi_context(user32):
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return "screen_locked" if _session_locked() else "foreground_check_error"
+            return "screen_locked" if _session_locked() else _foreground_error("empty_hwnd", 0)
         name, rect = c.create_unicode_buffer(256), w.RECT()
         shell = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
         overlay = 0x00080000 | 0x00000020  # WS_EX_LAYERED | WS_EX_TRANSPARENT
-        # Hidden HWNDs also count (55 steps to the first app on a busy desktop).
-        for depth in range(129):
+        # Depth zero is the foreground. Hidden HWNDs count towards the hop limit.
+        for depth in range(4097):
             if depth:  # Only look behind a click-through foreground overlay.
+                c.set_last_error(0)
                 hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
                 if not hwnd:
+                    error = c.get_last_error()
+                    if error:
+                        return _foreground_error("api_error", depth, error)
                     return None
-                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
-                    continue
+                if hwnd in seen:
+                    return _foreground_error("zorder_cycle", depth)
+            seen.add(hwnd)
+            if depth and (not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd)):
+                continue
             if not user32.GetClassNameW(hwnd, name, len(name)):
                 raise c.WinError(c.get_last_error())
             if name.value in shell or hwnd == target:
@@ -699,7 +730,7 @@ def _foreground_blocked(target):
                     continue
             break
         else:
-            return "foreground_check_error"
+            return _foreground_error("zorder_limit", depth)
         monitor = user32.MonitorFromWindow(hwnd, 2)
         info = MonitorInfo(size=c.sizeof(MonitorInfo))
         if not monitor or not user32.GetMonitorInfoW(monitor, c.byref(info)):
@@ -1399,11 +1430,15 @@ def _recording_capsule(before, after, dpi):
     return None
 
 
-def _voice_db_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0):
-    return _sent_state(reader, chat, own, baseline, checked, minimum_ms)
+VOICE_POST_RELEASE_SETTLE_SEC = 0.45
 
 
-def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *, kind="voice", expected_md5=None):
+def _voice_db_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *, diagnostic=None):
+    return _sent_state(reader, chat, own, baseline, checked, minimum_ms, diagnostic=diagnostic)
+
+
+def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *, kind="voice", expected_md5=None,
+                diagnostic=None):
     local_type = {"gif": 3, "voice": 34, "text": 1, "image": 3, "video": 43, "file": (6 << 32) | 49}[kind]
     type_expr = "m.local_type" if kind == "file" else "(m.local_type & 4294967295)"
     predicate = f"{type_expr}=?"
@@ -1477,8 +1512,11 @@ def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *,
                     if voice is None and (message := payload.node("msg")) is not None:
                         voice = message.find("voicemsg")
                     length = voice.get("voicelength", "") if voice is not None else ""
-                    if re.fullmatch(r"[0-9]{1,6}", length) and int(length) >= minimum_ms:
-                        return True
+                    if re.fullmatch(r"[0-9]{1,6}", length):
+                        if int(length) >= minimum_ms:
+                            return True
+                        if diagnostic is not None:
+                            diagnostic["actual_ms"] = max(diagnostic.get("actual_ms", 0), int(length))
             if pending:
                 unresolved = True
             else:
@@ -1487,17 +1525,28 @@ def _sent_state(reader, chat, own, baseline=None, checked=None, minimum_ms=0, *,
 
 
 def _wait_for_voice_row(reader, chat, own, baseline, minimum_ms=0):
-    deadline = monotonic() + 3.0
+    deadline = monotonic() + 4.5
     checked = {}
-    last = None
+    diagnostic = {}
+    error = last = None
     while monotonic() < deadline:
+        diagnostic.clear()
         try:
-            last = _voice_db_state(reader, chat, own, baseline, checked, minimum_ms)
-        except (OSError, ValueError, sqlite3.Error):
+            last = _voice_db_state(reader, chat, own, baseline, checked, minimum_ms, diagnostic=diagnostic)
+            error = None
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            error = type(exc).__name__
             last = None
         if last is True:
             return True
         sleep(0.10)
+    if error:
+        logging.info("voice_confirm reason=db_read_error error_type=%s", error)
+    elif "actual_ms" in diagnostic:
+        logging.info("voice_confirm reason=voice_duration_short actual_ms=%d minimum_ms=%d",
+                        diagnostic["actual_ms"], minimum_ms)
+    else:
+        logging.info("voice_confirm reason=%s", "voice_row_unresolved" if last is None else "no_new_outbound_voice")
     return last
 
 
@@ -1658,6 +1707,8 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
             raise VoiceGateDeferred("input_active")
         if not _focus_editor(hwnd, edit):
             raise VoiceGateDeferred("editor_unavailable")
+        if monotonic() - entered_at > 0.25:
+            sleep(0.2)
         if not recording_allowed() or user32.GetAsyncKeyState(key) & 0x8000:
             raise VoiceGateDeferred("input_active")
         dpi = user32.GetDpiForWindow(hwnd) or 96
@@ -1742,7 +1793,20 @@ def _record_voice(reader, chat, own, hwnd, window, exact, pid, title, device, pc
                     cancelled = False
         finally:
             capture_manager = None
-            if not worker_stopped(active):
+            restore = True
+            if released and original != hwnd:
+                while True:
+                    try:
+                        restore = fast_allowed() and _gamepad_packets() == baseline_pads
+                    except OSError:
+                        restore = False
+                        break
+                    if not restore:
+                        break
+                    if monotonic() - released_at >= VOICE_POST_RELEASE_SETTLE_SEC:
+                        break
+                    sleep(0.025)
+            if restore and not worker_stopped(active):
                 _restore_window(hwnd, original, above, input_unchanged, target_valid)
 
     logging.info("voice_record phase=%s start=%s pre_ms=%d hold_ms=%d warmup_ms=%d play_ms=%d cancel_cleared=%s",

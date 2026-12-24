@@ -493,7 +493,7 @@ def test_postmessage_focus_recovery_defers_when_unsafe(
     monitor._poll_cursor()
     if activity == "foreground_motion":
         cursor_x += 3
-    wx_sender._fullscreen_busy.return_value = activity == "fullscreen"
+    wx_sender._fullscreen_busy.return_value = "fullscreen_window" if activity == "fullscreen" else False
 
     def sleep(seconds):
         nonlocal cursor_x
@@ -527,7 +527,7 @@ def test_postmessage_focus_recovery_defers_when_unsafe(
     monkeypatch.setattr(wx_sender.time, "sleep", sleep)
     with pytest.raises(wx_sender.SendDeferred) as deferred:
         send()
-    assert deferred.value.code == "input_busy"
+    assert deferred.value.code == ("fullscreen_window" if activity == "fullscreen" else "input_busy")
     assert now[0] - started == pytest.approx(0.0 if activity == "fullscreen" else 8.0)
     assert 42 not in wx_sender._FOCUSED_HWNDS
     desktop.PostMessageW.assert_not_called()
@@ -693,7 +693,7 @@ def test_refocus_maximized_target_still_respects_notification_state(
     else:
         with pytest.raises(wx_sender.SendDeferred) as deferred:
             send()
-        assert deferred.value.code == "input_busy"
+        assert deferred.value.code == ("dnd" if notification == "presentation_mode" else "fullscreen_window")
         desktop.PostMessageW.assert_not_called()
 
 
@@ -1416,7 +1416,7 @@ def test_probe_masks_each_window_name_and_ids(monkeypatch, capsys):
                            ClassName="sample wxid_example_12", IsOffscreen=False)
     probe.show("test", node, 1, 2, "sample")
     out = capsys.readouterr().out
-    assert all(secret not in out for secret in ("unrelated title", "sample", "123", "chatroom", "wxid_example_12"))
+    assert all(secret not in out for secret in ("unrelated title", "sample", "10000012", "chatroom", "wxid_example_12"))
 
 
 def test_restricted_cursor_defers_without_reporting_sensor_failure(postmessage_window, refocus_clock, monkeypatch):

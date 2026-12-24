@@ -105,8 +105,10 @@ def test_native_voice_pcm_duration_limits():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["sent", "deferred", "unknown"])
-async def test_group_record_is_serialized_without_sending_an_at_bubble(monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["sent", "deferred", "unknown", "no_new_outbound_voice",
+                                     "voice_duration_short", "db_read_error", "voice_row_unresolved"])
+async def test_group_record_is_serialized_without_sending_an_at_bubble(monkeypatch, outcome, caplog, tmp_path):
+    caplog.set_level("INFO")
     from wx_voice import VoiceGateDeferred
 
     bridge = bridge_tests.DeliveryV11Tests().bridge_for()
@@ -116,8 +118,40 @@ async def test_group_record_is_serialized_without_sending_an_at_bubble(monkeypat
         assert bridge.send_lock.locked()
         if outcome == "deferred":
             raise VoiceGateDeferred("voice_interrupted")
-        if outcome == "unknown":
-            raise RuntimeError("voice send outcome unknown")
+        if outcome == "sent":
+            return
+        if outcome != "unknown":
+            from contextlib import closing, nullcontext
+            import sqlite3
+            from types import SimpleNamespace
+
+            name = "message/message_0.db"
+            reader = SimpleNamespace(root=tmp_path, shards=lambda: [name], keys={name: None})
+            baseline = {name: (((1, 1), None), 0)}
+            monkeypatch.setattr(wx_desktop, "fingerprint", lambda _: (2, 2))
+            monkeypatch.setattr(wx_desktop, "monotonic", Mock(side_effect=[0, 0, 3.1, 4.6]))
+            monkeypatch.setattr(wx_desktop, "sleep", Mock())
+            with closing(sqlite3.connect(":memory:")) as db:
+                table = wx_desktop.message_table(GROUP)
+                db.executescript(f"""CREATE TABLE {table} (local_id, local_type, real_sender_id, message_content, compress_content);
+                    CREATE TABLE Name2Id (user_name);
+                    INSERT INTO Name2Id VALUES('private-sender');""")
+                if outcome == "voice_duration_short":
+                    db.execute(f"""INSERT INTO {table} VALUES(1,34,1,'<voicemsg voicelength="1100"/>',NULL)""")
+                if outcome == "voice_row_unresolved":
+                    db.execute(f"INSERT INTO {table} VALUES(1,34,1,'<voicemsg/>',NULL)")
+                if outcome == "db_read_error":
+                    db.close()
+                monkeypatch.setattr(wx_desktop, "snapshot", lambda *_: nullcontext(db))
+                assert wx_desktop._wait_for_voice_row(reader, GROUP, "private-sender", baseline, 4240) is not True
+            assert any(r.levelname == "INFO" and f"voice_confirm reason={outcome}" in r.getMessage()
+                       for r in caplog.records)
+            assert "private-sender" not in caplog.text and GROUP not in caplog.text
+            if outcome == "voice_duration_short":
+                assert "actual_ms=1100 minimum_ms=4240" in caplog.text
+            if outcome == "db_read_error":
+                assert "error_type=ProgrammingError" in caplog.text
+        raise RuntimeError("voice send outcome unknown")
 
     native = AsyncMock(side_effect=deliver)
     monkeypatch.setattr(bridge, "deliver_voice", native)
@@ -159,7 +193,7 @@ async def test_bridge_preserves_full_voice_worker_budget(monkeypatch, remaining,
     if starts:
         await bridge.deliver_voice(GROUP, b"wav", 100 + remaining, lambda: True)
         bridge.sender.run_worker.assert_awaited_once()
-        assert bridge.sender.run_worker.await_args.args[-1] == 112
+        assert bridge.sender.run_worker.await_args.args[-1] == 110
         assert bridge.sender.run_worker.await_args.kwargs["timeout"] == 36
     else:
         with pytest.raises(VoiceGateDeferred, match="voice_window_expiring"):
@@ -246,15 +280,18 @@ def test_tagged_raw_keyboard_packet_cannot_hide_a_real_key(monkeypatch, tmp_path
     assert wx_desktop._send_keys([(0xA5, 1), (0xA5, 3)], [])
 
 
-@pytest.mark.parametrize("scenario", ["complete", "retry_up", "unknown_up", "interrupted", "unobserved", "capture_lost", "no_frame", "expired", "late_gate", "before_focus"])
+@pytest.mark.parametrize("scenario", ["slow_focus", "post_input", "post_switch", "post_pad_error", "complete", "retry_up", "unknown_up", "interrupted", "unobserved", "capture_lost", "no_frame", "expired", "late_gate", "before_focus"])
 def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch, scenario):
     from types import SimpleNamespace
     from wx_voice import VoiceDevice, VoiceGateDeferred
 
     clock, held, stamp = 100.0, [], [1]
     releases = []
+    restored = []
+    foreground = [20]
+    monkeypatch.setattr(wx_desktop, "_restore_window", lambda *_: restored.append(clock))
     capturing = [scenario != "unobserved"]
-    desktop = SimpleNamespace(GetForegroundWindow=lambda: 10, GetWindow=lambda *_: 0,
+    desktop = SimpleNamespace(GetForegroundWindow=lambda: foreground[0], GetWindow=lambda *_: 0,
                               GetDpiForWindow=lambda _: 96, GetAsyncKeyState=lambda _: 0,
                               PostMessageW=Mock(return_value=True))
     monkeypatch.setattr(wx_desktop, "user32", desktop)
@@ -278,10 +315,24 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
     def sleep(seconds):
         nonlocal clock
         clock += seconds
+        if releases and scenario == "post_input":
+            stamp[0] += 1
+        if releases and scenario == "post_switch":
+            foreground[0] = 30
+
+    def activate(*_):
+        foreground[0] = 10
+        if scenario == "slow_focus":
+            sleep(0.3)
+        return True
+
+    monkeypatch.setattr(wx_desktop, "_activate_window", activate)
 
     def keys(events, pressed):
         if events[0][1] & 2:
             releases.append(clock)
+            if scenario == "post_pad_error":
+                wx_desktop._gamepad_packets.side_effect = OSError("pad unavailable")
             if scenario == "unknown_up":
                 held.clear()  # Simulate a delivered key-up with an indeterminate API result.
                 raise OSError("unknown key-up result")
@@ -289,9 +340,13 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
                 raise OSError("temporary key-up failure")
             expected_hold = {"complete": 118.45, "retry_up": 118.45, "no_frame": 118.45, "interrupted": 101,
                              "unobserved": 101.2, "capture_lost": 101, "late_gate": 101}
-            assert clock >= expected_hold[scenario]
+            assert clock >= expected_hold.get(scenario, 118.45)
             pressed.clear()
         else:
+            if scenario == "slow_focus":
+                assert clock >= 100.5
+            elif scenario == "complete":
+                assert clock < 100.2
             pressed.append(events[0][0])
         held[:] = pressed
         return True
@@ -337,11 +392,16 @@ def test_voice_requires_recording_evidence_and_holds_until_full_pcm(monkeypatch,
         with pytest.raises(VoiceGateDeferred, match="input_active"):
             wx_desktop._record_voice(*args)
         edit.SetFocus.assert_not_called()
-    elif scenario in {"complete", "no_frame", "retry_up"}:
+    elif scenario in {"complete", "no_frame", "retry_up", "slow_focus", "post_input", "post_switch", "post_pad_error"}:
         assert wx_desktop._record_voice(*args) is True
         desktop.PostMessageW.assert_not_called()
+        wx_desktop._wait_for_voice_row.assert_called_once()
         assert wx_desktop._wait_for_voice_row.call_args.args[-1] == 12600
         assert len(releases) == (2 if scenario == "retry_up" else 1)
+        if scenario.startswith("post_"):
+            assert not restored and clock - releases[-1] < 0.1
+        else:
+            assert len(restored) == 1 and 0.45 <= restored[0] - releases[-1] < 0.49
     elif scenario == "unknown_up":
         assert wx_desktop._record_voice(*args) is True
         assert len(releases) == 3
@@ -1047,3 +1107,130 @@ def test_wave_driver_loss_does_not_poison_next_playback(monkeypatch, result):
     assert v.play_voice_pcm(None, b"", lambda: True)
     winmm.waveOutClose.assert_called_once_with(7)
     assert not v._wave_residuals
+
+
+@pytest.mark.parametrize("channels", [1, 2, 6])
+def test_voice_stereo_preshape(channels, monkeypatch):
+    import io
+    import math
+    import struct
+    import wave
+    import wx_voice
+
+    source = io.BytesIO()
+    with wave.open(source, "wb") as wav:
+        wav.setparams((channels, 2, 44100, 0, "NONE", "not compressed"))
+        cycle = [int(6000 * math.sin(2 * math.pi * i / 100)) for i in range(100)]
+        wav.writeframes(b"".join(struct.pack("<" + "h" * channels, value,
+                                             *([0] * (channels - 1))) for value in cycle) * 882)
+    run = Mock(wraps=wx_voice.subprocess.run)
+    monkeypatch.setattr(wx_voice.subprocess, "run", run)
+    pcm, seconds = wx_voice.load_voice_pcm(source.getvalue(), rate=48000, channels=2)
+    assert run.call_count == 1
+    args = run.call_args.args[0]
+    chain = args[args.index("-af") + 1]
+    assert "highpass=f=80,lowpass=f=5500:p=2" in chain
+    assert "alimiter=limit=0.8:level=0:latency=1" in chain
+    assert ("pan=stereo|c0=c0|c1=c0" in chain) == (channels == 1)
+    if channels == 1:
+        assert chain == ("aresample=48000:ochl=mono,highpass=f=80,lowpass=f=5500:p=2,"
+                         "acompressor=threshold=0.25:ratio=1.4:attack=8:release=100,"
+                         "alimiter=limit=0.8:level=0:latency=1,pan=stereo|c0=c0|c1=c0")
+    assert seconds == 2 and len(pcm) == 384000
+    samples = memoryview(pcm).cast("h")
+    assert max(samples[::2]) > (5500 if channels == 1 else 500)
+    if channels == 1:
+        assert samples[::2] == samples[1::2]
+    else:
+        assert not any(samples[1::2])
+
+
+@pytest.mark.parametrize("raw", [b"", b"invalid audio", b"RIFF",
+                                 b"RIFF\x0c\0\0\0WAVEJUNK\xff\xff\xff\x7f"])
+def test_invalid_stereo_voice(raw):
+    from wx_voice import VoiceGateDeferred, load_voice_pcm
+
+    with pytest.raises(VoiceGateDeferred, match="voice_source_unavailable"):
+        load_voice_pcm(raw, rate=48000, channels=2)
+
+
+def test_voice_failed_probe_keeps_stereo_and_pads_odd_frames(monkeypatch):
+    import subprocess
+    import wx_voice
+    import wx_media
+
+    monkeypatch.setattr(wx_media, "ffmpeg_executable", lambda: "fixture")
+    result = subprocess.CompletedProcess([], 0, bytes(391212))
+    run = Mock(side_effect=[subprocess.TimeoutExpired("fixture", 2), result])
+    monkeypatch.setattr(wx_voice.subprocess, "run", run)
+    pcm, duration = wx_voice.load_voice_pcm(b"opaque", rate=48000, channels=2)
+    args = run.call_args.args[0]
+    assert "ochl=stereo" in args[args.index("-af") + 1]
+    assert len(pcm) == 391216 and duration == len(pcm) / 192000
+
+    assert run.call_args_list[0].kwargs["timeout"] == 1.5
+
+
+@pytest.mark.parametrize("fmt,codec", [("wav", "pcm_f32le"), ("mp3", "libmp3lame"), ("ogg", "libvorbis")])
+def test_voice_mono_probe(fmt, codec, monkeypatch):
+    import subprocess
+    import wx_media
+    import wx_voice
+
+    raw = subprocess.run(
+        [wx_media.ffmpeg_executable(), "-v", "error", "-f", "lavfi", "-i",
+         "sine=frequency=440:duration=1", "-ac", "1", "-c:a", codec, "-f", fmt, "pipe:1"],
+        stdout=subprocess.PIPE, check=True, timeout=5,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ).stdout
+    run = Mock(wraps=subprocess.run)
+    monkeypatch.setattr(subprocess, "run", run)
+    pcm, _ = wx_voice.load_voice_pcm(raw, channels=2)
+    assert run.call_count == 2
+    probe = run.call_args_list[0].args[0]
+    assert probe[probe.index("-frames:a") + 1] == "1"
+    args = run.call_args.args[0]
+    assert "pan=stereo|c0=c0|c1=c0" in args[args.index("-af") + 1]
+    samples = memoryview(pcm).cast("h")
+    assert samples[::2] == samples[1::2] and max(samples) > 3500
+
+
+def test_voice_independent_stereo():
+    import io
+    import math
+    import struct
+    import wave
+    import wx_voice
+
+    source = io.BytesIO()
+    with wave.open(source, "wb") as wav:
+        wav.setparams((2, 2, 24000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"".join(struct.pack("<hh", int(3000 * math.sin(math.tau * i / 60)),
+                                             int(6000 * math.sin(math.tau * i / 30)))
+                                 for i in range(60)) * 400)
+    pcm, _ = wx_voice.load_voice_pcm(source.getvalue(), channels=2)
+    samples = memoryview(pcm).cast("h")[4800:43200]
+    left, right = samples[::2], samples[1::2]
+    assert 2800 < max(left) < 3200 and 5600 < max(right) < 6400
+    assert sum(x * y for x, y in zip(left, right)) / len(left) == pytest.approx(0, abs=10000)
+
+
+@pytest.mark.parametrize("budget,elapsed", [(10, 1.5), (1, 1)])
+def test_voice_shared_deadline(monkeypatch, budget, elapsed):
+    import subprocess
+    import wx_voice
+    import wx_media
+
+    monkeypatch.setattr(wx_media, "ffmpeg_executable", lambda: "fixture")
+    monkeypatch.setattr(wx_voice, "monotonic", Mock(side_effect=[0, 0, elapsed]))
+    run = Mock(side_effect=[subprocess.TimeoutExpired("fixture", elapsed),
+                            subprocess.CompletedProcess([], 0, bytes(8))])
+    monkeypatch.setattr(subprocess, "run", run)
+    if budget == elapsed:
+        with pytest.raises(wx_voice.VoiceGateDeferred, match="voice_source_unavailable"):
+            wx_voice.load_voice_pcm(b"opaque", channels=2, timeout=budget)
+        assert run.call_count == 1
+    else:
+        wx_voice.load_voice_pcm(b"opaque", channels=2, timeout=budget)
+        assert run.call_args.kwargs["timeout"] == budget - elapsed
+    assert run.call_args_list[0].kwargs["timeout"] == min(1.5, budget)

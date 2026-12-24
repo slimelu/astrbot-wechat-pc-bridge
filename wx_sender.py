@@ -98,6 +98,11 @@ class SendDeferred(SendFailure):
         self.code = code
 
 
+class RefocusBlocked(SendDeferred):
+    """Raised only before the first focus click, never after typing."""
+    window = None
+
+
 _ENUM_WINDOW = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 user32.EnumWindows.argtypes = [_ENUM_WINDOW, w.LPARAM]
 user32.ShowWindow.argtypes = [w.HWND, c.c_int]
@@ -316,16 +321,40 @@ def _post_click(hwnd, x, y):
             raise SendFailure("PostMessageW 点击失败")
 
 
-def _fullscreen_busy(target=None):
+def _fullscreen_busy(target=None, *, report_lock=False):
     import wx_desktop
 
     try:
-        blocked = wx_desktop._notification_blocked()
-        if blocked == "screen_locked":  # Background text uses the confirmed session idle tick.
-            return False
-        return bool(blocked or wx_desktop._foreground_blocked(target))
-    except OSError:
-        return True
+        reason = wx_desktop._notification_blocked() or wx_desktop._foreground_blocked(target)
+        if reason == "screen_locked":  # Ordinary background text uses the confirmed idle tick.
+            return reason if report_lock else False
+        if reason == "fullscreen_d3d":
+            return "fullscreen_window"
+        if reason in ("presentation_mode", "dnd"):
+            return "dnd"
+        return reason or False
+    except OSError as exc:
+        return wx_desktop._foreground_error("api_error", 0, getattr(exc, "winerror", None) or type(exc).__name__)
+
+
+def refocus_status(window):
+    import wx_desktop
+
+    hwnd, pid, title = window
+    try:
+        if (not window_matches(user32, hwnd, pid, title) or user32.IsIconic(hwnd)
+                or not user32.IsWindowVisible(hwnd)):
+            return "window_missing"
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return "screen_locked" if wx_desktop._desktop_locked(confirmed=True) else "foreground_check_error"
+        if fg == hwnd and (not _idle_for_post(hwnd) or not wx_desktop._keyboard_idle(3.0)):
+            return "input_busy"
+        return _fullscreen_busy(hwnd, report_lock=True)
+    except WindowMissing:
+        return "window_missing"
+    except (SendFailure, OSError):
+        return "foreground_check_error"
 
 
 def _window_above(hwnd, ref_hwnd):
@@ -401,17 +430,38 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
         raise SendDeferred(reason, "input_busy")
 
     def can_refocus() -> int | None:
-        fg = observe_foreground()
-        busy = bool(fg and _fullscreen_busy(hwnd))
-        if observe_foreground() != fg:
-            return None
-        if busy:
-            defer_refocus("全屏或免打扰中，暂缓后台输入框重聚")
-        if wx_desktop._desktop_locked(confirmed=True):
-            if wx_desktop._typing_or_click_idle(3.0, locked=True) and observe_foreground() == fg:
-                return fg or 0  # NULL HWND is valid on the confirmed lock screen.
-            return None
-        if not fg or not wx_desktop._typing_or_click_idle(3.0):
+        deadline = min(wait_until, getattr(active, "deadline", None) or wait_until)
+        for attempt in range(3):
+            if attempt:
+                if not active() or not target_valid():
+                    return None
+                if time.monotonic() + 0.12 >= deadline:
+                    raise SendDeferred("无法确认前台窗口状态", "foreground_check_error")
+                time.sleep(0.12)
+                if not active() or not target_valid():
+                    return None
+                if time.monotonic() >= deadline:
+                    raise SendDeferred("无法确认前台窗口状态", "foreground_check_error")
+            fg = observe_foreground()
+            busy = fg and _fullscreen_busy(hwnd)
+            locked = wx_desktop._desktop_locked(confirmed=True)
+            idle = (wx_desktop._typing_or_click_idle(3.0, locked=True) if locked
+                    else wx_desktop._typing_or_click_idle(3.0))
+            if observe_foreground() != fg:
+                return None
+            if busy in ("fullscreen_window", "dnd"):
+                raise RefocusBlocked("全屏或免打扰中，暂缓后台输入框重聚", busy)
+            if attempt and not fg and not locked:
+                busy = wx_desktop._foreground_error("empty_hwnd", 0)
+            if not busy:
+                break
+            if busy != "foreground_check_error" or attempt == 2:
+                raise SendDeferred("无法确认前台窗口状态", "foreground_check_error")
+        if locked:
+            if getattr(active, "refocus", False):
+                raise SendDeferred("已锁屏", "screen_locked")
+            return (fg or 0) if idle else None  # Confirmed lock screen only.
+        if not fg or not idle:
             return None
         if fg == hwnd and not wx_desktop._keyboard_idle(3.0):
             return None
@@ -478,7 +528,7 @@ def _send_postmessage(root, hwnd, text, active, target_valid, target_ready, need
                 _focus_attempts[hwnd][touched] = click_stamp, True
         if not can_click:
             defer_refocus("键鼠正忙或菜单打开，暂缓后台发送")
-        if worker_stopped(active):
+        if not active() or not target_valid() or worker_stopped(active):
             return False
         _post_click(hwnd, x, y)
         settle_until = time.monotonic() + 0.12
@@ -545,8 +595,7 @@ def _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
             logging.warning("后台输入期间发送窗口已过期，已停止输入")
             return False
         if not input_still_safe():
-            raise SendFailure(f"目标窗口正在使用，已停止后台输入 typed={typed} "
-                              f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
+            raise SendDeferred(f"目标窗口正在使用，已停止后台输入 typed={typed}", "input_busy")
         if worker_stopped(active):
             return False
         if not user32.PostMessageW(hwnd, 0x0102, unit, 1):
@@ -564,8 +613,7 @@ def _type_and_submit(hwnd, clean, active, target_valid, touched, need_click):
         logging.warning("后台输入后发送窗口已过期，已跳过回车")
         return False
     if not input_still_safe():
-        raise SendFailure(f"目标窗口正在使用，已跳过后台回车 typed={typed} "
-                          f"hwnd={hwnd} fg={user32.GetForegroundWindow()} need_click={need_click}")
+        raise SendDeferred(f"目标窗口正在使用，已跳过后台回车 typed={typed}", "input_busy")
     submitting = getattr(active, "submitting", None)
     if submitting is not None and not submitting(lambda: not touched.is_set()):
         rollback_typed()
@@ -772,11 +820,13 @@ def check_restored(selected, restored, title):
                            and _CHAT_WINDOW_CLASS.fullmatch(window.ClassName or "") is not None)))
 
 
-def send_uia(root, group, title, text, active, *, restored=None):
+def send_uia(root, group, title, text, active, *, restored=None, refocus=False):
     with auto.UIAutomationInitializerInThread():
         selected = find_group_window(root, group, title)
         if restored is not None and not check_restored(selected, restored, title):
             _invalidate_account_pids(root)
+            if refocus:
+                raise SendDeferred("目标窗口已变更", "window_missing")
             return False
         hwnd, window, exact = selected
         pid = window.ProcessId
@@ -789,12 +839,13 @@ def send_uia(root, group, title, text, active, *, restored=None):
             return False
 
         def target_valid():
-            if window_matches(user32, hwnd, pid, title):
+            if (window_matches(user32, hwnd, pid, title)
+                    and (not refocus or user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd))):
                 return True
             _invalidate_account_pids(root)
             return False
 
-        if "\n" in text:
+        if "\n" in text and not refocus:
             import wx_desktop
             try:
                 result = wx_desktop.try_multiline(hwnd, window, exact, text, active, target_valid)
@@ -802,8 +853,12 @@ def send_uia(root, group, title, text, active, *, restored=None):
                 return False  # Never reopen and replay an interrupted paste.
             if result is not None or active.submitted.is_set() or not active():
                 return bool(result)
-        return send_postmessage(root, hwnd, text, active,
-                                target_valid=target_valid, target_ready=target_ready)
+        try:
+            return send_postmessage(root, hwnd, text, active,
+                                    target_valid=target_valid, target_ready=target_ready)
+        except RefocusBlocked as exc:
+            exc.window = hwnd, pid, title
+            raise
 
 
 class Sender:
@@ -842,24 +897,48 @@ class Sender:
         async with self.lock:
             return await self.send_locked(group, title, text, until, sanitized=sanitized, guard=guard)
 
-    async def send_locked(self, group, title, text, until, *, sanitized=False, guard=None):
+    async def send_locked(self, group, title, text, until, *, sanitized=False, guard=None,
+                          allow_wait=False, resume=None, wait_until=None):
         self.last_deferral = None
         if not sanitized:
             text = sanitize_outbound(text)
         text = text.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "\r\n")
-        if not text or not await self.pace(group, until) or guard and not guard():
+        already_paced = resume is not None and allow_wait
+        if not text or (not already_paced and not await self.pace(group, until)) or guard and not guard():
+            if wait_until is not None and time.monotonic() >= wait_until:
+                self.last_error, self.last_deferral = "全屏等待到期", "fullscreen_wait_expired"
+                return False
             self.last_error = "消息为空、已过期或授权已变更"
             return False
         if self.worker_busy():
             return self.record_send_result(False, "上次微信调用仍在返回")
+        waiting = False
         try:
             if callable(title):
                 resolve_title, access_guard = title, guard
                 title = resolve_title()
                 guard = lambda: (access_guard is None or access_guard()) and resolve_title() == title
-            sent = await self.run_worker(self.send_with_recovery, until, self.root, group, title, text, guard=guard)
+            worker = self.send_with_recovery
+            if resume:
+                # Never reopen, switch windows or fall back to a clipboard paste on wake.
+                if title != resume[2]:
+                    raise SendDeferred("目标窗口已变更", "window_missing")
+                def worker(root, chat, title, body, active):
+                    active.target = self.reader, chat
+                    active.refocus = True
+                    if not allow_wait and (status := refocus_status(resume)):
+                        raise SendDeferred("分段重聚条件失效", status)
+                    try:
+                        return self.worker(root, chat, title, body, active, restored=resume[:2], refocus=True)
+                    except WindowMissing as exc:
+                        raise SendDeferred("目标窗口已关闭", "window_missing") from exc
+            sent = await self.run_worker(worker, until, self.root, group, title, text,
+                                         guard=guard, wait_until=wait_until)
             return self.record_send_result(sent)
         except SendDeferred as exc:
+            if allow_wait and isinstance(exc, RefocusBlocked) and exc.window is not None:
+                waiting = True
+                raise
             self.last_error = str(exc)
             self.last_deferral = exc.code
             logging.info("微信发送避让 (%s)", exc.code)
@@ -871,7 +950,8 @@ class Sender:
         except Exception as exc:
             return self.record_send_result(False, f"微信发送异常 ({type(exc).__name__})")
         finally:
-            self.last[group] = time.monotonic()
+            if not waiting:
+                self.last[group] = time.monotonic()
 
     def ensure_window(self, root, chat, title, active, *, text_send=False):
         import wx_desktop
@@ -918,6 +998,7 @@ class Sender:
         def ready():
             return active() and (not text or wx_desktop._keyboard_idle(_TEXT_REOPEN_IDLE))
 
+        ready.deadline = getattr(active, "deadline", None)
         ready.media_idle_sec = active.media_idle_sec
         ready.target, ready.stopped = active.target, active.stopped
         ready.submitting, ready.submitted = active.submitting, active.submitted
@@ -960,7 +1041,7 @@ class Sender:
             return True
         return False
 
-    async def run_worker(self, worker, until, *args, guard=None, timeout=None):
+    async def run_worker(self, worker, until, *args, guard=None, timeout=None, wait_until=None):
         """Run one desktop operation while the caller holds lock."""
         timeout = self.timeout if timeout is None else timeout
         stopped, deadline = threading.Event(), min(until, time.monotonic() + timeout)
@@ -969,6 +1050,9 @@ class Sender:
 
         def active():
             return not stopped.is_set() and time.monotonic() < deadline and (guard is None or guard())
+
+        def expired_before_submit():
+            return wait_until is not None and not submitted.is_set() and time.monotonic() >= wait_until
 
         def submitting(ready=None):
             nonlocal submitted_at
@@ -984,6 +1068,7 @@ class Sender:
             if not task.cancelled():
                 task.exception()  # Also collect failures after a caller timeout.
 
+        active.deadline = deadline
         active.stopped = stopped.is_set
         active.submitting = submitting
         active.submitted = submitted
@@ -992,6 +1077,8 @@ class Sender:
         self.pending.add_done_callback(finished)
         try:
             result = await asyncio.wait_for(asyncio.shield(self.pending), timeout)
+            if not result and expired_before_submit():
+                raise SendDeferred("全屏等待到期", "fullscreen_wait_expired")
             if worker == self.send_images_with_recovery and submitted.is_set() and not result[0]:
                 raise MediaUnconfirmed(round((time.monotonic() - submitted_at) * 1000))
             return result
@@ -999,6 +1086,8 @@ class Sender:
             raise
         except Exception as exc:
             stopped.set()
+            if isinstance(exc, TimeoutError) and expired_before_submit():
+                raise SendDeferred("全屏等待到期", "fullscreen_wait_expired") from exc
             if submitted.is_set():
                 logging.warning("后台消息提交后工作线程异常，发送结果待确认")
                 if worker == self.send_images_with_recovery:

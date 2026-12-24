@@ -16,7 +16,8 @@ from uuid import uuid4
 import re
 import time
 from collections import OrderedDict, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from weakref import WeakValueDictionary
 from time import monotonic
 from typing import NamedTuple
 
@@ -40,6 +41,8 @@ from onebot_text import redact_links
 
 _temp = os.environ.get("WECHAT_BRIDGE_ATTACHMENT_DIR")
 ATTACHMENT_DIR = Path(_temp).resolve() if _temp else wx_media.DATA / "tmp/outbound_media"
+FULLSCREEN_WAIT = 90.0
+REFOCUS_POLL = 0.25
 
 
 def local_path(source):
@@ -159,6 +162,8 @@ class Bridge:
             sender.reader = reader
         self.ws, self.cache = None, OrderedDict()
         self.send_lock = sender.lock if isinstance(sender, Sender) else asyncio.Lock()
+        self.peer_locks = WeakValueDictionary()
+        self.delivering = 0
         self.inbound, self.pending_mentions = {}, {}
         self.image_notices = OrderedDict()
         self.health = StatusExporter()
@@ -227,12 +232,14 @@ class Bridge:
 
     async def send_system(self, owner, text, notice):
         try:
-            if notice is not None and not self.ids.db.execute(
-                    "SELECT 1 FROM private_acl WHERE short_id=? AND status='pending' AND notified_at=0",
-                    (notice,)).fetchone():
-                return
-            started = monotonic()
-            sent = await self.sender.send(owner, self.group_title(owner), redact_links(text), started + 20)
+            key = "private", self.ids.to_num("user", owner)
+            async with self.peer_locks.setdefault(key, asyncio.Lock()):
+                if notice is not None and not self.ids.db.execute(
+                        "SELECT 1 FROM private_acl WHERE short_id=? AND status='pending' AND notified_at=0",
+                        (notice,)).fetchone():
+                    return
+                started = monotonic()
+                sent = await self.sender.send(owner, self.group_title(owner), redact_links(text), started + 20)
             if sent and notice is not None:
                 with self.ids.db:
                     self.ids.db.execute(
@@ -376,7 +383,7 @@ class Bridge:
         if action == "get_login_info":
             return self.user(self.c["bot_wxid"])
         if action == "get_version_info":
-            return dict(app_name="WeChatBridge", app_version="1.6.0", protocol_version="v11")
+            return dict(app_name="WeChatBridge", app_version="1.7.0", protocol_version="v11")
         if action == "get_status":
             return self.voice_status()
         if action == "get_friend_list":
@@ -1331,6 +1338,8 @@ class Bridge:
                 if not isinstance(params, dict):
                     raise ValueError("invalid params")
                 if action in SEND:
+                    if queue.maxsize and queue.qsize() + self.delivering >= queue.maxsize:
+                        raise asyncio.QueueFull
                     queue.put_nowait(self.queue_send({**request, "params": params}))
                     continue
                 group = self.peer("group", int(params.get("group_id") or 0))
@@ -1457,8 +1466,26 @@ class Bridge:
         request = queued.request if queued else request
         echo = request.get("echo")
         started = queued.arrived if queued else monotonic()
+        resume = None
         try:
-            return await self.send_chain(queued or self.queue_send(request))
+            queued = queued or self.queue_send(request)
+            key = send_target(request["action"], request["params"])
+            peer_lock = self.peer_locks.setdefault(key, asyncio.Lock())
+            if "wx_notice_deadline_mono" in request["params"] and (peer_lock.locked() or self.send_lock.locked()):
+                raise SendDeferred("通知无法排队", "input_busy")
+            async with peer_lock:
+                while True:
+                    try:
+                        return await self.send_chain(queued, resume)
+                    except wx_sender.RefocusBlocked as blocked:
+                        if resume is None:
+                            logging.info("微信文字等待重聚 reason=%s", blocked.code)
+                            resume = blocked.window, blocked.code
+        except SendDeferred as exc:
+            reason = f"{resume[1]}: {exc.code}" if resume else exc.code
+            logging.info("微信文字已放弃 reason=%s", reason)
+            self.record_flow("out", "text", started, 1500, code=exc.code)
+            return dict(response(echo, 1500, {}, reason), wording=reason)
         except PermissionError:
             result = response(echo, 1403, message="conversation, recall, window or rate policy")
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -1568,7 +1595,7 @@ class Bridge:
         if deadline > until:
             raise VoiceGateDeferred("voice_window_expiring")
         # Reserve time for the capsule, virtual-cable drain, release and database check.
-        latest_start = deadline - duration - 6.0
+        latest_start = deadline - duration - 8.0
         try:
             sent = await sender.run_worker(sender.send_voice_with_recovery, deadline, self.reader, chat, title,
                                            self.c["bot_wxid"], pcm,
@@ -1661,7 +1688,63 @@ class Bridge:
         blocked = "manual_pause" if paused else None if idle else reason
         return delivery_plan(planned_chain, idle, reason, nickname=nickname), blocked
 
-    async def send_chain(self, queued):
+    @asynccontextmanager
+    async def _send_slot(self, resume, deadline, guard):
+        if resume is None:
+            async with self.send_lock:
+                yield
+            return
+
+        def check():
+            if monotonic() >= deadline:
+                raise SendDeferred("全屏等待到期", "fullscreen_wait_expired")
+            if self.images_paused():
+                raise SendDeferred("已暂停", "manual_pause")
+            if not guard():
+                raise PermissionError
+
+        errors = 0
+
+        async def ready():
+            nonlocal errors
+            check()
+            remaining = deadline - monotonic()
+            timer = asyncio.timeout(min(1.0, remaining))
+            try:
+                async with timer:
+                    status = await asyncio.to_thread(wx_sender.refocus_status, resume[0])
+            except (TimeoutError, OSError) as exc:
+                # Windows timers may fire one clock tick before monotonic() reaches the deadline.
+                if timer.expired() and remaining <= 1.0:
+                    raise SendDeferred("全屏等待到期", "fullscreen_wait_expired") from exc
+                check()
+                status = "foreground_check_error"
+            check()
+            errors = errors + 1 if status == "foreground_check_error" else 0
+            if 0 < errors < 3:
+                return False
+            if status in ("fullscreen_window", "dnd"):
+                return False
+            if status:
+                raise SendDeferred("重聚条件失效", status)
+            return True
+
+        while True:
+            if await ready():
+                try:
+                    async with asyncio.timeout(min(REFOCUS_POLL, deadline - monotonic())):
+                        await self.send_lock.acquire()
+                except TimeoutError:
+                    continue
+                try:
+                    if await ready():
+                        yield
+                        return
+                finally:
+                    self.send_lock.release()
+            await asyncio.sleep(min(REFOCUS_POLL, max(0, deadline - monotonic())))
+
+    async def send_chain(self, queued, resume=None):
         request, arrived, inbound, generation = queued
         action, params, echo = request["action"], request["params"], request.get("echo")
         key = kind, peer = send_target(action, params)
@@ -1688,6 +1771,8 @@ class Bridge:
         cron = params.get("wx_proactive_source") == "cron"
         if not cron:
             chain = [s for s in chain if s["type"] in {"text", "at", "reply", "face", "image", "record", "file", "video"}]
+        pure_text = (action not in FORWARD and bool(chain)
+                     and all(s["type"] in {"text", "at", "reply", "face"} for s in chain))
         records = [s for s in chain if s["type"] == "record"]
         source = (records[0]["data"].get("file") or records[0]["data"].get("url")) if records else None
         if records and (not isinstance(source, str)
@@ -1725,7 +1810,14 @@ class Bridge:
 
         window = self.c.get("reply_window_sec", 180)
         until = (arrived if cron else inbound) + window
-        async with self.send_lock:
+        notice = "wx_notice_deadline_mono" in params
+        if notice:
+            deadline = params["wx_notice_deadline_mono"]
+            if not pure_text or type(deadline) not in (int, float) or not 0 < deadline <= arrived + 8:
+                raise ValueError("invalid notice deadline")
+            until = min(until, deadline)
+        wait_until = min(until, arrived + FULLSCREEN_WAIT)
+        async with self._send_slot(resume, wait_until, guard):
             now = monotonic()
             if (now >= until or not guard() or not self.allowed_peer(*key)
                     or any((event := self.event(mid)) is not None and self.event_peer(event) != key for mid in replies)
@@ -1788,6 +1880,11 @@ class Bridge:
                     deferred, notice_key = why, (key, turn)
 
             async def send_part(item):
+                if resume:
+                    if monotonic() >= wait_until:
+                        raise SendDeferred("全屏等待到期", "fullscreen_wait_expired")
+                    if self.images_paused():
+                        raise SendDeferred("已暂停", "manual_pause")
                 if not guard() or monotonic() >= until:
                     raise PermissionError
                 if mid is None and not records:
@@ -1806,7 +1903,15 @@ class Bridge:
                     real_sender = isinstance(self.sender, Sender)
                     send = self.sender.send_locked if real_sender else self.sender.send
                     title = (lambda: self.group_title(chat)) if real_sender else self.group_title(chat)
-                    sent = await send(chat, title, text, deadline, sanitized=True, guard=guard if "\n" in text else text_guard)
+                    options = {}
+                    active = guard if "\n" in text else text_guard
+                    if real_sender and pure_text:
+                        options["allow_wait"] = mid is None and not notice
+                        if resume:
+                            deadline = min(deadline, wait_until)
+                            active = lambda: not self.images_paused() and text_guard()
+                            options.update(resume=resume[0], wait_until=wait_until)
+                    sent = await send(chat, title, text, deadline, sanitized=True, guard=active, **options)
                     self.health.changed.set()
                     if not sent:
                         if real_sender and self.sender.last_deferral:
@@ -1845,6 +1950,11 @@ class Bridge:
                             data["message_id"] = mid
                         return response(echo, 1500, data, "input_busy")
                     defer(item, str(exc))
+                except wx_sender.RefocusBlocked as exc:
+                    if mid is None:
+                        raise  # Only untouched text may release the send lock to wait.
+                    failure = exc
+                    break
                 except wx_sender.MediaUnconfirmed as exc:
                     unconfirmed = exc
                     uncertain_index = position
@@ -1899,28 +2009,68 @@ class Bridge:
                     code = 1500
             if failure is not None or mid is None:
                 code = 1403 if isinstance(failure, PermissionError) else 1500
+            deferred_code = failure.code if isinstance(failure, SendDeferred) else None
+            if pure_text and failure is not None and mid is not None:
+                # A failed OneBot receipt would discard already confirmed text upstream.
+                code = 0
+                deferred_code = deferred_code or "delivery_failed"
+                uncertain = [] if isinstance(failure, (SendDeferred, PermissionError)) else [position]
+                data.update(wx_partial_delivery=True, segments={
+                    "sent": delivered, "unconfirmed": uncertain,
+                    "unsent": list(range(position + len(uncertain), len(plan)))})
+                logging.warning("微信文字部分送达，停止后续分段，不重放 sent=%d total=%d reason=%s",
+                                len(delivered), len(plan), deferred_code)
+            elif resume and code:
+                logging.info("微信文字已放弃 reason=%s: %s", resume[1], deferred_code or "delivery_failed")
+            elif resume:
+                deferred_code = resume[1]
+                logging.info("微信文字等待后已发出 reason=%s", deferred_code)
             if self.dashboard is not None:
                 flow_kind = ("forward" if action in FORWARD else
                              "image" if any(segment["type"] == "image" for segment in chain) else "text")
                 self.record_flow("out", flow_kind, arrived, code,
-                                 code="wx_media_unconfirmed" if unconfirmed else "wx_media_failed" if media_failed else None,
+                                 code="wx_media_unconfirmed" if unconfirmed else "wx_media_failed" if media_failed else deferred_code,
                                  confirm_ms=unconfirmed.elapsed_ms if unconfirmed else 0,
                                  last_error=unconfirmed.last_error if unconfirmed else None)
             if code:
                 message = ("wx_media_unconfirmed" if unconfirmed else
                            "input_busy" if skipped_image is not None else "delivery failed")
-                if mid is None and isinstance(failure, SendDeferred):
-                    message = f"wechat desktop deferred: {failure.code}"
+                if deferred_code:
+                    message = f"wechat desktop deferred: {deferred_code}" if mid is None else deferred_code
+                    return dict(response(echo, code, data, message), wording=message)
                 return response(echo, code, data, message)
+            if data.get("wx_partial_delivery") and pure_text:
+                return dict(response(echo, 0, data), wording=f"partial: {deferred_code}")
+            if resume:
+                return dict(response(echo, 0, data), wording=f"{resume[1]}: resumed")
             return response(echo, 0, data)
 
     async def deliver(self, ws, queue):
-        while True:
-            request = await queue.get()
-            try:
-                await ws.send_json(await self.send_action(request))
-            finally:
-                queue.task_done()
+        async def reply(request):
+            await ws.send_json(await self.send_action(request))
+
+        def finished(task):
+            self.delivering -= 1
+            queue.task_done()
+
+        # All pending replies belong to this connection and are cancelled with it.
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                while True:
+                    request = await queue.get()
+                    operation = reply(request)
+                    try:
+                        task = tasks.create_task(operation)
+                    except BaseException:
+                        operation.close()
+                        queue.task_done()
+                        raise
+                    self.delivering += 1
+                    task.add_done_callback(finished)
+        except ExceptionGroup as exc:
+            raise exc.exceptions[0] from exc
+        finally:
+            self.delivering = 0
 
     async def heartbeat(self, ws, interval=15):
         while True:
@@ -1961,8 +2111,9 @@ class Bridge:
                             logging.warning("OneBot WebSocket 已断开 (%s)", self.last_reason)
                         finally:
                             self.ws = self.send_queue = None
-                            if queue.qsize():
-                                logging.warning("连接结束，放弃 %d 个排队请求，不跨连接重放", queue.qsize())
+                            abandoned = queue.qsize() + self.delivering
+                            if abandoned:
+                                logging.warning("连接结束，放弃 %d 个排队或处理中请求，不跨连接重放", abandoned)
                             self.health.changed.set()
                             for task in tasks:
                                 if not task.done():

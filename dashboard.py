@@ -68,7 +68,9 @@ class DashboardState:
             self.events.append({"at": int(time.time()), "direction": direction, "kind": kind,
                                 "elapsed_ms": round(max(0.0, time.monotonic() - started) * 1000),
                                 "result": result,
-                                "code": code if code in ("wx_media_unconfirmed", "wx_media_failed") else None,
+                                "code": code if code in ("wx_media_unconfirmed", "wx_media_failed",
+                                    "input_busy", "fullscreen_window", "dnd", "fullscreen_wait_expired",
+                                    "manual_pause", "window_missing", "foreground_check_error") else None,
                                 "confirm_ms": max(0, confirm_ms) if type(confirm_ms) is int else 0,
                                 "last_error": last_error if last_error in (
                                     "shards_changed", "OperationalError", "DatabaseError", "ValueError",
@@ -405,7 +407,7 @@ def dashboard_app(bridge, port):
         except OSError:
             memory = None
         view.update(cache=cache_stats(), uptime_sec=int(now-state.started), memory_bytes=memory,
-                    queue_depth=sum(q.qsize() for q in (queue, system) if q is not None),
+                    queue_depth=sum(q.qsize() for q in (queue, system) if q is not None) + getattr(bridge, "delivering", 0),
                     backoff_sec=max(0, math.ceil(getattr(bridge, "backoff_until", 0) - now)),
                     sender_timeouts=getattr(reader, "sender_timeouts", 0),
                     last_reason=dashboard_data.DISCONNECT.get(getattr(bridge, "last_reason", None)))
@@ -421,7 +423,8 @@ def dashboard_app(bridge, port):
         view = current_status()
         counts = [sum(row["state"] == k for row in view["windows"]) for k in ("open", "minimized", "missing", "unknown")]
         cache = view["cache"]
-        codes = [e.get("code") or str(e["result"]) for e in view["events"] if e.get("code") or e["result"]]
+        codes = [e.get("code") or str(e["result"]) for e in view["events"]
+                 if e["result"] or e.get("code") in ("wx_media_unconfirmed", "wx_media_failed")]
         codes += [r["code"] for r in checks.values() if isinstance(r, dict) and r.get("state") in ("error", "warn", "unknown") and "code" in r]
         def number(value):
             return str(value) if type(value) is int and value >= 0 else "未知"
@@ -434,7 +437,7 @@ def dashboard_app(bridge, port):
             return "空闲检测异常" if code.endswith("_check_error") else reasons.get(code, "未知")
 
         failures = [reasons.get(code, "未知") for code in codes if isinstance(code, str)]
-        lines = ["WeChatBridge 1.6.0 · OneBot v11",
+        lines = ["WeChatBridge 1.7.0 · OneBot v11",
                  f"微信在线 {yes(view['wechat_alive'])} · 业务连接 {yes(view['ws_connected'])} · 状态过期 {yes(view['stale'])}",
                  f"收信中断 {yes(view['receive_interrupted'])} · 缺密钥 {number(view['missing_key_count'])} · 映射超时 {number(view['sender_timeouts'])}",
                  "窗口 可见/最小化/缺失/未知 " + "/".join(map(str, counts)),

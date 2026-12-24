@@ -108,19 +108,56 @@ def voice_source(source):
     return raw
 
 
-def load_voice_pcm(raw, config=None, *, rate=24000, channels=1):
+def _wav_is_mono(header):
+    try:
+        with wave.open(BytesIO(header)) as wav:
+            return wav.getnchannels() == 1
+    except (EOFError, wave.Error, RuntimeError, OSError):
+        return None
+
+
+def load_voice_pcm(raw, config=None, *, rate=24000, channels=1, timeout=10):
+    deadline = monotonic() + timeout
     from wx_media import ffmpeg_executable
 
     executable = ffmpeg_executable()
     if not executable:
         raise VoiceGateDeferred("voice_source_unavailable") from None
+    command = [executable, "-v", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
+               "-vn", "-sn", "-dn"]
+    options = dict(input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+    filters = []
+    if channels == 2:
+        mono = _wav_is_mono(raw) if raw.startswith(b"RIFF") else None
+        if mono is None:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise VoiceGateDeferred("voice_source_unavailable")
+            try:
+                header = subprocess.run(
+                    command + ["-frames:a", "1", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
+                    timeout=min(1.5, remaining), **options,
+                ).stdout
+                mono = _wav_is_mono(header) is True
+            except (OSError, subprocess.SubprocessError):
+                mono = False
+        # Mix and resample before limiting so neither can create peaks afterwards.
+        layout = "mono" if mono else "stereo"
+        chain = (f"aresample={rate}:ochl={layout},highpass=f=80,lowpass=f=5500:p=2,"
+                 "acompressor=threshold=0.25:ratio=1.4:attack=8:release=100,"
+                 "alimiter=limit=0.8:level=0:latency=1")
+        if mono:
+            chain += ",pan=stereo|c0=c0|c1=c0"
+        filters = ["-af", chain]
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise VoiceGateDeferred("voice_source_unavailable")
     try:
         result = subprocess.run(
-            [executable, "-v", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0",
-             "-vn", "-sn", "-dn", "-ac", str(channels), "-ar", str(rate),
-             "-t", str(VOICE_MAX_SEC + 0.1), "-f", "s16le", "pipe:1"],
-            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+            command + filters + ["-ac", str(channels), "-ar", str(rate),
+                                 "-t", str(VOICE_MAX_SEC + 0.1), "-f", "s16le", "pipe:1"],
+            timeout=remaining, **options,
         )
         pcm = result.stdout
     except (OSError, subprocess.SubprocessError) as exc:
@@ -130,6 +167,8 @@ def load_voice_pcm(raw, config=None, *, rate=24000, channels=1):
     bytes_per_second = rate * channels * 2
     if len(pcm) > VOICE_MAX_SEC * bytes_per_second:
         raise VoiceGateDeferred("voice_too_long")
+    if channels == 2 and len(pcm) % 8 == 4:
+        pcm += bytes(4)  # Add one silent stereo frame for 8-byte alignment.
     pcm = pcm.ljust(round(VOICE_MIN_SEC * bytes_per_second), b"\0")
     return pcm, len(pcm) / bytes_per_second
 

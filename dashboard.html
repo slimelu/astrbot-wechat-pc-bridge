@@ -334,8 +334,10 @@ function render(s){
   health(s);
   $('flow').replaceChildren(...events.slice().reverse().map(e=>{
     const n=node('div',clock(e.at)+' · '+(e.direction==='out'?'发出':'接收')+' '+(KINDS[e.kind]||'消息'),'event');
-    const result=e.code==='wx_media_unconfirmed'?'已提交，未确认落库，请勿重发 · '+(e.confirm_ms??0)+' ms · '+(e.last_error==='shards_changed'?'消息分片发生变化':e.last_error==='TimeoutError'?'读取超时':e.last_error==='PermissionError'?'权限受限':e.last_error?'数据库读取异常':'未找到匹配记录'):e.code==='wx_media_failed'?'提交前失败':e.result?(RETCODES[e.result]||'失败')+'（'+e.result+'）':'完成';
-    n.append(tone(node('b',e.elapsed_ms+' ms · '+result),e.code||e.result?'error':'ok'));return n;
+    const deferred={input_busy:'输入忙碌',fullscreen_window:'全屏避让',dnd:'免打扰避让',fullscreen_wait_expired:'全屏或免打扰等待超时',manual_pause:'已暂停',window_missing:'目标小窗不可用',foreground_check_error:'前台检测失败'};
+    const result=deferred[e.code]?deferred[e.code]+' · '+e.code:e.code==='wx_media_unconfirmed'?'已提交，未确认落库，请勿重发 · '+(e.confirm_ms??0)+' ms · '+(e.last_error==='shards_changed'?'消息分片发生变化':e.last_error==='TimeoutError'?'读取超时':e.last_error==='PermissionError'?'权限受限':e.last_error?'数据库读取异常':'未找到匹配记录'):e.code==='wx_media_failed'?'提交前失败':e.result?(RETCODES[e.result]||'失败')+'（'+e.result+'）':'完成';
+    const resumed=!e.result && (e.code==='fullscreen_window'||e.code==='dnd');
+    n.append(tone(node('b',e.elapsed_ms+' ms · '+result+(resumed?' · 已发出':'')),!resumed&&(e.code||e.result)?'error':'ok'));return n;
   }));
   if(!events.length)txt('flow','暂无收发。收到消息后将在此显示耗时。');
 }
